@@ -343,7 +343,7 @@ class SpyFigi:
 
     def map(self, jobs):
         SpyFigi.jobs.extend(jobs)
-        return [None] * len(jobs)
+        return [{"warning": "No identifier found."} for _ in jobs]
 
     def close(self) -> None:
         pass
@@ -353,6 +353,10 @@ def test_upgrading_a_store_without_declarations(world, monkeypatch, capsys):
     from market_data.resolve import openfigi
 
     cal, paths, cfg = world
+    # one member filed without a composite FIGI: a series the OpenFIGI selection must skip
+    # because its code is a file source's, not because a FIGI was observed
+    securities = paths["export"] / "securities.csv"
+    securities.write_text(securities.read_text().replace(FIGI["CCC"][0], ""))
     # the previous release: a history load, a Massive night, map and build, all published
     assert run("load-history", "--dir", str(paths["export"]), "--write") == EXIT_OK
     assert run("map", "--write", "--no-existing") in (EXIT_OK, EXIT_DEGRADED)
@@ -407,4 +411,12 @@ def test_upgrading_a_store_without_declarations(world, monkeypatch, capsys):
         assert "identifiers=0 " in capsys.readouterr().out
         with Store.open(cfg) as store:
             assert store.read_asof(SOURCES.table_name).num_rows == vintages
-    assert SpyFigi.jobs == []
+    # declared now: map --openfigi may ask about adapter tickers, never a history token (CCC,
+    # filed without a composite FIGI, is unmapped: only its prices carry its token)
+    with Store.open(cfg) as store:
+        mine = store.read_asof("prices", filters={"source_code": [HISTORY]})
+    tokens = set(mine["source_symbol"].to_pylist())
+    assert len(tokens) == len(FIGI)
+    SpyFigi.jobs = []
+    assert run("map", "--openfigi") in (EXIT_OK, EXIT_DEGRADED)
+    assert not {j["idValue"] for j in SpyFigi.jobs} & tokens

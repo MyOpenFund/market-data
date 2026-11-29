@@ -384,13 +384,18 @@ A store written by an earlier release holds rows and no `sources` rows. Before t
 
    ```python
    from open_data_store.reader import Store
+   from open_data_store.reader.api import UnknownDataset
 
    MARKET = ("prices", "corporate_actions", "index_snapshots", "vendor_total_return",
              "instrument_identifiers", "fetch_log")
    with Store.open() as store:  # the reader's environment
        held = set()
        for name in MARKET:
-           if store.is_published(name):
+           try:
+               published = store.is_published(name)
+           except UnknownDataset:  # a contract this store never approved
+               continue
+           if published:
                sql = f"SELECT DISTINCT source_code FROM lake.facts.{name}_v1"
                held |= {code for (code,) in store.con.cursor().execute(sql).fetchall()}
    print(sorted(held))  # e.g. ['massive', 'manual', 'openfigi', 'my_export']
