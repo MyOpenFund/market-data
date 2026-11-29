@@ -615,6 +615,14 @@ def test_store_coverage_reference_mode(monkeypatch):
 
     monkeypatch.setattr(pipeline, "load_market_inputs", lambda *a, **k: inputs)
     monkeypatch.setattr(pipeline, "coverage", fake_coverage)
+    real_unresolved = pipeline.unresolved_members
+    reached: list[pa.Table | None] = []
+
+    def spy_unresolved(*args, **kw):
+        reached.append(kw.get("calendar"))
+        return real_unresolved(*args, **kw)
+
+    monkeypatch.setattr(pipeline, "unresolved_members", spy_unresolved)
 
     def entry(mode: str) -> date:
         pipeline.store_coverage(
@@ -629,6 +637,8 @@ def test_store_coverage_reference_mode(monkeypatch):
 
     # the entry counts from the review's effective date, not from the snapshot that shows it
     assert entry("snapshot") == date(2020, 3, 31)
+    assert reached == [None]
     assert entry("reference") == date(2020, 3, 23)
+    assert reached[1] is calendar  # the calendar reaches unresolved_members too
     with pytest.raises(ValueError, match="membership_dates"):
         entry("other")

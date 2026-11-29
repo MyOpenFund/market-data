@@ -171,6 +171,62 @@ def test_calendar_rebalance_buys_post_review_members():
     assert list(_levels(index).values()) == pytest.approx([1.0, 1.0, 1.0, 1.5, 2.5])
 
 
+def _cal_index(calendar: pa.Table, **kw) -> IndexResult:
+    return equal_weight_index(
+        CAL_INTERVALS, CAL_TR, CAL_SESSIONS, rebalance="calendar", calendar=calendar, **kw
+    )
+
+
+def test_first_session_event_buys_post_review_members():
+    # the first session is an event date: it buys the members of session 2, not its own
+    tr = _tr(
+        {
+            "mof:a": {"2020-03-20": 1.0, "2020-03-23": 2.0},
+            "mof:leaver": {"2020-03-20": 1.0, "2020-03-23": 5.0},
+            "mof:joiner": {"2020-03-20": 1.0, "2020-03-23": 3.0},
+        }
+    )
+    two = _sessions("2020-03-20", "2020-03-23")
+    index = equal_weight_index(
+        CAL_INTERVALS, tr, two, rebalance="calendar", calendar=_calendar("2020-03-20")
+    )
+    assert index.rebalances.column("members").to_pylist() == [2]
+    assert list(_levels(index).values()) == pytest.approx([1.0, 2.5])  # a and joiner, half each
+
+
+def test_single_session_event_table_is_skipped():
+    index = equal_weight_index(
+        CAL_INTERVALS,
+        CAL_TR,
+        _sessions("2020-03-20"),
+        rebalance="calendar",
+        calendar=_calendar("2020-03-20"),
+    )
+    assert list(_levels(index).values()) == [1.0]
+    assert index.rebalances.num_rows == 0
+    assert index.skipped == 0
+
+
+def test_equal_weight_calendar_mode_refuses_rebalance_months():
+    with pytest.raises(ValueError, match="rebalance_months"):
+        _cal_index(_calendar("2020-03-20"), rebalance_months=[1, 4])
+
+
+def test_inactive_calendar_row_is_ignored_and_rebalance_row_is_used():
+    inactive = _calendar("2020-03-20").set_column(3, "is_active", pa.array([False], pa.bool_()))
+    assert _cal_index(inactive).rebalances.column("rebalance_date").to_pylist() == [D("2020-03-18")]
+    kind = _calendar("2020-03-20", kind="rebalance")
+    assert _cal_index(kind).rebalances.column("rebalance_date").to_pylist() == [
+        D("2020-03-18"),
+        D("2020-03-20"),
+    ]
+
+
+def test_event_date_that_is_not_a_session_gives_no_rebalance():
+    saturday = _calendar("2020-03-21")
+    assert _cal_index(saturday).rebalances.column("rebalance_date").to_pylist() == [D("2020-03-18")]
+
+
 def test_last_event_without_next_session_is_skipped():
     index = equal_weight_index(
         CAL_INTERVALS,

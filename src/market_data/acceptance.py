@@ -32,7 +32,8 @@ comparison on fewer than ``min_sessions`` common sessions does not pass.
       then the ``last_old_session`` of each active ``review`` and ``rebalance`` row of that index
       that falls on a session. A rebalance on such a date t buys the post-review composition,
       the members of session t + 1, at the levels of t (the close before the change takes
-      effect); the first session buys its own members. An event on the last session has no next
+      effect); the first session buys its own members, unless it is itself an event date (then
+      those of session 2). An event on the last session has no next
       session: that rebalance is skipped. Every other rule below is unchanged.
     - Between rebalances, holdings drift with each one's total-return level (buy and hold). A
       member added between rebalances waits for the next rebalance.
@@ -458,6 +459,8 @@ def equal_weight_index(
         if len(codes) != 1:
             raise ValueError("rebalance='calendar' needs intervals of one index_code")
         (code,) = codes
+        if rebalance_months is not None:
+            raise ValueError("rebalance_months applies to rebalance='quarterly' only")
         events = _calendar_events(calendar, code)
         rebalances = set(rebalance_dates(sessions, rebalance, calendar=calendar, index_code=code))
     else:
