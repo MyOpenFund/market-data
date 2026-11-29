@@ -56,10 +56,12 @@ first session of the range with a price) from raw closes and corporate actions, 
 
 On a store (`profile="server"`), inputs may be tickers, CIKs, FIGIs or instrument ids
 (`mof:...`), resolved through the latest mapping; the answer is keyed by `instrument_id` only and
-read as known at `as_of` (only the requested instruments' series are read). Every source is read; where two sources hold one instrument, pass `precedence=["my_export",
-"massive"]` (the first source with a row wins per session; see "Your own data" for the default);
-`source=` keeps one source only. Errors are `ApiError` subclasses (`MissingKeyError`,
-`UnknownInstrumentError`, `AmbiguousInstrumentError`, `AmbiguousSourceError`, `NoDataError`). See the docstring of `market_data.api`.
+read as known at `as_of` (only the requested instruments' series are read). Every source is
+read; where two sources hold one instrument, pass `precedence=["my_export", "massive"]` (the first
+source with a row wins per session; see "Your own data" for the default); `source=` keeps one
+source only. Errors are `ApiError` subclasses (`MissingKeyError`, `UnknownInstrumentError`,
+`AmbiguousInstrumentError`, `AmbiguousSourceError`, `NoDataError`). See the docstring of
+`market_data.api`.
 
 ## Environment variables
 
@@ -309,8 +311,9 @@ contract first, then run both before the next load.
 **Precedence.** No reader filters by source. Where several sources hold one instrument, the first
 source with a row wins per session: by default file sources (your history files) first, then the
 adapters in `MOF_MARKET_ADAPTERS` order, unlisted sources last. Two unlisted file sources on one
-instrument raise `AmbiguousSourceError`: pass `precedence=[...]` / `--precedence` (or set
-`MOF_MARKET_PRECEDENCE`) to say which wins, or `source=` to keep one. A source's corporate
+instrument raise `AmbiguousSourceError`: pass `precedence=[...]` to `market_data.api.prices`
+or `--precedence` to the CLI steps that take it (the MCP server reads the same order from its
+`MOF_MARKET_PRECEDENCE` setting) to say which wins, or `source=` to keep one. A source's corporate
 actions count only on the sessions where its prices win.
 
 ## Licences
