@@ -2,7 +2,8 @@
 
 Terms (https://massive.com/legal/market-data-terms-of-service): personal, non-commercial use
 with the user's own key; no redistribution or public display (§5(c)), no AI/ML training (§5(g)).
-The source is registered ``restricted`` with ``no_public_display`` and ``no_ml_training``.
+The source declares ``redistribution``, ``public_display`` and ``ml_training`` as ``False``:
+descriptive flags for the licence report, never enforced.
 
 Endpoints (documented, verified on the free plan 2026-11-25), all under ``base_url``
 (default ``BASE_URL``):
