@@ -11,9 +11,14 @@ Format (a directory)
     ``export_time`` (ISO 8601 with offset), ``adjustment`` (must be ``none``: prices raw,
     unadjusted; anything else refuses the whole load), ``dates_timezone`` (must be
     ``exchange``: every date is the local trading date of the member's exchange, the only
-    convention supported), ``dividends`` (``gross`` or ``net``), ``source_description``;
-    optional ``fields``, ``notes``, ``per_share_basis_default`` (``old_share`` or
-    ``new_share``: the ``per_share_basis`` of a cash action whose row leaves it empty).
+    convention supported), ``dividends`` (``gross`` or ``net``), ``source_description``,
+    ``source_code`` (the code the export's rows carry, ``[a-z][a-z0-9_]{0,62}``, never the
+    code of an installed adapter or ``manual``) and ``licence`` (free text: the terms the data
+    came under); optional ``fields``, ``notes``, ``terms_url``, ``attribution``, the flags
+    ``redistribution``, ``public_display``, ``ml_training`` (true/yes/1, false/no/0, any case;
+    empty or absent: unknown; anything else is refused) and ``per_share_basis_default``
+    (``old_share`` or ``new_share``: the ``per_share_basis`` of a cash action whose row leaves
+    it empty). Together they form the export's declaration (``read_declaration``).
     Then ``securities`` (required), ``prices_daily``, ``index_snapshots`` (at least one of
     them), ``corporate_actions`` and
     ``total_return_index`` (optional), each as Parquet (preferred) or CSV (UTF-8, comma,
@@ -129,6 +134,7 @@ from open_data_store.contracts.standard.market import (
     VENDOR_TOTAL_RETURN,
 )
 from open_data_store.market.asof import latest, sessions
+from open_data_store.sources import ContractError, SourceInfo, discover_sources, parse_flag
 
 from market_data._calendars import (
     NEXT_SESSION_MARGIN,
@@ -186,18 +192,30 @@ DROP_UNKNOWN_ACTION_TYPE = "unknown_action_type"
 NO_EXCHANGE_CODE = "<none>"
 
 _ACTION_TYPES_FILE = "file_action_types.json"
+_FLAGS = ("redistribution", "public_display", "ml_training")
 _MANIFEST_REQUIRED = (
     "export_time",
     "adjustment",
     "dates_timezone",
     "dividends",
     "source_description",
+    "source_code",
+    "licence",
 )
-_MANIFEST_OPTIONAL = ("fields", "notes", "per_share_basis_default")
+_MANIFEST_OPTIONAL = (
+    "fields",
+    "notes",
+    "per_share_basis_default",
+    "terms_url",
+    "attribution",
+    *_FLAGS,
+)
 _DIVIDENDS = ("gross", "net")
 _ISIN = re.compile(r"[A-Z]{2}[A-Z0-9]{9}[0-9]")  # always fullmatch
 _FIGI = re.compile(r"BBG[0-9A-Z]{9}")
 _COLUMN_NAME = re.compile(r"[a-z][a-z0-9_]{0,62}")  # always fullmatch, after casefold
+_CODE_PATTERN = "[a-z][a-z0-9_]{0,62}"
+_FLAG_WORDS = "true/yes/1 or false/no/0"
 _EXCHANGE_CODE = re.compile(r"[A-Z0-9]{1,4}")  # always fullmatch
 INVALID_EXCHANGE_CODE = "<invalid>"
 _ROW_NUMBER = re.compile(r"^(|Unnamed: ?\d+|__index_level_\d+__)$")
@@ -337,6 +355,8 @@ class Manifest:
     notes: str | None = None
     # the per_share_basis of a cash action whose row leaves it empty (None: left empty)
     per_share_basis_default: str | None = None
+    # the declaration the export makes of its own source (origin "file")
+    declaration: SourceInfo | None = None
 
     @property
     def export_date(self) -> date:
@@ -789,7 +809,9 @@ def _read_parquet(path: Path, spec: _Spec, ignored: Ignored) -> tuple[pa.Table |
         return None, [f"{path.name}: cannot be read as Parquet (corrupted, or invalid UTF-8 text)"]
 
 
-def _read_manifest(directory: Path, ignored: Ignored) -> tuple[Manifest | None, list[str]]:
+def _read_manifest(
+    directory: Path, ignored: Ignored, installed: frozenset[str] = frozenset()
+) -> tuple[Manifest | None, list[str]]:
     found = [directory / n for n in ("manifest.json", "manifest.csv") if (directory / n).exists()]
     if not found:
         return None, ["manifest: manifest.json or manifest.csv is missing"]
@@ -859,6 +881,35 @@ def _read_manifest(directory: Path, ignored: Ignored) -> tuple[Manifest | None, 
     basis = values.get("per_share_basis_default")
     if basis is not None and basis.casefold() not in PER_SHARE_BASES:
         problems.append(f"{path.name}: per_share_basis_default must be one of {PER_SHARE_BASES}")
+    declaration = None
+    code = values.get("source_code")
+    if code is not None:
+        if not re.fullmatch(_CODE_PATTERN, code):
+            problems.append(f"{path.name}: source_code {code!r} must match {_CODE_PATTERN}")
+        elif code in installed:
+            problems.append(
+                f"{path.name}: source_code {code!r} belongs to the installed adapter {code}"
+            )
+    flags: dict[str, bool | None] = {}
+    for key in _FLAGS:
+        try:
+            flags[key] = parse_flag(values.get(key))
+        except ValueError:
+            problems.append(
+                f"{path.name}: {key} must be {_FLAG_WORDS} (or empty), not {values[key]!r}"
+            )
+    if not problems:
+        try:
+            declaration = SourceInfo(
+                code=values["source_code"],
+                licence=values["licence"],
+                terms_url=values.get("terms_url", ""),
+                attribution=values.get("attribution", ""),
+                origin="file",
+                **flags,
+            )
+        except ContractError as exc:
+            problems.append(f"{path.name}: {exc}")
     if problems:
         return None, problems
     return (
@@ -871,9 +922,24 @@ def _read_manifest(directory: Path, ignored: Ignored) -> tuple[Manifest | None, 
             fields=values.get("fields"),
             notes=values.get("notes"),
             per_share_basis_default=None if basis is None else basis.casefold(),
+            declaration=declaration,
         ),
         [],
     )
+
+
+def read_declaration(directory: Path | str) -> SourceInfo:
+    """The declaration of an export, from its manifest alone (the tables are not read).
+
+    Raises ``HistoryFileError`` listing the manifest's problems."""
+    directory = Path(directory)
+    if not directory.is_dir():
+        raise HistoryFileError([f"{directory.name}: not a directory"])
+    manifest, problems = _read_manifest(directory, Ignored(), frozenset(discover_sources()))
+    if manifest is None or problems:
+        raise HistoryFileError(problems)
+    assert manifest.declaration is not None
+    return manifest.declaration
 
 
 def _natural(path: Path) -> list:
@@ -1035,7 +1101,6 @@ class FileHistory:
     def __init__(
         self,
         directory: Path | str,
-        source_code: str = "private_history",
         *,
         salt: bytes | None = None,
         exchange_mics: Mapping[str, str] = DEFAULT_EXCHANGE_MICS,
@@ -1052,7 +1117,6 @@ class FileHistory:
         if bad:
             raise ValueError(f"{bad} is not an action type; expected one of {ACTION_TYPES}")
         self.directory = Path(directory)
-        self.source_code = source_code
         self.exchange_mics = {k.strip().upper(): v for k, v in exchange_mics.items()}
         _check_mics(self.exchange_mics.values())
         self.action_types = {_norm_type(k): v for k, v in types.items()}
@@ -1068,7 +1132,7 @@ class FileHistory:
         self._cache: dict[str, pa.Table] = {}
 
     def __repr__(self) -> str:
-        return f"FileHistory({self.directory.name!r}, source_code={self.source_code!r})"
+        return f"FileHistory({self.directory.name!r})"
 
     # -- validation ---------------------------------------------------------------------------
 
@@ -1082,7 +1146,7 @@ class FileHistory:
         if not self.directory.is_dir():
             return [f"{self.directory.name}: not a directory"]
         ignored = self.report.ignored
-        manifest, problems = _read_manifest(self.directory, ignored)
+        manifest, problems = _read_manifest(self.directory, ignored, frozenset(discover_sources()))
         files, found = _discover(self.directory, ignored)
         problems += found
         raw: dict[str, pa.Table] = {}
@@ -1155,13 +1219,27 @@ class FileHistory:
         if code != NO_EXCHANGE_CODE and not _EXCHANGE_CODE.fullmatch(code):
             code = INVALID_EXCHANGE_CODE  # never a raw word of a member id in the report
         return _Member(
-            token(self.source_code, member_id, self._salt), code, self.exchange_mics.get(code)
+            token(self._manifest.declaration.code, member_id, self._salt),
+            code,
+            self.exchange_mics.get(code),
         )
 
     def _load(self) -> None:
         problems = self.validate()
         if problems:
             raise HistoryFileError(problems)
+
+    @property
+    def info(self) -> SourceInfo:
+        """The export's own declaration (manifest keys); loads the export, raises if invalid."""
+        declaration = self.manifest.declaration
+        assert declaration is not None
+        return declaration
+
+    @property
+    def source_code(self) -> str:
+        """The code every row of this export carries (the manifest's ``source_code``)."""
+        return self.info.code
 
     @property
     def manifest(self) -> Manifest:
