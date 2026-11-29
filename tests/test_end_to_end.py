@@ -36,7 +36,6 @@ from market_data.quality import fetch_coverage
 SALT = "synthetic-e2e-salt-0123456789"
 KEY = "synthetic-massive-key-e2e"
 HISTORY = "my_broker"  # the export's own code: nothing special about it
-ALLOWED = frozenset({HISTORY, "massive", "manual"})
 # ticker -> (composite FIGI, CIK); BBB dies inside the history
 FIGI = {
     "AAA": ("BBG000SYNE01", "0000000901"),
@@ -265,10 +264,10 @@ def test_history_then_massive_twice_then_a_restated_load(world, capsys):
     as_of = datetime.now(UTC)
     with Store.open(cfg) as store:
         coverage = pipeline.store_coverage(
-            store, index_code="IDX1", as_of=as_of, allowed_restricted=ALLOWED,
+            store, index_code="IDX1", as_of=as_of,
             precedence=(HISTORY, "massive"), snapshot_precedence=(HISTORY,),
         )  # fmt: skip
-        m = load_market_inputs(store, as_of=as_of, allowed_restricted=ALLOWED)
+        m = load_market_inputs(store, as_of=as_of)
     assert "delisted" in {r["reason"] for r in coverage.per_member.to_pylist()}
     iv = membership_intervals(m.snapshots, m.identifiers, index_code="IDX1", as_of=as_of)
     rp = resolve_prices(m.prices, m.identifiers, as_of=as_of, precedence=(HISTORY, "massive"))

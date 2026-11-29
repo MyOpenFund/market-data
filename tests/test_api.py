@@ -1,3 +1,4 @@
+import dataclasses
 import json
 from datetime import UTC, date, datetime
 
@@ -12,20 +13,24 @@ from open_data_store.contracts.standard.market import (
     MARKET_CONTRACTS,
     PRICES,
 )
+from open_data_store.contracts.standard.sources import SOURCES
 from open_data_store.market.asof import sessions
 from open_data_store.market.returns import resolve_actions, resolve_prices, total_return
 from open_data_store.publisher import approve_contract, publish_pending
 from open_data_store.reader import Store
+from open_data_store.sources import SourceInfo, discover_sources, sources_table
 from open_data_store.writer.batch import write_batch
 
 from market_data import api
 from market_data.adapters._quota import STATE_DIR_ENV
+from market_data.adapters.base import ADAPTER_ENV
 from market_data.adapters.tiingo import TiingoAdapter
 from market_data.api import (
     LIVE_PREFIX,
+    AmbiguousSourceError,
     MissingKeyError,
-    RestrictedSourceError,
     UnknownInstrumentError,
+    UnknownSourceError,
 )
 from market_data.archive import MemoryArchive
 
@@ -90,7 +95,7 @@ def fake_tiingo(requests: list | None = None) -> TiingoAdapter:
 @pytest.fixture(autouse=True)
 def _isolated(tmp_path, monkeypatch):
     monkeypatch.setenv(STATE_DIR_ENV, str(tmp_path / "quota-state"))
-    for var in ("TIINGO_API_KEY", "MASSIVE_API_KEY"):
+    for var in ("TIINGO_API_KEY", "MASSIVE_API_KEY", ADAPTER_ENV):
         monkeypatch.delenv(var, raising=False)
 
 
@@ -307,11 +312,44 @@ def _ident(instrument, scheme, value, source, valid=date(2000, 1, 1), valid_to=N
     )
 
 
+# synthetic user sources (history files): declared with origin "file"
+FILE_SOURCES = {
+    c: SourceInfo(code=c, licence="synthetic test licence", origin="file")
+    for c in ("my_broker", "other_broker")
+}
+
+
+def _config(tmp_path) -> StoreConfig:
+    cfg = StoreConfig(data_root=tmp_path / "store", catalog=str(tmp_path / "meta.ducklake"))
+    for c in (*MARKET_CONTRACTS, SOURCES):
+        approve_contract(cfg, c, "test")
+    return cfg
+
+
+def _land(cfg: StoreConfig, batches, *, undeclared=()) -> None:
+    """Publish ``batches`` ((contract, rows) pairs) after one ``sources`` batch declaring every
+    code they carry (installed or ``FILE_SOURCES``) except ``undeclared``: rows landed before
+    declarations existed, published with the check switched off."""
+    declared = {**discover_sources(), **FILE_SOURCES}
+    codes = {r["source_code"] for _, rows in batches for r in rows} - set(undeclared)
+    infos = sources_table([declared[c] for c in sorted(codes)], known_at=LOADED)
+    for contract, table in [(SOURCES, infos)] + [
+        (c, pa.Table.from_pylist(rows, schema=c.schema)) for c, rows in batches if rows
+    ]:
+        write_batch(contract, table, landing_root=cfg.landing, run_id="t", producer="test")
+    kw = {}
+    if undeclared:
+        kw["contracts"] = {
+            (c.name, c.major): dataclasses.replace(c, requires_declared_source=False)
+            for c in MARKET_CONTRACTS
+        }
+        kw["contracts"][(SOURCES.name, SOURCES.major)] = SOURCES
+    assert publish_pending(cfg, **kw).exit_code == 0
+
+
 @pytest.fixture
 def store(tmp_path):
-    cfg = StoreConfig(data_root=tmp_path / "store", catalog=str(tmp_path / "meta.ducklake"))
-    for c in MARKET_CONTRACTS:
-        approve_contract(cfg, c, "test")
+    cfg = _config(tmp_path)
     days = SESS["session_date"].to_pylist()
     prices = [_price("AAA", d, 100.0 + i) for i, d in enumerate(days)]
     prices += [_price("BBB", d, 20.0 + i) for i, d in enumerate(days)]
@@ -343,27 +381,15 @@ def store(tmp_path):
         _ident(I1, "ticker", "AAA", "openfigi"),
         _ident(I1, "composite_figi", "BBG000FAKC01", "openfigi"),
         _ident(I2, "cik", "0000000042", "sec"),
-        _ident(I2, "ticker", "PRIV", "private_history"),
+        _ident(I2, "ticker", "PRIV", "my_broker"),
     ]
-    for contract, rows in (
-        (PRICES, prices),
-        (CORPORATE_ACTIONS, [dividend]),
-        (INSTRUMENT_IDENTIFIERS, ids),
-    ):
-        write_batch(
-            contract,
-            pa.Table.from_pylist(rows, schema=contract.schema),
-            landing_root=cfg.landing,
-            run_id="t",
-            producer="test",
-        )
-    assert publish_pending(cfg).exit_code == 0
+    _land(cfg, [(PRICES, prices), (CORPORATE_ACTIONS, [dividend]), (INSTRUMENT_IDENTIFIERS, ids)])
     with Store.open(cfg) as s:
         yield s
 
 
 def test_server_profile_reads_store(store):
-    kw = dict(profile="server", store=store, as_of=AS_OF, allowed_restricted={"tiingo"})
+    kw = dict(profile="server", store=store, as_of=AS_OF)
     out = api.prices(["AAA", "42", "BBG000FAKC01"], START, END, **kw)
     assert out.column_names == list(api.RAW_SERVER_SCHEMA.names)
     assert "input" not in out.column_names
@@ -378,37 +404,37 @@ def test_server_profile_reads_store(store):
     assert level[days[2]] / level[days[1]] == pytest.approx((102.0 + 1.0) / 101.0)
 
 
-def test_server_profile_restricted_source_refused(store):
-    with pytest.raises(RestrictedSourceError, match="tiingo"):
-        api.prices(["AAA"], START, END, profile="server", store=store, as_of=AS_OF, source="tiingo")
-    # without the source allowed, the gate leaves no price: the label still resolves (open source)
-    out = api.prices(["AAA"], START, END, profile="server", store=store, as_of=AS_OF)
-    assert out.num_rows == 0
+def test_unknown_source_error(store):
+    kw = dict(profile="server", store=store, as_of=AS_OF)
+    with pytest.raises(UnknownSourceError, match="no such source") as info:
+        api.prices(["AAA"], START, END, source="nope", **kw)
+    assert info.value.codes == ("nope",)
+    assert "AAA" not in str(info.value) and I1 not in str(info.value)
+    with pytest.raises(UnknownSourceError) as info:
+        api.prices(["AAA"], START, END, precedence=["tiingo", "nope"], **kw)
+    assert info.value.codes == ("nope",)
+    # declared but holding nothing for AAA: not unknown, just no data
+    with pytest.raises(api.NoDataError):
+        api.prices(["AAA"], START, END, source="massive", **kw)
+    # no gate: every source is read
+    out = api.prices(["AAA"], START, END, source="tiingo", **kw)
+    assert out["source_code"].to_pylist() == ["tiingo"] * 5
 
 
-def test_server_profile_unknown_instrument_never_names_a_restricted_label(store):
-    kw = dict(profile="server", store=store, as_of=AS_OF, allowed_restricted={"tiingo"})
+def test_server_profile_unknown_instrument_lists_the_inputs_only(store):
+    kw = dict(profile="server", store=store, as_of=AS_OF)
     with pytest.raises(UnknownInstrumentError) as info:
         api.prices(["PRIV", "NOPE"], START, END, **kw)
-    assert info.value.inputs == ("PRIV", "NOPE")  # PRIV's label is private_history: gated
-    message = str(info.value)
-    assert I2 not in message
-    out = api.prices(
-        ["PRIV"],
-        START,
-        END,
-        profile="server",
-        store=store,
-        as_of=AS_OF,
-        allowed_restricted={"tiingo", "private_history"},
-    )
+    assert info.value.inputs == ("NOPE",)  # PRIV's label comes from a user source: read
+    assert I2 not in str(info.value)
+    out = api.prices(["PRIV"], START, END, **kw)
     assert set(out["instrument_id"].to_pylist()) == {I2}
 
 
 def test_server_profile_label_resolved_on_the_latest_mapping(store):
     # inputs resolve through the latest mapping (spec 9.3), whatever as_of: AAA names I1 now,
     # even for an as_of before its ticker row starts (nothing was known then: no rows)
-    kw = dict(profile="server", store=store, allowed_restricted={"tiingo"})
+    kw = dict(profile="server", store=store)
     out = api.prices(["AAA"], START, END, as_of=datetime(1999, 1, 1, tzinfo=UTC), **kw)
     assert out.num_rows == 0
 
@@ -421,7 +447,7 @@ def test_server_profile_closed_label_names_nothing_even_for_an_earlier_as_of(tmp
     ]
     prices = [_price("AAA", d, 100.0) for d in SESS["session_date"].to_pylist()]
     with junction_store(tmp_path, prices, ids) as store:
-        kw = dict(profile="server", store=store, as_of=AS_OF, allowed_restricted={"tiingo"})
+        kw = dict(profile="server", store=store, as_of=AS_OF)
         with pytest.raises(UnknownInstrumentError):
             api.prices(["OLD"], START, END, **kw)
         early = dict(kw, as_of=datetime(2005, 1, 1, tzinfo=UTC))
@@ -457,56 +483,49 @@ def test_none_profile_massive_symbol_without_rows_is_an_error():
 
 @pytest.fixture
 def busy_store(tmp_path):
-    """I1 has tiingo and massive rows that differ; I2 has tiingo only; I3 (unrelated) has both."""
-    cfg = StoreConfig(data_root=tmp_path / "store", catalog=str(tmp_path / "meta.ducklake"))
-    for c in MARKET_CONTRACTS:
-        approve_contract(cfg, c, "test")
+    """I1 has tiingo and massive rows that differ; I2 has tiingo only; I3 (unrelated) has two
+    tiingo series that differ on every session (a conflict no precedence settles)."""
+    cfg = _config(tmp_path)
     days = SESS["session_date"].to_pylist()
     i3 = "mof:" + "3" * 32
     prices = [_price("AAA", d, 100.0 + i) for i, d in enumerate(days)]
     prices += [_price("AAA", d, 200.0 + i, source="massive") for i, d in enumerate(days)]
     prices += [_price("BBB", d, 20.0 + i) for i, d in enumerate(days)]
     prices += [_price("CCC", d, 30.0 + i) for i, d in enumerate(days)]
-    prices += [_price("CCC", d, 40.0 + i, source="massive") for i, d in enumerate(days)]
+    prices += [_price("CCD", d, 40.0 + i) for i, d in enumerate(days)]
     ids = [
         _ident(I1, "source_symbol", "tiingo:AAA", "tiingo"),
         _ident(I1, "source_symbol", "massive:AAA", "massive"),
         _ident(I2, "source_symbol", "tiingo:BBB", "tiingo"),
         _ident(i3, "source_symbol", "tiingo:CCC", "tiingo"),
-        _ident(i3, "source_symbol", "massive:CCC", "massive"),
+        _ident(i3, "source_symbol", "tiingo:CCD", "tiingo"),
         _ident(I1, "ticker", "AAA", "openfigi"),
         _ident(I2, "ticker", "BBB", "openfigi"),
+        _ident(i3, "ticker", "CCC", "openfigi"),
     ]
-    for contract, rows in ((PRICES, prices), (INSTRUMENT_IDENTIFIERS, ids)):
-        write_batch(
-            contract,
-            pa.Table.from_pylist(rows, schema=contract.schema),
-            landing_root=cfg.landing,
-            run_id="t",
-            producer="test",
-        )
-    assert publish_pending(cfg).exit_code == 0
+    _land(cfg, [(PRICES, prices), (INSTRUMENT_IDENTIFIERS, ids)])
     with Store.open(cfg) as s:
         yield s
 
 
 def test_server_profile_unrelated_conflict_never_fails_a_request(busy_store):
     kw = dict(profile="server", store=busy_store, as_of=AS_OF)
-    out = api.prices(["BBB"], START, END, allowed_restricted={"tiingo", "massive"}, **kw)
+    out = api.prices(["BBB"], START, END, **kw)
     assert set(out["instrument_id"].to_pylist()) == {I2}
 
 
 def test_server_profile_same_instrument_conflict_names_the_input_only(busy_store):
     kw = dict(profile="server", store=busy_store, as_of=AS_OF)
     with pytest.raises(api.ApiError, match="pass source=") as info:
-        api.prices(["AAA", "BBB"], START, END, allowed_restricted={"tiingo", "massive"}, **kw)
+        api.prices(["CCC", "BBB"], START, END, **kw)
     message = str(info.value)
-    assert "'AAA'" in message and "BBB" not in message
-    assert I1 not in message and "massive:" not in message and "tiingo:" not in message
-    out = api.prices(
-        ["AAA"], START, END, source="massive", allowed_restricted={"tiingo", "massive"}, **kw
-    )
-    assert out["close"].to_pylist() == [200.0, 201.0, 202.0, 203.0, 204.0]
+    assert "'CCC'" in message and "BBB" not in message
+    assert "mof:" not in message and "CCD" not in message and "tiingo:" not in message
+    # two sources for AAA: no clash, the default order picks (adapters alphabetically here)
+    both = api.prices(["AAA"], START, END, **kw)
+    assert both["source_code"].to_pylist() == ["massive"] * 5
+    out = api.prices(["AAA"], START, END, source="tiingo", **kw)
+    assert out["close"].to_pylist() == [100.0, 101.0, 102.0, 103.0, 104.0]
 
 
 def test_server_profile_source_leaving_an_input_empty_says_so(busy_store):
@@ -517,7 +536,6 @@ def test_server_profile_source_leaving_an_input_empty_says_so(busy_store):
             START,
             END,
             source="massive",
-            allowed_restricted={"tiingo", "massive"},
             **kw,
         )
     assert info.value.inputs == ("BBB",)
@@ -525,9 +543,7 @@ def test_server_profile_source_leaving_an_input_empty_says_so(busy_store):
 
 def test_server_profile_symbol_reused_by_another_instrument(tmp_path):
     """tiingo:XYZ names I3 until 2025-06-04, then I2: a request for I2 gets I2's rows only."""
-    cfg = StoreConfig(data_root=tmp_path / "store", catalog=str(tmp_path / "meta.ducklake"))
-    for c in MARKET_CONTRACTS:
-        approve_contract(cfg, c, "test")
+    cfg = _config(tmp_path)
     days = SESS["session_date"].to_pylist()
     i3 = "mof:" + "3" * 32
     switch = date(2025, 6, 4)
@@ -537,18 +553,10 @@ def test_server_profile_symbol_reused_by_another_instrument(tmp_path):
         _ident(I2, "source_symbol", "tiingo:XYZ", "tiingo", valid=switch),
         _ident(I2, "ticker", "BBB", "openfigi"),
     ]
-    for contract, rows in ((PRICES, prices), (INSTRUMENT_IDENTIFIERS, ids)):
-        write_batch(
-            contract,
-            pa.Table.from_pylist(rows, schema=contract.schema),
-            landing_root=cfg.landing,
-            run_id="t",
-            producer="test",
-        )
-    assert publish_pending(cfg).exit_code == 0
+    _land(cfg, [(PRICES, prices), (INSTRUMENT_IDENTIFIERS, ids)])
     later = [d for d in days if d >= switch]
     with Store.open(cfg) as store:
-        kw = dict(profile="server", store=store, as_of=AS_OF, allowed_restricted={"tiingo"})
+        kw = dict(profile="server", store=store, as_of=AS_OF)
         for extra in ({}, {"source": "tiingo"}, {"adjust": "total_return"}):
             out = api.prices(["BBB"], START, END, **kw, **extra)
             assert set(out["instrument_id"].to_pylist()) == {I2}, extra
@@ -561,26 +569,10 @@ def test_server_profile_symbol_reused_by_another_instrument(tmp_path):
 class junction_store:
     """A store holding ``prices`` and ``ids`` (a context manager yielding the open store)."""
 
-    def __init__(self, tmp_path, prices, ids, actions=()):
-        self.cfg = StoreConfig(
-            data_root=tmp_path / "store", catalog=str(tmp_path / "meta.ducklake")
-        )
-        for c in MARKET_CONTRACTS:
-            approve_contract(self.cfg, c, "test")
-        for contract, rows in (
-            (PRICES, prices),
-            (INSTRUMENT_IDENTIFIERS, ids),
-            (CORPORATE_ACTIONS, list(actions)),
-        ):
-            if rows:
-                write_batch(
-                    contract,
-                    pa.Table.from_pylist(rows, schema=contract.schema),
-                    landing_root=self.cfg.landing,
-                    run_id="t",
-                    producer="test",
-                )
-        assert publish_pending(self.cfg).exit_code == 0
+    def __init__(self, tmp_path, prices, ids, actions=(), undeclared=()):
+        self.cfg = _config(tmp_path)
+        batches = [(PRICES, prices), (INSTRUMENT_IDENTIFIERS, ids)]
+        _land(self.cfg, [*batches, (CORPORATE_ACTIONS, list(actions))], undeclared=undeclared)
 
     def __enter__(self):
         self.store = Store.open(self.cfg)
@@ -592,34 +584,26 @@ class junction_store:
 
 def test_server_profile_precedence_spans_a_junction(tmp_path):
     days = SESS["session_date"].to_pylist()
-    prices = [_price("t_x", d, 100.0 + i, source="private_history") for i, d in enumerate(days[:3])]
+    prices = [_price("t_x", d, 100.0 + i, source="my_broker") for i, d in enumerate(days[:3])]
     prices += [_price("AAA", d, 500.0 + i, source="massive") for i, d in enumerate(days[2:], 2)]
     ids = [
-        _ident(I1, "source_symbol", "private_history:t_x", "private_history"),
+        _ident(I1, "source_symbol", "my_broker:t_x", "my_broker"),
         _ident(I1, "source_symbol", "massive:AAA", "massive"),
         _ident(I1, "ticker", "AAA", "openfigi"),
     ]
-    allowed = {"private_history", "massive"}
     with junction_store(tmp_path, prices, ids) as store:
-        kw = dict(profile="server", store=store, as_of=AS_OF, allowed_restricted=allowed)
-        out = api.prices(["AAA"], START, END, precedence=["private_history", "massive"], **kw)
+        kw = dict(profile="server", store=store, as_of=AS_OF)
+        out = api.prices(["AAA"], START, END, precedence=["my_broker", "massive"], **kw)
         assert out["close"].to_pylist() == [100.0, 101.0, 102.0, 503.0, 504.0]
-        assert out["source_code"].to_pylist() == ["private_history"] * 3 + ["massive"] * 2
+        assert out["source_code"].to_pylist() == ["my_broker"] * 3 + ["massive"] * 2
         tr = api.prices(
-            ["AAA"], START, END, adjust="total_return", precedence=["private_history", "massive"],
-            **kw,
-        )  # fmt: skip
+            ["AAA"], START, END, adjust="total_return", precedence=["my_broker", "massive"], **kw
+        )
         assert tr.num_rows == 5
-        # without a precedence the overlapping session clashes; source= still filters
-        with pytest.raises(api.ApiError, match="pass source="):
-            api.prices(["AAA"], START, END, **kw)
+        # without a precedence the default order spans the same junction; source= filters
+        assert api.prices(["AAA"], START, END, **kw).equals(out)
         only = api.prices(["AAA"], START, END, source="massive", **kw)
         assert only["close"].to_pylist() == [502.0, 503.0, 504.0]
-        with pytest.raises(RestrictedSourceError):
-            api.prices(
-                ["AAA"], START, END, profile="server", store=store, as_of=AS_OF,
-                allowed_restricted={"massive"}, precedence=["private_history", "massive"],
-            )  # fmt: skip
         with pytest.raises(TypeError):
             api.prices(["AAA"], START, END, precedence="massive", **kw)
 
@@ -642,7 +626,7 @@ class SpyStore:
 
 def test_server_profile_reads_only_the_requested_series(busy_store):
     spy = SpyStore(busy_store)
-    kw = dict(profile="server", store=spy, as_of=AS_OF, allowed_restricted={"tiingo", "massive"})
+    kw = dict(profile="server", store=spy, as_of=AS_OF)
     out = api.prices(["BBB"], START, END, adjust="total_return", **kw)
     assert set(out["instrument_id"].to_pylist()) == {I2}
     by_dataset = {name.rsplit("_v", 1)[0]: (f, rows) for name, f, rows in spy.reads}
@@ -656,7 +640,194 @@ def test_server_profile_reads_only_the_requested_series(busy_store):
 
 def test_server_profile_reads_only_the_requested_actions(store):
     spy = SpyStore(store)
-    kw = dict(profile="server", store=spy, as_of=AS_OF, allowed_restricted={"tiingo"})
+    kw = dict(profile="server", store=spy, as_of=AS_OF)
     api.prices(["42"], START, END, adjust="total_return", **kw)
     (actions,) = [(f, rows) for name, f, rows in spy.reads if name.startswith("corporate")]
     assert actions == ({"source_code": ["tiingo"], "source_symbol": ["BBB"]}, 0)  # not AAA's
+
+
+# --- user sources: no gate, default precedence (Chantier 2, spec 5.3) ---------------------------
+
+
+def _two_sources(file_days, massive_days, *, file_code="my_broker"):
+    """I1 (ticker AAA): ``file_code`` closes 100+i on ``file_days``, massive 500+i on its own."""
+    days = SESS["session_date"].to_pylist()
+    prices = [_price("t_x", days[i], 100.0 + i, source=file_code) for i in file_days]
+    prices += [_price("AAA", days[i], 500.0 + i, source="massive") for i in massive_days]
+    ids = [
+        _ident(I1, "source_symbol", f"{file_code}:t_x", file_code),
+        _ident(I1, "source_symbol", "massive:AAA", "massive"),
+        _ident(I1, "ticker", "AAA", "openfigi"),
+    ]
+    return prices, ids
+
+
+def test_effective_precedence_order():
+    adapter = SourceInfo(code="massive", licence="x")
+    present = {
+        "tiingo": dataclasses.replace(adapter, code="tiingo"),
+        "massive": adapter,
+        "manual": SourceInfo(code="manual", licence="x", origin="operator"),
+        "my_broker": FILE_SOURCES["my_broker"],
+        "legacy": None,
+        "a_file": SourceInfo(code="a_file", licence="x", origin="file"),
+        "zz_adapter": dataclasses.replace(adapter, code="zz_adapter"),
+    }
+    order = ["tiingo", "massive"]
+    assert api.effective_precedence((), present, order) == (
+        "a_file", "my_broker", "tiingo", "massive", "legacy", "manual", "zz_adapter",
+    )  # fmt: skip
+    assert api.effective_precedence(["massive", "nope"], present, order) == (
+        "massive", "nope", "a_file", "my_broker", "tiingo", "legacy", "manual", "zz_adapter",
+    )  # fmt: skip
+    assert api.effective_precedence((), {}, order) == ()
+
+
+def test_user_source_served_without_configuration(tmp_path):
+    days = SESS["session_date"].to_pylist()
+    prices = [_price("t_x", d, 100.0 + i, source="my_broker") for i, d in enumerate(days)]
+    ids = [
+        _ident(I1, "source_symbol", "my_broker:t_x", "my_broker"),
+        _ident(I1, "ticker", "AAPL", "openfigi"),
+    ]
+    with junction_store(tmp_path, prices, ids) as s:
+        out = api.prices(["AAPL"], START, END, profile="server", store=s)
+    assert out["source_code"].to_pylist() == ["my_broker"] * 5
+    assert out["close"].to_pylist() == [100.0, 101.0, 102.0, 103.0, 104.0]
+
+
+def test_unlisted_sources_rank_last(tmp_path):
+    prices, ids = _two_sources(range(4), range(2, 5))
+    with junction_store(tmp_path, prices, ids) as s:
+        kw = dict(profile="server", store=s, as_of=AS_OF)
+        out = api.prices(["AAA"], START, END, precedence=["massive"], **kw)
+    assert out["source_code"].to_pylist() == ["my_broker"] * 2 + ["massive"] * 3
+    assert out["close"].to_pylist() == [100.0, 101.0, 502.0, 503.0, 504.0]
+
+
+def test_file_first_then_adapters_by_default(tmp_path, monkeypatch):
+    prices, ids = _two_sources(range(4), range(2, 5))
+    with junction_store(tmp_path, prices, ids) as s:
+        kw = dict(profile="server", store=s, as_of=AS_OF)
+        for adapters in ("", "massive,tiingo", "tiingo,massive"):
+            monkeypatch.setenv(ADAPTER_ENV, adapters)
+            out = api.prices(["AAA"], START, END, **kw)
+            assert out["source_code"].to_pylist() == ["my_broker"] * 4 + ["massive"], adapters
+            assert out["close"].to_pylist() == [100.0, 101.0, 102.0, 103.0, 504.0]
+
+
+def test_adapters_follow_their_configured_order(tmp_path, monkeypatch):
+    days = SESS["session_date"].to_pylist()
+    prices = [_price("AAA", d, 100.0 + i) for i, d in enumerate(days)]
+    prices += [_price("AAA", d, 500.0 + i, source="massive") for i, d in enumerate(days)]
+    ids = [
+        _ident(I1, "source_symbol", "tiingo:AAA", "tiingo"),
+        _ident(I1, "source_symbol", "massive:AAA", "massive"),
+        _ident(I1, "ticker", "AAA", "openfigi"),
+    ]
+    with junction_store(tmp_path, prices, ids) as s:
+        kw = dict(profile="server", store=s, as_of=AS_OF)
+        for adapters, first in (("tiingo,massive", "tiingo"), ("massive", "massive")):
+            monkeypatch.setenv(ADAPTER_ENV, adapters)
+            out = api.prices(["AAA"], START, END, **kw)  # read at call time
+            assert out["source_code"].to_pylist() == [first] * 5, adapters
+
+
+def test_two_unlisted_file_sources_error(tmp_path):
+    days = SESS["session_date"].to_pylist()
+    prices = [_price("t_x", d, 100.0 + i, source="my_broker") for i, d in enumerate(days)]
+    prices += [_price("o_x", d, 300.0 + i, source="other_broker") for i, d in enumerate(days)]
+    ids = [
+        _ident(I1, "source_symbol", "my_broker:t_x", "my_broker"),
+        _ident(I1, "source_symbol", "other_broker:o_x", "other_broker"),
+        _ident(I1, "ticker", "AAA", "openfigi"),
+    ]
+    with junction_store(tmp_path, prices, ids) as s:
+        kw = dict(profile="server", store=s, as_of=AS_OF)
+        for extra in ({}, {"precedence": ["massive"]}, {"adjust": "total_return"}):
+            with pytest.raises(AmbiguousSourceError, match="pass precedence=") as info:
+                api.prices(["AAA"], START, END, **kw, **extra)
+            assert info.value.codes == ("my_broker", "other_broker")
+            message = str(info.value)
+            assert "my_broker" in message and "other_broker" in message
+            assert "t_x" not in message and "o_x" not in message and I1 not in message
+        ordered = api.prices(["AAA"], START, END, precedence=["other_broker"], **kw)
+        assert ordered["source_code"].to_pylist() == ["other_broker"] * 5
+        one = api.prices(["AAA"], START, END, source="my_broker", **kw)
+        assert one["close"].to_pylist() == [100.0, 101.0, 102.0, 103.0, 104.0]
+
+
+def _spin_off(day, amount, source):
+    return dict(
+        source_symbol="t_x",
+        action_type="spin_off",
+        action_seq=0,
+        source_action_type="factor_ex",
+        announce_date=None,
+        record_date=None,
+        pay_date=None,
+        amount=amount,
+        currency="USD",
+        amount_basis=None,
+        per_share_basis=None,
+        ratio_old=None,
+        ratio_new=None,
+        spinoff_symbol=None,
+        known_at_basis="ex_date_assumed",
+        valid_date=day,
+        known_at=LOADED,
+        known_at_kind="published",
+        source_code=source,
+        source_doc_id=None,
+    )
+
+
+def test_source_choice_picks_the_series(tmp_path):
+    """Two sources for one instrument, every session: my_broker records a spin-off (40.0 per
+    share, a factor_ex convention) and closes 100, 101, 60, 61, 62; massive closes 200..204
+    with no action. Each choice gives that source's own series, the actions included."""
+    days = SESS["session_date"].to_pylist()
+    mine = [100.0, 101.0, 60.0, 61.0, 62.0]
+    theirs = [200.0, 201.0, 202.0, 203.0, 204.0]
+    prices = [_price("t_x", d, c, source="my_broker") for d, c in zip(days, mine, strict=True)]
+    prices += [_price("AAA", d, c, source="massive") for d, c in zip(days, theirs, strict=True)]
+    ids = [
+        _ident(I1, "source_symbol", "my_broker:t_x", "my_broker"),
+        _ident(I1, "source_symbol", "massive:AAA", "massive"),
+        _ident(I1, "ticker", "AAA", "openfigi"),
+    ]
+    actions = [_spin_off(days[2], 40.0, "my_broker")]
+    mine_tr = [1.0, 1.01, 1.0, 61.0 / 60.0, 62.0 / 60.0]  # (60 + 40) / 101 on the ex-date
+    theirs_tr = [c / 200.0 for c in theirs]  # never the other source's spin-off
+    with junction_store(tmp_path, prices, ids, actions) as s:
+        kw = dict(profile="server", store=s, as_of=AS_OF)
+        for choice, closes, levels in (
+            ({"source": "my_broker"}, mine, mine_tr),
+            ({"source": "massive"}, theirs, theirs_tr),
+            ({"precedence": ["massive"]}, theirs, theirs_tr),
+            ({"precedence": ["my_broker", "massive"]}, mine, mine_tr),
+            ({}, mine, mine_tr),  # the file source first by default
+        ):
+            raw = api.prices(["AAA"], START, END, **kw, **choice)
+            assert raw["close"].to_pylist() == closes, choice
+            tr = api.prices(["AAA"], START, END, adjust="total_return", **kw, **choice)
+            assert tr["tr_index"].to_pylist() == pytest.approx(levels), choice
+            assert tr["flags"].to_pylist() == [None] * 5, choice
+
+
+def test_legacy_undeclared_rows_still_read(tmp_path, monkeypatch):
+    """Rows of a code nobody declares (landed before declarations): read, ranked after the
+    configured adapters by default (with the rest, alphabetically), and selectable by name."""
+    prices, ids = _two_sources(range(4), range(2, 5), file_code="legacy")
+    with junction_store(tmp_path, prices, ids, undeclared=["legacy"]) as s:
+        kw = dict(profile="server", store=s, as_of=AS_OF)
+        assert api.prices(["AAA"], START, END, **kw)["source_code"].to_pylist() == (
+            ["legacy"] * 4 + ["massive"]
+        )  # neither file nor configured: alphabetical
+        monkeypatch.setenv(ADAPTER_ENV, "massive")
+        out = api.prices(["AAA"], START, END, **kw)
+        assert out["source_code"].to_pylist() == ["legacy"] * 2 + ["massive"] * 3
+        only = api.prices(["AAA"], START, END, source="legacy", **kw)
+        assert only["close"].to_pylist() == [100.0, 101.0, 102.0, 103.0]
+        first = api.prices(["AAA"], START, END, precedence=["legacy"], **kw)
+        assert first["source_code"].to_pylist() == ["legacy"] * 4 + ["massive"]

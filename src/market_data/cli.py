@@ -21,10 +21,10 @@ Commands:
   [--openfigi]``: defaults to the newest history load's observations and spans, plus the
   archived symbols and prices of every allowed adapter; ``--no-existing`` is required for a
   first mapping (no published identifiers), so ids are never re-minted by accident.
-- ``build --source massive|tiingo [--identifiers PARQUET] [--all-symbols]``: restricted to the
+- ``build --source massive|tiingo [--identifiers PARQUET] [--all-symbols]``: limited to the
   source's mapped universe (``--all-symbols``: every archived symbol, an explicit choice).
 - ``report [--index CODE [--as-of T] [--precedence ...] [--snapshot-precedence ...]
-  [--allowed-restricted ...] [--staleness-days N] [--max-missing-share X]
+  [--staleness-days N] [--max-missing-share X]
   [--min-delisting-gap-sessions N]]``: the newest pieces merged into ``<run_id>-report.json`` /
   ``.md``, with the store's coverage of the index (defaults: the store recipes'); without
   ``--index`` the report is degraded (``coverage_not_run``).
@@ -379,26 +379,17 @@ def _coverage(args: argparse.Namespace):
     """The store's coverage of ``--index`` (None without ``--index``: ``coverage_not_run``)."""
     if args.index is None:
         return None
-    from open_data_store import sources
     from open_data_store.config import StoreConfig
     from open_data_store.reader import Store
 
     as_of = args.as_of or datetime.now(UTC)
     if as_of.tzinfo is None or as_of.utcoffset() is None:
         raise UsageError("--as-of must carry a UTC offset, e.g. 2026-11-20T21:00:00+00:00")
-    registry = sources.discover_sources()
-    allowed = args.allowed_restricted
-    if allowed is None:  # the operator's own store: every registered restricted source
-        allowed = sorted(sources.restricted_codes(registry))
-    unknown = sorted(set(allowed) - set(registry))
-    if unknown:  # source codes, not labels: safe to name
-        raise UsageError(f"--allowed-restricted names unregistered source code(s) {unknown}")
     with Store.open(StoreConfig.from_env()) as store:
         return pipeline.store_coverage(
             store,
             index_code=args.index,
             as_of=as_of,
-            allowed_restricted=allowed,
             precedence=args.precedence,
             snapshot_precedence=args.snapshot_precedence,
             staleness_days=args.staleness_days,
@@ -568,11 +559,6 @@ def _parser() -> argparse.ArgumentParser:
         nargs="*",
         default=[],
         help="index-snapshot source precedence for membership (separate from prices')",
-    )
-    p.add_argument(
-        "--allowed-restricted",
-        nargs="*",
-        help="restricted sources read (default: every registered one: your own store)",
     )
     p.add_argument("--staleness-days", type=int, default=DEFAULT_STALENESS_DAYS)
     p.add_argument("--max-missing-share", type=float, default=DEFAULT_MAX_MISSING_SHARE)

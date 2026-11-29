@@ -26,7 +26,7 @@ and writes nothing (a dry run):
     directory: they hold source symbols, never published).
 ``build``
     ``build_prices`` / ``build_actions`` / ``build_fetch_log`` over the archive of one source,
-    restricted to the symbols given (the CLI passes the source's mapped universe): landing
+    limited to the symbols given (the CLI passes the source's mapped universe): landing
     batches for ``prices``, ``corporate_actions`` and ``fetch_log``. The published fetch log
     holds **prices fetches only**: the contract has no kind column, and an actions or symbols
     fetch would read as price coverage; every kind is still counted in the run summary. An
@@ -791,7 +791,7 @@ def map_identifiers(
 
 def mapped_symbols(identifiers: pa.Table, source_code: str) -> list[str]:
     """The source's symbols with a ``source_symbol`` mapping row (read latest) whose window is
-    not empty: the mapped universe ``build`` is restricted to."""
+    not empty: the mapped universe ``build`` is limited to."""
     if not identifiers.num_rows:
         return []
     rows = latest(identifiers, INSTRUMENT_IDENTIFIERS.natural_key)
@@ -999,7 +999,6 @@ def store_coverage(
     *,
     index_code: str,
     as_of: datetime,
-    allowed_restricted: Iterable[str],
     precedence: Sequence[str] = (),
     snapshot_precedence: Sequence[str] = (),
     staleness_days: int = DEFAULT_STALENESS_DAYS,
@@ -1009,7 +1008,7 @@ def store_coverage(
     corroborating_sources: Iterable[str] | None = None,
 ) -> CoverageResult:
     """The store's coverage of ``index_code`` as known at ``as_of``: ``load_market_inputs``
-    (strict), ``membership_intervals`` and ``unresolved_members`` (``snapshot_precedence``,
+    (every source), ``membership_intervals`` and ``unresolved_members`` (``snapshot_precedence``,
     ``staleness_days``), ``resolve_prices`` (``precedence``), ``quality.fetch_coverage`` of the
     published (prices) fetch log, then ``coverage`` over the sessions from the first membership
     date to the last one closed at ``as_of`` (a session still open is left out). No membership
@@ -1018,9 +1017,7 @@ def store_coverage(
     ``fetch_coverage`` (its rule 6: windows ending at an export date corroborate a delisting);
     None, ``corroborating_codes`` of the store's declarations (``describe_sources``): the file
     sources."""
-    inputs = load_market_inputs(
-        store, as_of=as_of, allowed_restricted=frozenset(allowed_restricted)
-    )
+    inputs = load_market_inputs(store, as_of=as_of)
     kw = dict(
         index_code=index_code,
         as_of=as_of,

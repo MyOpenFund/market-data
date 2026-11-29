@@ -169,9 +169,7 @@ def test_history_round_trip_into_the_store(env, run, capsys):
 
     assert publish_pending(env["cfg"]).exit_code == 0
     with Store.open(env["cfg"]) as store:
-        m = load_market_inputs(
-            store, as_of=HISTORY_AS_OF, allowed_restricted=frozenset({"private_history"})
-        )
+        m = load_market_inputs(store, as_of=HISTORY_AS_OF)
     assert m.prices.num_rows and m.identifiers.num_rows
     rp = resolve_prices(m.prices, m.identifiers, as_of=HISTORY_AS_OF, precedence=())
     ra = resolve_actions(m.actions, m.identifiers, as_of=HISTORY_AS_OF, precedence=())
@@ -180,10 +178,6 @@ def test_history_round_trip_into_the_store(env, run, capsys):
     days = rp["session_date"].to_pylist()
     tr = total_return(rp, ra, sessions("XNYS", min(days), max(days)))
     assert tr.num_rows == rp.num_rows
-
-    # the default gate denies the restricted history source
-    with Store.open(env["cfg"]) as store:
-        assert load_market_inputs(store, as_of=HISTORY_AS_OF).prices.num_rows == 0
 
     capsys.readouterr()
     code = run("report", "--write", "--allow-degraded")
@@ -262,7 +256,6 @@ def test_tiingo_fetch_build_round_trip(env, run, monkeypatch, capsys):
             profile="server",
             store=store,
             as_of=NOW,
-            allowed_restricted={"tiingo"},
         )
         log = store.read_asof("fetch_log", NOW)
     assert out["close"].to_pylist() == [100.0, 101.0, 100.0, 51.0, 52.0]
@@ -664,8 +657,8 @@ def test_usage_error_leaves_no_record(env, run, monkeypatch, capsys):
     assert run(*argv, "--symbols", "AAA") == EXIT_ERROR
     assert "usage:" in capsys.readouterr().err
     assert not env["reports"].exists() and not env["archive"].exists()
-    assert run("report", "--index", "IDX1", "--allowed-restricted", "nosuch") == EXIT_ERROR
-    assert "['nosuch']" in capsys.readouterr().err
+    assert run("report", "--index", "IDX1", "--as-of", "2026-11-20T21:00:00") == EXIT_ERROR
+    assert "UTC offset" in capsys.readouterr().err
     assert not env["reports"].exists()
 
 
@@ -927,7 +920,6 @@ def test_recycled_ticker_resolves_to_its_active_holder(env, run, monkeypatch, in
             store=store,
             as_of=NOW,
             source="massive",
-            allowed_restricted={"massive"},
         )
     assert set(out["instrument_id"].to_pylist()) == {holder}
     assert out["close"].to_pylist() == [31.0, 32.0]
@@ -972,13 +964,11 @@ def test_history_delisting_is_corroborated_by_its_fetch_log(env, run):
     assert run(*HISTORY_ARGS, "--write") == EXIT_OK
     assert run("map", "--write", "--no-existing") in (EXIT_OK, EXIT_DEGRADED)
     assert publish_pending(env["cfg"]).exit_code == 0
-    allowed = frozenset({"private_history"})
+    files = frozenset({"private_history"})  # the fixture export's code
     as_of = datetime.now(UTC)  # the history's fetch log is known at its load
     with Store.open(env["cfg"]) as store:
-        result = pipeline.store_coverage(
-            store, index_code="IDX1", as_of=as_of, allowed_restricted=allowed
-        )
-        m = load_market_inputs(store, as_of=as_of, allowed_restricted=allowed)
+        result = pipeline.store_coverage(store, index_code="IDX1", as_of=as_of)
+        m = load_market_inputs(store, as_of=as_of)
     bbb = {
         r["instrument_id"]
         for r in m.identifiers.to_pylist()
@@ -989,14 +979,10 @@ def test_history_delisting_is_corroborated_by_its_fetch_log(env, run):
     assert {r["reason"] for r in tail if r["session_date"] > date(2020, 2, 14)} == {"delisted"}
     # a file source's windows corroborate a delisting; no shipped adapter's do
     with Store.open(env["cfg"]) as store:
-        assert pipeline.corroborating_codes(published_sources(store)) == allowed
+        assert pipeline.corroborating_codes(published_sources(store)) == files
     with Store.open(env["cfg"]) as store:
         off = pipeline.store_coverage(
-            store,
-            index_code="IDX1",
-            as_of=as_of,
-            allowed_restricted=allowed,
-            corroborating_sources=(),
+            store, index_code="IDX1", as_of=as_of, corroborating_sources=()
         )
     tail = [r for r in off.per_member.to_pylist() if r["instrument_id"] == bbb]
     assert {r["reason"] for r in tail if r["session_date"] > date(2020, 2, 14)} == {"not_fetched"}
@@ -1004,7 +990,7 @@ def test_history_delisting_is_corroborated_by_its_fetch_log(env, run):
     rp = resolve_prices(m.prices, m.identifiers, as_of=as_of, precedence=())
     cal = sessions("XNYS", date(2020, 1, 2), date(2020, 4, 9))
     covered = fetch_coverage(
-        m.fetch_log, m.identifiers, as_of=as_of, sessions=cal, corroborating_sources=allowed
+        m.fetch_log, m.identifiers, as_of=as_of, sessions=cal, corroborating_sources=files
     )
     exits = delisting_exits(iv, rp, cal, fetch_coverage=covered)
     assert (bbb, date(2020, 2, 14)) in {
@@ -1016,15 +1002,12 @@ def test_store_coverage_leaves_out_a_session_not_closed_at_as_of(env, run):
     assert run(*HISTORY_ARGS, "--write") == EXIT_OK
     assert run("map", "--write", "--no-existing") in (EXIT_OK, EXIT_DEGRADED)
     assert publish_pending(env["cfg"]).exit_code == 0
-    allowed = frozenset({"private_history"})
     with Store.open(env["cfg"]) as store:
         for as_of, last in (
             (datetime(2020, 4, 3, 15, 0, tzinfo=UTC), date(2020, 4, 2)),  # Friday, open
             (datetime(2020, 4, 3, 20, 0, tzinfo=UTC), date(2020, 4, 3)),  # at the close
         ):
-            result = pipeline.store_coverage(
-                store, index_code="IDX1", as_of=as_of, allowed_restricted=allowed
-            )
+            result = pipeline.store_coverage(store, index_code="IDX1", as_of=as_of)
             assert max(result.per_session["session_date"].to_pylist()) == last
 
 

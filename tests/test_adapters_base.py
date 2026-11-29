@@ -81,9 +81,7 @@ def test_sources_registered_with_expected_flags():
 
 
 def test_sources_discovered_through_entry_point():
-    assert {"massive", "tiingo", "openfigi", "manual", "sec"} <= set(
-        discover_sources()
-    )
+    assert {"massive", "tiingo", "openfigi", "manual", "sec"} <= set(discover_sources())
 
 
 def test_adapter_not_allowed_is_not_loaded(monkeypatch):
