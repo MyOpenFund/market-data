@@ -831,3 +831,64 @@ def test_legacy_undeclared_rows_still_read(tmp_path, monkeypatch):
         assert only["close"].to_pylist() == [100.0, 101.0, 102.0, 103.0]
         first = api.prices(["AAA"], START, END, precedence=["legacy"], **kw)
         assert first["source_code"].to_pylist() == ["legacy"] * 4 + ["massive"]
+
+
+def _dividend(symbol, day, amount, source):
+    return dict(
+        _spin_off(day, amount, source),
+        source_symbol=symbol,
+        action_type="cash_dividend_regular",
+        source_action_type="divCash",
+        per_share_basis="new_share",
+    )
+
+
+@pytest.mark.parametrize("invalid", [0.0, -1.0, float("nan"), float("inf")])
+def test_actions_count_only_on_the_sessions_their_source_wins(tmp_path, invalid):
+    """A junction over two weeks: my_broker wins 06-02..06-06 (its 06-06 close ``invalid`` is
+    not a valid price; ``close`` is not nullable in the contract), massive wins 06-09..06-11.
+    Each action counts only when its source holds the first valid price at or after its
+    ex-date (total_return's placement)."""
+    d = {n: date(2025, 6, n) for n in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11)}
+    cal = sessions("XNYS", d[2], d[11])
+    close_at = dict(zip(cal["session_date"].to_pylist(), cal["close_utc"].to_pylist(), strict=True))
+
+    def price(symbol, day, close, source):
+        return dict(_price("AAA", START, close, source), source_symbol=symbol, valid_date=day,
+                    known_at=close_at[day])  # fmt: skip
+
+    mine = {2: 100.0, 3: 101.0, 4: 102.0, 5: 103.0, 6: invalid}  # 06-06: still wins
+    theirs = {4: 500.0, 5: 501.0, 6: 502.0, 9: 510.0, 10: 520.0, 11: 530.0}
+    prices = [price("t_x", d[n], c, "my_broker") for n, c in mine.items()]
+    prices += [price("AAA", d[n], c, "massive") for n, c in theirs.items()]
+    ids = [
+        _ident(I1, "source_symbol", "my_broker:t_x", "my_broker"),
+        _ident(I1, "source_symbol", "massive:AAA", "massive"),
+        _ident(I1, "ticker", "AAA", "openfigi"),
+    ]
+    actions = [
+        _dividend("t_x", d[3], 1.0, "my_broker"),  # kept: my_broker wins 06-03
+        _dividend("AAA", d[4], 2.0, "massive"),  # dropped: my_broker wins 06-04
+        _dividend("AAA", d[7], 3.0, "massive"),  # Saturday -> 06-09, massive's: kept
+        _dividend("t_x", d[8], 4.0, "my_broker"),  # Sunday -> 06-09, massive's: dropped
+        _dividend("t_x", d[6], 8.0, "my_broker"),  # 06-06 invalid -> 06-09: dropped
+        _dividend("AAA", d[6], 6.0, "massive"),  # 06-06 invalid -> 06-09: kept
+    ]
+    thu = 1.02 * 103.0 / 101.0  # (101 + 1) / 100, then 102 / 101 and 103 / 102
+    mon = thu * (510.0 + 3.0 + 6.0) / 103.0  # against Thursday's close, the last valid one
+    expected = {
+        d[2]: 1.0,
+        d[3]: 1.02,
+        d[4]: 1.02 * 102.0 / 101.0,
+        d[5]: thu,
+        d[9]: mon,
+        d[10]: mon * 520.0 / 510.0,
+        d[11]: mon * 530.0 / 510.0,
+    }
+    with junction_store(tmp_path, prices, ids, actions) as s:
+        kw = dict(profile="server", store=s, as_of=datetime(2025, 6, 16, tzinfo=UTC))
+        tr = api.prices(["AAA"], d[2], d[11], adjust="total_return", **kw)
+        raw = api.prices(["AAA"], d[2], d[11], **kw)
+    assert raw["source_code"].to_pylist() == ["my_broker"] * 5 + ["massive"] * 3
+    got = {r["session_date"]: r["tr_index"] for r in tr.to_pylist() if r["tr_index"] is not None}
+    assert got == pytest.approx(expected)

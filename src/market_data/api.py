@@ -573,7 +573,9 @@ def _server(
             resolve_actions(mine, identifiers, as_of=as_of, precedence=(code,))
             for code in precedence
             if code in held
-        ] or [resolve_actions(mine, identifiers, as_of=as_of, precedence=precedence)]
+        ]
+        if not ra:  # no action at all: the recipe's empty output gives the schema
+            ra = [resolve_actions(mine, identifiers, as_of=as_of, precedence=precedence)]
         rp = requested(rp)
         return rp, _on_own_sessions(requested(pa.concat_tables(ra)), rp)
 
