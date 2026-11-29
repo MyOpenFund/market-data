@@ -40,8 +40,11 @@ and writes nothing (a dry run):
     changes confirmed against the export's snapshot transitions, keyed on the export's tokens
     (``snapshot_source_code`` = the export's ``source_code``). A row identical to the latest
     published version of its key (every column but ``known_at``) is not written again: an
-    identical rerun writes nothing. The confirmation counts (per index and year) go to the run
-    directory (``INDEX_COUNTS_FILE``); the step's line carries totals only.
+    identical rerun writes nothing. ``reason`` and ``reference`` are published null (free text
+    that may name the company); the confirmed detail (member id, change, date, reason,
+    reference, evidence) and the confirmation counts (per index and year) go to the run
+    directory (``INDEX_CONFIRMED_FILE``, ``INDEX_COUNTS_FILE``); the step's line carries totals
+    only. The calendar's first year is the first snapshot year of the ruled indices.
 ``report``
     The newest piece of each step merged into one ``RunSummary`` with the store's coverage of
     one index (``store_coverage``) when the caller computed it, written as
@@ -145,6 +148,7 @@ __all__ = [
     "CALENDAR_SOURCE",
     "CHANGES_SOURCE",
     "DEFAULT_MIC",
+    "INDEX_CONFIRMED_FILE",
     "INDEX_COUNTS_FILE",
     "PRODUCER",
     "STEPS",
@@ -187,6 +191,8 @@ OBSERVATIONS_FILE = "observations.parquet"
 SPANS_FILE = "spans.parquet"
 DECLARATION_FILE = "sources.parquet"  # a history load's declaration, for ``map``
 INDEX_COUNTS_FILE = "index_changes_counts.parquet"  # index-reference's private counts
+# index-reference's private confirmed detail (member ids, reasons, references: never published)
+INDEX_CONFIRMED_FILE = "index_changes_confirmed.parquet"
 CALENDAR_SOURCE = "index_rules"  # the rule-derived review calendar's source code
 CHANGES_SOURCE = "index_public"  # the confirmed public changes' source code
 STEPS = ("load-history", "declare", "fetch", "map", "build", "index-reference", "report")
@@ -885,7 +891,8 @@ def index_reference(
     ruled = sorted(found & set(RULES))
     calendar = INDEX_CALENDAR.schema.empty_table()
     if ruled:
-        first = pc.min(snapshots["date"]).as_py()
+        of_ruled = snapshots.filter(pc.is_in(snapshots["index"], pa.array(ruled)))
+        first = pc.min(of_ruled["date"]).as_py()
         calendar = calendar_table(
             source_code=CALENDAR_SOURCE,
             start=date(first.year, 1, 1),
@@ -915,6 +922,7 @@ def index_reference(
         assert landing is not None and reports is not None
         run = _run_dir(reports, run_id)
         pq.write_table(confirmed.counts, run / INDEX_COUNTS_FILE)
+        pq.write_table(confirmed.confirmed, run / INDEX_CONFIRMED_FILE)
         written = _write(
             ((INDEX_CALENDAR, calendar), (INDEX_CHANGES, changes)),
             landing=landing,

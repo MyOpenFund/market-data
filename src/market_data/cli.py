@@ -29,8 +29,9 @@ Commands:
   changes (CSV) confirmed against its snapshots (``index_public``), keyed on the tokens of
   ``load-history`` (same ``MOF_MARKET_TOKEN_SALT``). The published calendar and changes are read
   from the store when it is configured: moved events are retired, identical rows not written
-  again. The confirmation counts per index and year go to the run directory; the line carries
-  totals only. Run it after ``map``, before ``report``.
+  again. Reasons and references are published null; the confirmed detail and the counts per
+  index and year go to the run directory; the line carries totals only. Run it after ``map``,
+  before ``report``.
 - ``report [--index CODE [--as-of T] [--precedence ...] [--snapshot-precedence ...]
   [--staleness-days N] [--max-missing-share X]
   [--min-delisting-gap-sessions N]]``: the newest pieces merged into ``<run_id>-report.json`` /

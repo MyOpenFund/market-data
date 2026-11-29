@@ -143,6 +143,10 @@ def test_changes_table_tokens():
     assert row["source_symbol"] == token("snap", "AAA UN", SALT)
     assert row["is_active"] is True and row["known_at_basis"] == "load_time"
     assert row["valid_date"] == date(2020, 3, 23)
+    # free text and URLs stay private: they may name the company
+    assert row["reason"] is None and row["reference"] is None
+    assert row["evidence_source"] == "notice"
+    assert res.confirmed.to_pylist()[0]["reason"] == "reason"
 
 
 def _write(tmp_path, lines):

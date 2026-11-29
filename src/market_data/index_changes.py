@@ -282,7 +282,11 @@ def changes_table(
     salt: bytes,
     load_time: datetime,
 ) -> pa.Table:
-    """``confirmed`` as an INDEX_CHANGES table; the member id is replaced by its token."""
+    """``confirmed`` as an INDEX_CHANGES table; the member id is replaced by its token.
+
+    ``reason`` and ``reference`` are published null: a public file's free text and URLs often
+    name the company, which next to the token would undo it. They stay in ``confirmed`` (the
+    caller keeps it private); ``evidence_source`` is published."""
     from open_data_store.contracts.standard.market import INDEX_CHANGES
 
     if load_time.tzinfo is None:
@@ -294,8 +298,8 @@ def changes_table(
             "snapshot_source_code": snapshot_source_code,
             "source_symbol": token(snapshot_source_code, r["member_id"], salt),
             "change": r["change"],
-            "reason": r["reason"],
-            "reference": r["reference"],
+            "reason": None,
+            "reference": None,
             "evidence_source": r["evidence_source"],
             "is_active": True,
             "known_at_basis": KNOWN_AT_BASIS,

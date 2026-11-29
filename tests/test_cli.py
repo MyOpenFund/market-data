@@ -1341,7 +1341,9 @@ def index_export(directory: Path) -> Path:
     return directory
 
 
-def public_file(path: Path) -> Path:
+def public_file(
+    path: Path, rows=PUBLIC_ROWS, reason="synthetic", reference="https://example.org/x"
+) -> Path:
     import csv
 
     from market_data.index_changes import PUBLIC_CHANGES_COLUMNS
@@ -1349,10 +1351,8 @@ def public_file(path: Path) -> Path:
     with path.open("w", newline="") as fh:
         w = csv.writer(fh)
         w.writerow(PUBLIC_CHANGES_COLUMNS)
-        for index, change, ticker, name, day in PUBLIC_ROWS:
-            w.writerow(
-                [index, change, ticker, name, day, "synthetic", "https://example.org/x", "w"]
-            )
+        for index, change, ticker, name, day in rows:
+            w.writerow([index, change, ticker, name, day, reason, reference, "w"])
     return path
 
 
@@ -1454,3 +1454,72 @@ def test_index_reference_refuses_missing_paths(env, run, index_args, capsys):
     assert "usage:" in capsys.readouterr().err
     assert run(*index_args, "--horizon-years", "-1") == EXIT_ERROR
     assert not (env["reports"] / "runs").exists()
+
+
+def test_index_changes_publish_no_reason_or_reference(env, run, index_args):
+    from open_data_store.contracts.standard.market import INDEX_CHANGES
+
+    label = "Alpha Widgets Inc"
+    public_file(
+        Path(index_args[-1]),
+        reason=f"{label} acquired",
+        reference="https://example.org/Alpha Widgets Inc",
+    )
+    assert run(*index_args, "--write") == EXIT_OK
+    (batch,) = pending(env["store"] / "landing", INDEX_CHANGES.table_name)
+    for path in batch.iterdir():
+        assert label.encode() not in path.read_bytes()
+    landed = pq.read_table(batch / "data.parquet")
+    assert label not in json.dumps(landed.to_pylist(), default=str)
+    assert set(landed["reason"].to_pylist()) == {None}
+    assert set(landed["reference"].to_pylist()) == {None}
+    (run_dir,) = (env["reports"] / "runs").iterdir()
+    private = pq.read_table(run_dir / pipeline.INDEX_CONFIRMED_FILE).to_pylist()
+    assert len(private) == 3
+    assert {r["reason"] for r in private} == {f"{label} acquired"}
+    assert {"member_id", "change", "effective_date", "reference", "evidence_source"} <= set(
+        private[0]
+    )
+
+
+def test_index_reference_dry_run_keeps_no_confirmed_file(env, run, index_args):
+    assert run(*index_args) == EXIT_OK
+    assert not (env["reports"] / "runs").exists()
+
+
+def test_changed_input_writes_only_the_differences(env, run, index_args, capsys):
+    from open_data_store.contracts.standard.market import INDEX_CALENDAR, INDEX_CHANGES
+
+    from market_data.tokens import token
+
+    assert run(*index_args, "--write") == EXIT_OK
+    assert publish_pending(env["cfg"]).exit_code == 0
+    added = ("NDX", "add", "EEE", "Epsilon Widgets plc", "2024-03-18")
+    public_file(Path(index_args[-1]), rows=(*PUBLIC_ROWS, added))
+    capsys.readouterr()
+    assert run(*index_args, "--write") == EXIT_OK
+    counts = counts_of(capsys.readouterr().out)
+    assert counts["calendar"] == "0" and counts["changes"] == "1"
+    landing = env["store"] / "landing"
+    assert pending(landing, INDEX_CALENDAR.table_name) == []
+    (batch,) = pending(landing, INDEX_CHANGES.table_name)
+    (row,) = pq.read_table(batch / "data.parquet").to_pylist()
+    assert row["source_symbol"] == token("private_history", "EEE UN Equity", SALT.encode())
+    assert (row["index_code"], row["change"], row["valid_date"]) == (
+        "NDX",
+        "add",
+        date(2024, 3, 18),
+    )
+
+
+def test_calendar_starts_at_the_first_year_of_ruled_indices(env, run, index_args):
+    from open_data_store.contracts.standard.market import INDEX_CALENDAR
+
+    snapshots = Path(index_args[2]) / "index_snapshots.csv"
+    with snapshots.open("a") as fh:
+        fh.write("2019-12-31,IDX9,AAA UN Equity,\n")  # an unruled index, years earlier
+    assert run(*index_args, "--write") == EXIT_OK
+    (batch,) = pending(env["store"] / "landing", INDEX_CALENDAR.table_name)
+    calendar = pq.read_table(batch / "data.parquet")
+    assert min(calendar["valid_date"].to_pylist()).year == 2024
+    assert set(calendar["index_code"].to_pylist()) == {"SPX", "NDX"}
