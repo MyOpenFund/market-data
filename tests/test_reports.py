@@ -17,6 +17,7 @@ from open_data_store.market.coverage import (
     CoverageResult,
 )
 from open_data_store.market.store import MarketInputs
+from open_data_store.sources import SourceInfo
 
 from market_data import pipeline
 from market_data.adapters.base import FetchResult
@@ -614,6 +615,14 @@ def test_store_coverage_reference_mode(monkeypatch):
         )
 
     monkeypatch.setattr(pipeline, "load_market_inputs", lambda *a, **k: inputs)
+    # the sources the inputs carry are declared (file sources), as a published store would hold
+    monkeypatch.setattr(
+        pipeline,
+        "describe_sources",
+        lambda store, present: {
+            c: SourceInfo(code=c, licence="synthetic test licence", origin="file") for c in present
+        },
+    )
     monkeypatch.setattr(pipeline, "coverage", fake_coverage)
     real_unresolved = pipeline.unresolved_members
     reached: list[pa.Table | None] = []
