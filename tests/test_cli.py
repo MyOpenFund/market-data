@@ -431,7 +431,8 @@ def test_openfigi_series_skips_export_dated_and_observed():
         }
     )
     history = {"private_history": SourceInfo("private_history", "synthetic", origin="file")}
-    assert pipeline.openfigi_series(obs, spans, sources=history) == [("tiingo", "AAA")]
+    declared = {**pipeline.declarations(), **history}
+    assert pipeline.openfigi_series(obs, spans, sources=declared) == [("tiingo", "AAA")]
 
 
 def test_landing_root():
@@ -1290,3 +1291,130 @@ def test_corroborating_codes_follow_origin():
     adapters = {"massive": MassiveAdapter, "x": Corroborates}
     assert pipeline.corroborating_codes(infos, adapters) == {"my_broker", "x"}
     assert set(pipeline.shipped_adapter_classes()) == {"massive", "tiingo"}
+
+
+# --- producers fail closed on undeclared codes (final review, Ruling 18) -----------------------
+
+
+class SpyFigi:
+    """``OpenFigiClient.map`` recording every job (none must be sent for an undeclared code)."""
+
+    def __init__(self) -> None:
+        self.jobs: list = []
+
+    def map(self, jobs):
+        self.jobs.extend(jobs)
+        return [None] * len(jobs)
+
+    def close(self) -> None:
+        pass
+
+
+def _spans(*series: tuple[str, str]) -> pa.Table:
+    from market_data.resolve.mapping import SPAN_SCHEMA
+
+    return pa.Table.from_pylist(
+        [{"source_code": c, "source_symbol": s, "first_date": date(2025, 1, 2),
+          "last_date": date(2025, 6, 6)} for c, s in series],
+        schema=SPAN_SCHEMA,
+    )  # fmt: skip
+
+
+def test_openfigi_series_never_asks_for_an_undeclared_code():
+    spans = _spans(("tiingo", "AAA"), ("my_broker", "t_x"), ("nobody", "ZZZ"))
+    installed = pipeline.declarations()
+    assert pipeline.openfigi_series(None, spans, sources=installed) == [("tiingo", "AAA")]
+    unknown = {**installed, "my_broker": None}  # describe_sources' None: nobody declares it
+    assert pipeline.openfigi_series(None, spans, sources=unknown) == [("tiingo", "AAA")]
+    assert pipeline.openfigi_series(None, spans) == [("tiingo", "AAA")]  # installed only
+
+
+@pytest.mark.parametrize("write", [False, True])
+def test_map_refuses_undeclared_codes_up_front(env, write):
+    """A file code's identifiers already published, its spans saved, no declaration anywhere:
+    ``UndeclaredSourceError`` before any OpenFIGI job (dry run included) and nothing landed."""
+    existing = identifiers({"my_broker:t_x": I1, "tiingo:AAA": I1})
+    spy = SpyFigi()
+    landing = env["store"] / "landing"
+    with pytest.raises(pipeline.UndeclaredSourceError) as info:
+        pipeline.map_identifiers(
+            observations=[], spans=[_spans(("my_broker", "t_x"), ("tiingo", "AAA"))],
+            existing=existing, run_id="m", started_at=NOW, write=write, figi_client=spy,
+            landing=landing, reports=env["reports"], load_time=NOW, published={},
+        )  # fmt: skip
+    assert info.value.codes == ("my_broker",)
+    assert "t_x" not in str(info.value)
+    assert spy.jobs == []
+    assert pending(landing, "instrument_identifiers_v1") == []
+    # existing rows alone carry the code: the same refusal
+    with pytest.raises(pipeline.UndeclaredSourceError):
+        pipeline.map_identifiers(
+            observations=[], spans=[], existing=existing, run_id="m", started_at=NOW,
+            write=write, landing=landing, reports=env["reports"], load_time=NOW,
+        )  # fmt: skip
+    # declared (published, or a saved history load's declaration): it runs
+    mine = SourceInfo("my_broker", "synthetic", origin="file")
+    for kw in ({"published": {"my_broker": mine}}, {"extra": [mine]}):
+        result = pipeline.map_identifiers(
+            observations=[], spans=[_spans(("my_broker", "t_x"))], existing=existing,
+            run_id="m", started_at=NOW, write=False, figi_client=spy, load_time=NOW, **kw,
+        )  # fmt: skip
+        assert result.outcome != "error"
+    assert spy.jobs == []  # a file code is never sent either
+
+
+def strip_declarations(env) -> None:
+    """Publish the landed batches as a store from before declarations: the ``sources`` batches
+    dropped, the declared-source check off, and the history loads' saved declarations gone."""
+    import dataclasses
+
+    landing = env["store"] / "landing"
+    for batch in pending(landing, SOURCES.table_name):
+        shutil.rmtree(batch)
+    for saved in (env["reports"] / "runs").glob(f"*/{pipeline.DECLARATION_FILE}"):
+        saved.unlink()
+    contracts = {
+        (c.name, c.major): dataclasses.replace(c, requires_declared_source=False)
+        for c in MARKET_CONTRACTS
+    }
+    contracts[(SOURCES.name, SOURCES.major)] = SOURCES
+    assert publish_pending(env["cfg"], contracts=contracts).exit_code == 0
+
+
+def test_store_coverage_refuses_undeclared_codes(env, run):
+    assert run(*HISTORY_ARGS, "--write") == EXIT_OK
+    assert run("map", "--write", "--no-existing") in (EXIT_OK, EXIT_DEGRADED)
+    strip_declarations(env)
+    as_of = datetime.now(UTC)
+    with Store.open(env["cfg"]) as store:
+        with pytest.raises(pipeline.UndeclaredSourceError) as info:
+            pipeline.store_coverage(store, index_code="IDX1", as_of=as_of)
+        assert info.value.codes == ("private_history",)  # the fixture export's code
+        # explicit corroborating codes: the caller's choice, no declaration read
+        pipeline.store_coverage(store, index_code="IDX1", as_of=as_of, corroborating_sources=())
+
+
+def test_declare_dry_run_reads_the_store(env, run, capsys):
+    set_manifest(env, **BROKER)
+    assert run("declare", "--installed", "massive", "--write") == EXIT_OK
+    assert run("declare", "--from-manifest", "{export}", "--write") == EXIT_OK
+    assert publish_pending(env["cfg"]).exit_code == 0
+    capsys.readouterr()
+    assert run("declare", "--installed", "massive", "tiingo") == EXIT_OK
+    out = capsys.readouterr().out
+    assert "already published massive" in out and "would declare tiingo" in out
+    assert "would declare massive" not in out and "sources=1" in out
+    set_manifest(env, licence="my broker's new terms")
+    assert run("declare", "--from-manifest", "{export}") == EXIT_OK
+    assert "would declare my_broker" in capsys.readouterr().out
+    assert pending(env["store"] / "landing", SOURCES.table_name) == []
+
+
+def test_declare_refuses_two_declarations_of_one_code(tmp_path):
+    a = SourceInfo("my_broker", "terms a", origin="file")
+    b = SourceInfo("my_broker", "terms b", origin="file")
+    kw = dict(run_id="d", started_at=NOW, write=True, landing=tmp_path / "landing")
+    with pytest.raises(ValueError, match="my_broker"):
+        pipeline.declare([a, b], **kw)
+    assert not (tmp_path / "landing").exists()
+    assert pipeline.declare([a, a], **kw).counts == {"sources": 1}
