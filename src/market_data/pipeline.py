@@ -92,6 +92,7 @@ from open_data_store.market.membership import (
 )
 from open_data_store.market.returns import resolve_prices
 from open_data_store.market.store import load_market_inputs
+from open_data_store.sources import SourceInfo, describe_sources
 from open_data_store.writer.batch import write_batch
 
 from market_data.adapters.base import FETCH_KINDS, WHOLE_MARKET_SYMBOL, Adapter, FetchResult
@@ -559,16 +560,29 @@ def archive_spans(archive: RawArchive, adapter: Adapter) -> pa.Table:
     return _mapping.combine_spans(*spans)
 
 
+def _mapping_sources() -> dict[str, SourceInfo | None]:
+    """The declarations the map step reads when its caller passes none: the installed ones
+    (``describe_sources``: no store at hand here) and the history load's code as a file source.
+    ``HISTORY_SOURCE`` is still the only way this step knows the history's code; the in-memory
+    declaration below only makes it export-dated and is never landed."""
+    out = describe_sources()
+    if out.get(HISTORY_SOURCE) is None:
+        out[HISTORY_SOURCE] = SourceInfo(
+            HISTORY_SOURCE, "declared by the history file's manifest", origin="file"
+        )
+    return out
+
+
 def openfigi_series(
     observations: pa.Table | None,
     spans: pa.Table,
     *,
-    export_dated: Iterable[str] = _mapping.EXPORT_DATED_SOURCES,
+    sources: Mapping[str, SourceInfo | None] | None = None,
 ) -> list[tuple[str, str]]:
     """Series worth an OpenFIGI job: a span, no composite observation, and not export-dated
-    (a private export's members map through their own composite FIGIs; their labels never
-    leave the host)."""
-    skip = set(export_dated)
+    (``origin == "file"`` in ``sources``, the declarations by code; default: the map step's;
+    a history file's members map through their own composite FIGIs)."""
+    skip = _mapping.export_dated_codes(_mapping_sources() if sources is None else sources)
     composite = set()
     if observations is not None and observations.num_rows:
         rows = observations.filter(pc.equal(observations["id_scheme"], "composite_figi"))
@@ -592,9 +606,14 @@ def map_identifiers(
     landing: Path | None = None,
     reports: Path | str | None = None,
     load_time: datetime | None = None,
+    sources: Mapping[str, SourceInfo | None] | None = None,
 ) -> StepResult:
     """``build_mapping`` over the inputs (see the module docstring). ``figi_client``: an
-    ``OpenFigiClient`` to ask for the series ``openfigi_series`` selects (None: no request)."""
+    ``OpenFigiClient`` to ask for the series ``openfigi_series`` selects (None: no request).
+    ``sources``: the declarations by code (``describe_sources(store, ...)``); default: the
+    installed ones plus the history load's code as a file source."""
+    if sources is None:
+        sources = _mapping_sources()
     if write and (landing is None or reports is None):
         raise ValueError("map --write needs a landing root and a reports directory")
     # each input cast on its own: the history load's and the archive's schemas differ in
@@ -611,7 +630,7 @@ def map_identifiers(
     figi = None
     asked = 0
     if figi_client is not None:
-        series = openfigi_series(obs, span)
+        series = openfigi_series(obs, span, sources=sources)
         asked = len(series)
         if series:
             answers = figi_client.map([us_ticker_job(sym) for _, sym in series])
@@ -623,6 +642,7 @@ def map_identifiers(
         load_time=load_time or datetime.now(UTC),
         spans=span,
         manual=manual,
+        sources=sources,
     )
     written = None
     run = None

@@ -6,6 +6,10 @@ the identifier observations of each instrument and the dated ``source_symbol`` m
 the store resolves provider series through (``open_data_store.market._mapping``).
 
 Rules
+    - Sources are provenance, not access: a row goes under the source that says it, never one
+      chosen for who may read it. ``sources`` (the declarations by code, as
+      ``open_data_store.sources.describe_sources`` gives them) is an input; a code mapped to
+      None, or absent, is undeclared.
     - One instrument per composite FIGI. Its ``instrument_id`` is opaque, ``"mof:" +
       uuid4().hex`` (random); ids already published (``existing``, found through their
       ``composite_figi`` rows) are reused, never re-minted: determinism across runs comes from
@@ -17,10 +21,11 @@ Rules
       window of the same composite is dropped as stale), else from its OpenFIGI results
       (observations win: OpenFIGI results of a series that has a composite observation are
       ignored).
-    - Export-dated sources (``export_dated_sources``, default ``private_history``: a
-      history-file label is dated at the export) with one candidate: the mapping row covers the
-      series' span, ``valid_date`` = span start, ``valid_to`` = span end + 1 day (half-open);
-      without a span the series is ``no_span`` (never bounded by the export date).
+    - Export-dated sources (declared ``origin == "file"``: a history file's labels are dated at
+      its export, whatever its code; an undeclared code follows the adapter rules) with one
+      candidate: the mapping row covers the series' span, ``valid_date`` = span start,
+      ``valid_to`` = span end + 1 day (half-open); without a span the series is ``no_span``
+      (never bounded by the export date).
     - Every other series: each candidate maps over its own observation window (a missing start
       or end taken from the span), clipped to the span; a closed observation window is honoured.
       Disjoint windows give one mapping row per instrument (a recycled ticker); part of the
@@ -72,7 +77,7 @@ Rules
       value of the overlapping rows differs (close, volume, currency...), so such overlaps
       must carry identical rows or be made disjoint with a manual row.
     - Identifier observations (``OBSERVED_SCHEMES``) keep the observation's ``source_code`` (a
-      label from the private export stays under the restricted ``private_history`` source). A
+      label a history file observed stays under the file's own source). A
       ``composite_figi`` observation is emitted only on its own instrument (the one that
       composite names), never on another company's window; when that instrument has no window
       in the series (a manual override, a candidate outside the span) it is left out. Other
@@ -92,10 +97,12 @@ Rules
       says. An observation without a date takes its instrument's window start.
     - OpenFIGI-derived rows (``composite_figi``, ``figi``, ``share_class_figi``, ``ticker``)
       are dated at the load date and open-ended (present-time answers: never a span start or
-      an exit date), under the series' own source when it is restricted or unregistered (fail
-      closed: a private token's FIGIs stay ``private_history``), else ``openfigi``; they are
-      emitted only for a series whose answer this run applied. A row already published open (same
-      instrument, scheme, value, source) is not emitted again.
+      an exit date), always under ``openfigi`` (what OpenFIGI said, whatever the series'
+      source); they are emitted only for a series whose answer this run applied. A label already
+      published open for the instrument (same scheme and value) under **any** source is not
+      emitted again: a store written when these rows went under the series' own source keeps
+      its rows as they are, never a second copy. When this run closes every such published
+      label (a moved series' labels), the derived row is emitted.
     - Manual mapping (``load_manual_mapping``; a reviewed private CSV at
       ``MOF_MARKET_MANUAL_MAPPING``) wins for every series it names: that series gets only the
       manual rows (source ``manual``, ``link_reason`` as filed, default ``manual``), whatever
@@ -117,10 +124,11 @@ Rules
       export-dated sources, else ``composite_changed``; candidates = published instruments
       the series left or whose dates now belong to another instrument; the series only, no
       label). The open labels the series left on an instrument it no longer maps to (member
-      id, ticker, composite...; not ``cik``) are closed with it, under the series' sources:
-      all of them when no other series of that source still maps to the instrument, else
-      only those the moved series states this run (the rest may be the other series'). The
-      closed ``composite_figi`` row still names the instrument: its id is reused.
+      id, ticker, composite...; not ``cik``) are closed with it, under the series' own source
+      and ``openfigi``: all of them when no other series of that source still maps to the
+      instrument, else only those the moved series states this run (the rest may be the other
+      series'). The closed ``composite_figi`` row still names the instrument: its id is
+      reused.
     - ``known_at`` = ``load_time`` (``collected`` / ``load_time``) for every row (spec §7.3).
       A row identical to the latest published version of its natural key (every column but
       ``known_at``) is not emitted: an identical re-run writes nothing.
@@ -132,13 +140,14 @@ Spans: ``spans_from_fetch_log`` (per series, earliest ``requested_from`` (else
 member whose prices stop before its last snapshot stays mapped on that snapshot), merged by
 ``combine_spans``.
 
-Issuer link (spec §7.1, V0 call): ``link_issuers`` adds ``cik`` rows (source ``sec``) for
-instruments whose current ticker is in the SEC ``company_tickers.json`` map. Current: the
+Issuer link (spec §7.1, V0 call): ``link_issuers`` adds ``cik`` rows, always under ``sec``
+(provenance: the SEC map says it), for instruments whose current ticker is in the SEC
+``company_tickers.json`` map. Current: the
 instrument's latest mapping window ends within ``max_staleness_days`` of ``as_of`` (required),
 and its ticker is the latest ticker row still open at ``as_of``. Dead names get none. A ticker
 claimed by two current instruments, or mapped to two CIKs, links nothing (never a guess).
-Re-runs are idempotent (an unchanged published cik row is not re-emitted; a changed one is
-closed and replaced).
+Re-runs are idempotent (an open cik row with the same CIK, under any source, is not
+re-emitted; one with another CIK is closed and replaced under ``sec``).
 """
 
 from __future__ import annotations
@@ -148,7 +157,7 @@ import os
 import re
 import uuid
 from collections import defaultdict
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -159,12 +168,7 @@ import pyarrow.compute as pc
 from open_data_store.contracts.rules import conform
 from open_data_store.contracts.standard.market import INSTRUMENT_IDENTIFIERS, LINK_REASONS
 from open_data_store.market.asof import latest
-from open_data_store.sources import (
-    SOURCE_CODE_PATTERN,
-    SourceInfo,
-    discover_sources,
-    restricted_codes,
-)
+from open_data_store.sources import SOURCE_CODE_PATTERN, SourceInfo
 
 from market_data.adapters.base import RAW_SYMBOL_SCHEMA
 
@@ -175,7 +179,6 @@ __all__ = [
     "AMBIGUOUS_SEVERAL_COMPOSITES",
     "AMBIGUOUS_WINDOW_CLOSED",
     "CURRENT_MAX_STALENESS_DAYS",
-    "EXPORT_DATED_SOURCES",
     "LABELS_LEFT_OUT_SCHEMA",
     "LABEL_ANSWER_NOT_APPLIED",
     "LABEL_COMPOSITE_NOT_MAPPED",
@@ -203,6 +206,7 @@ __all__ = [
     "MappingResult",
     "build_mapping",
     "combine_spans",
+    "export_dated_codes",
     "link_issuers",
     "load_manual_mapping",
     "spans_from_dates",
@@ -242,9 +246,6 @@ LABEL_SEVERAL_WINDOWS = "several_windows"
 LABEL_ANSWER_NOT_APPLIED = "answer_not_applied"
 # A non-export symbol observed in a list (a symbols fetch) but never priced: not a series.
 LISTED_NOT_PRICED = "listed_not_priced"
-# Sources whose identifier observations are dated at an export, not at the dates they describe
-# (the history-file adapter's default source code): their spans, not their dates, bound them.
-EXPORT_DATED_SOURCES = ("private_history",)
 # An OpenFIGI answer describes the present: it maps a series only while the series' span ended
 # at most this many days before the load (a dead series' symbol may name someone else now).
 MAX_OPENFIGI_AGE_DAYS = 30
@@ -378,6 +379,17 @@ def _row(
 
 def _natural_key(row: Mapping[str, Any]) -> tuple:
     return tuple(row[k] for k in _KEY)
+
+
+def _label(row: Mapping[str, Any]) -> tuple[str, str, str]:
+    """What a row says, whoever says it: instrument, scheme, value."""
+    return row["instrument_id"], row["id_scheme"], row["id_value"]
+
+
+def export_dated_codes(sources: Mapping[str, SourceInfo | None]) -> frozenset[str]:
+    """The export-dated source codes: those declared ``origin == "file"`` (a history file's
+    labels are dated at its export, not at the dates they describe)."""
+    return frozenset(c for c, info in sources.items() if info is not None and info.origin == "file")
 
 
 def _later_end(a: date | None, b: date | None) -> date | None:
@@ -830,16 +842,15 @@ def _labels_left_behind(
     windows_of: Mapping[Series, list[_Window]],
     in_scope: set[str],
     manual_given: bool,
-    derived_source: Any,
     load: datetime,
 ) -> list[dict[str, Any]]:
     """Closing rows (``valid_to = valid_date``) for the open published labels a moved series
     left on the instruments it no longer maps to (``left``). Labels carry a source, not a
-    series: under the moved series' sources (its own, and where its OpenFIGI-derived rows
-    go), every open label of ``_MOVED_LABEL_SCHEMES`` is closed when no other series of that
-    source still maps to the instrument after this run; when one does, only the labels the
-    moved series states this run (now on its new instrument) are closed. A label this run
-    emits on the instrument is never closed."""
+    series: under the moved series' sources (its own, and ``openfigi`` where every series'
+    OpenFIGI-derived rows go), every open label of ``_MOVED_LABEL_SCHEMES`` is closed when no
+    other series of that source still maps to the instrument after this run; when one does,
+    only the labels the moved series states this run (now on its new instrument) are closed. A
+    label this run emits on the instrument is never closed."""
     if not any(left.values()):
         return []
     stays: dict[str, set[Series]] = defaultdict(set)  # instrument -> series mapped after the run
@@ -861,7 +872,7 @@ def _labels_left_behind(
         said[(r["source_code"], r["source_symbol"])].add((r["id_scheme"], r["id_value"]))
     out: dict[tuple, dict[str, Any]] = {}
     for s, gone in left.items():
-        for source in {s[0], derived_source(s[0])}:
+        for source in {s[0], OPENFIGI_SOURCE}:
             for r in prior:
                 inst, scheme = r["instrument_id"], r["id_scheme"]
                 if inst not in gone or r["source_code"] != source or not _is_open(r):
@@ -870,7 +881,7 @@ def _labels_left_behind(
                     continue
                 if (inst, source, scheme, r["id_value"]) in emitted:
                     continue
-                shared = any(source in (o[0], derived_source(o[0])) for o in stays[inst] - {s})
+                shared = any(source in (o[0], OPENFIGI_SOURCE) for o in stays[inst] - {s})
                 if shared and (scheme, r["id_value"]) not in said[s]:
                     continue  # may be the label of a series still mapped here
                 out[_natural_key(r)] = _row(
@@ -888,10 +899,8 @@ def build_mapping(
     load_time: datetime,
     spans: pa.Table | None = None,
     manual: pa.Table | None = None,
-    export_dated_sources: Collection[str] = EXPORT_DATED_SOURCES,
+    sources: Mapping[str, SourceInfo | None],
     max_openfigi_age_days: int = MAX_OPENFIGI_AGE_DAYS,
-    restricted: frozenset[str] | None = None,
-    registered: frozenset[str] | None = None,
 ) -> MappingResult:
     """``INSTRUMENT_IDENTIFIERS`` rows (identifier observations and ``source_symbol`` mapping
     rows) plus the unresolved and ambiguous series and the labels left out. See the module
@@ -901,18 +910,16 @@ def build_mapping(
     ``figi_results``: ``openfigi.FIGI_RESULT_SCHEMA`` rows; ``existing``: the published
     ``INSTRUMENT_IDENTIFIERS`` rows (read latest here; ``load_time`` must be after every one of
     their ``known_at``); ``spans``: ``SPAN_SCHEMA``; ``manual``: ``MANUAL_SCHEMA``
-    (``load_manual_mapping``); ``export_dated_sources``: sources whose labels are dated at an
-    export (the span rule); ``max_openfigi_age_days``: how long after a series' span ends an
-    OpenFIGI (present-time) answer may still map it; ``restricted`` / ``registered``:
-    restricted and registered source codes (default: the registry's)."""
+    (``load_manual_mapping``); ``sources``: the source declarations by code
+    (``open_data_store.sources.describe_sources``: installed and stored), whose
+    ``origin == "file"`` codes are export-dated (the span rule); a code mapped to None or absent
+    is undeclared and follows the adapter rules; ``max_openfigi_age_days``: how long after a
+    series' span ends an OpenFIGI (present-time) answer may still map it."""
     load = _check_load_time(load_time)
     if max_openfigi_age_days < 0:
         raise ValueError("max_openfigi_age_days must be >= 0")
     load_date = load.astimezone(UTC).date()
-    registry = discover_sources() if registered is None else None
-    registered = frozenset(registry) if registry is not None else frozenset(registered)
-    restricted = restricted_codes(registry) if restricted is None else frozenset(restricted)
-    export_dated = frozenset(export_dated_sources)
+    export_dated = export_dated_codes(sources)
     obs = _observation_rows(observations)
     figi = _figi_rows(figi_results)
     span_of = _span_map(spans)
@@ -1192,10 +1199,6 @@ def build_mapping(
                  MANUAL_SOURCE, load, m["link_reason"] or "manual")
         )  # fmt: skip
 
-    def derived_source(code: str) -> str:
-        """Where the OpenFIGI-derived rows of a series of source ``code`` go."""
-        return code if code in restricted or code not in registered else OPENFIGI_SOURCE
-
     left_out: dict[tuple[Series, str], int] = defaultdict(int)
     published_labels = {
         (r["instrument_id"], r["source_code"], r["id_value"])
@@ -1236,29 +1239,42 @@ def build_mapping(
             _row(w.instrument_id, r["id_scheme"], r["id_value"], r["valid_date"] or w.start,
                  r["valid_to"], r["source_code"], load)
         )  # fmt: skip
-    published_open = {
-        (r["instrument_id"], r["id_scheme"], r["id_value"], r["source_code"])
-        for r in prior
-        if r["valid_to"] is None or r["valid_to"] > r["valid_date"]
-    }
+    # the open published labels, whatever their source (an earlier rule put OpenFIGI-derived
+    # labels under the series' own source): instrument, scheme, value -> their natural keys
+    published_open: dict[tuple[str, str, str], list[tuple]] = defaultdict(list)
+    for r in prior:
+        if _is_open(r):
+            published_open[_label(r)].append(_natural_key(r))
+    held: list[dict[str, Any]] = []  # derived rows a published open label already states
     for r in figi:
         s = (r["source_code"], r["source_symbol"])
         w = applied.get(s)
         if s not in via_openfigi or w is None or r["composite_figi"] != w.composite:
             continue
-        # present-time answers: dated at the load, under the series' source when restricted
-        # or unregistered (fail closed), emitted only when not already published open
-        source = derived_source(s[0])
+        # present-time answers: dated at the load, always under openfigi (provenance), emitted
+        # only when no published label of the instrument, under any source, says it already
         for scheme in ("composite_figi", "figi", "share_class_figi", "ticker"):
-            if r[scheme] and (w.instrument_id, scheme, r[scheme], source) not in published_open:
-                labels.append(
-                    _row(w.instrument_id, scheme, r[scheme], load_date, None, source, load)
-                )
+            if not r[scheme]:
+                continue
+            row = _row(w.instrument_id, scheme, r[scheme], load_date, None, OPENFIGI_SOURCE, load)
+            (held if _label(row) in published_open else labels).append(row)
 
     in_scope = {f"{s[0]}:{s[1]}" for s in scope}
     closing = _labels_left_behind(
-        left, prior, labels, obs, windows_of, in_scope, manual_given, derived_source, load
+        left, prior, labels, obs, windows_of, in_scope, manual_given, load
     )
+    # a held row whose published labels this run closes (a moved series' labels) is emitted:
+    # the answer still states it; one whose own key is being closed keeps that row open instead
+    closed = {_natural_key(r) for r in closing}
+    for row in held:
+        if not all(k in closed for k in published_open[_label(row)]):
+            continue
+        key = _natural_key(row)
+        if key in closed:
+            closing = [c for c in closing if _natural_key(c) != key]
+            closed.discard(key)
+        else:
+            labels.append(row)
 
     # close published mapping rows this run supersedes
     emitted = {_natural_key(r) for r in mapping}
@@ -1315,7 +1331,7 @@ def link_issuers(
     load_time: datetime,
     as_of: date,
     max_staleness_days: int = CURRENT_MAX_STALENESS_DAYS,
-    sources: Mapping[str, SourceInfo] | None = None,
+    sources: Mapping[str, SourceInfo | None] | None = None,
 ) -> pa.Table:
     """``identifiers`` plus a ``cik`` row (source ``sec``) for each current instrument whose
     current ticker is in ``sec_tickers`` (the SEC ``company_tickers.json`` map: columns ``cik``,
@@ -1325,22 +1341,17 @@ def link_issuers(
     written as 10 digits; ``valid_date`` is the load date (the map is a present-time
     observation), open-ended; ``known_at`` = ``load_time`` (``collected`` / ``load_time``).
 
-    Idempotent: an instrument whose published ``sec`` cik row (read latest) already holds the
-    CIK gets nothing new; open cik rows holding another CIK, whatever their source (``sec``,
-    one of the instrument's series sources, or a source its series no longer have), are
-    closed (re-emitted with ``valid_to = valid_date`` under their own source) and the new one
-    added. Feeding the output back in at the same ``load_time`` adds nothing; closing a row
-    published at this very ``load_time`` raises.
+    Provenance: the row is always under ``sec`` (the SEC map is what says it), whatever series
+    carry the instrument; ``sources`` (the declarations by code) is accepted for symmetry with
+    ``build_mapping`` and changes nothing.
 
-    Closed (empty-window) mapping rows never count as series of an instrument. Source of the
-    row: ``sec`` when the instrument has at least one live series (an open
-    ``source_symbol`` window reaching ``as_of - max_staleness_days``) of an open source (a dead
-    open series never publishes a link found through a private one); otherwise (known only
-    through restricted series, e.g. a private token) the most restrictive of its series'
-    sources, so the link never makes a private-only instrument visible to a default read.
-    Most restrictive: no_public_display, then no_ml_training, then the code (alphabetical).
-    ``sources`` is the registry (default: ``discover_sources()``); an unregistered code counts
-    as restricted."""
+    Idempotent: an instrument with an open cik row holding the CIK, under any source (``sec``,
+    or the series' own source where an earlier rule put the link), gets nothing new; open cik
+    rows holding another CIK, whatever their source, are closed (re-emitted with ``valid_to =
+    valid_date`` under their own source) and the new one added under ``sec``. Feeding the
+    output back in at the same ``load_time`` adds nothing; closing a row published at this
+    very ``load_time`` raises. Closed (empty-window) mapping rows never make an instrument
+    current."""
     load = _check_load_time(load_time)
     if not isinstance(as_of, date) or isinstance(as_of, datetime):
         raise TypeError("as_of must be a date")
@@ -1348,36 +1359,7 @@ def link_issuers(
         raise ValueError("max_staleness_days must be >= 0")
     _require(sec_tickers, ("cik", "ticker"), "sec_tickers")
     rows = latest(identifiers, _KEY).to_pylist() if identifiers.num_rows else []
-    registry = discover_sources() if sources is None else dict(sources)
     floor = as_of - timedelta(days=max_staleness_days)
-    # series sources per instrument, from open (non-empty) windows; "live" ones reach floor
-    series_sources: dict[str, set[str]] = defaultdict(set)
-    live_sources: dict[str, set[str]] = defaultdict(set)
-    for r in rows:
-        if r["id_scheme"] != SYMBOL_SCHEME:
-            continue
-        if r["valid_to"] is not None and r["valid_to"] <= r["valid_date"]:
-            continue  # closed: says nothing about the instrument any more
-        code = r["id_value"].partition(":")[0]
-        series_sources[r["instrument_id"]].add(code)
-        if r["valid_to"] is None or r["valid_to"] - _DAY >= floor:
-            live_sources[r["instrument_id"]].add(code)
-
-    def link_source(inst: str) -> str:
-        if any(c in registry and registry[c].access == "open" for c in live_sources[inst]):
-            return SEC_SOURCE  # an open series trades it now
-        codes = series_sources.get(inst, set())
-        if not codes:
-            return SEC_SOURCE  # pragma: no cover - a current instrument has a series
-
-        def strictness(code: str) -> tuple:
-            info = registry.get(code)
-            if info is None:
-                return (False, False, code)
-            return (not info.no_public_display, not info.no_ml_training, code)
-
-        return min(codes, key=strictness)
-
     last: dict[str, date] = {}  # instrument -> last mapped date (date.max while open)
     for r in rows:
         if r["id_scheme"] != SYMBOL_SCHEME:
@@ -1418,9 +1400,8 @@ def link_issuers(
             raise ValueError("sec_tickers holds a CIK that is not a number") from None
         ciks[_norm_ticker(ticker)].add(f"{number:010d}")
 
-    # the open cik rows of each instrument, whatever their source: an earlier link may sit
-    # under sec, under one of the instrument's series sources or under a source the
-    # instrument has since lost (the link's source moves as series come and go)
+    # the open cik rows of each instrument, whatever their source: an earlier rule put the
+    # link under one of the instrument's series sources (even one it has since lost)
     published: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in rows:
         if r["id_scheme"] == "cik" and _is_open(r):
@@ -1432,16 +1413,9 @@ def link_issuers(
         if len(insts) != 1 or len(ciks.get(t, ())) != 1:
             continue
         inst, cik = next(iter(insts)), next(iter(ciks[t]))
-        source = link_source(inst)
         old = published.get(inst, [])
-        same = [
-            r
-            for r in old
-            if r["id_value"] == cik
-            and (r["source_code"] == SEC_SOURCE or r["source_code"] in series_sources[inst])
-        ]
-        if any(r["source_code"] == source for r in same) or (same and source != SEC_SOURCE):
-            continue  # unchanged (a restricted link never moves for a mere source change)
+        if any(r["id_value"] == cik for r in old):
+            continue  # unchanged: the CIK is already said, whoever said it
         for r in old:
             if r["id_value"] == cik:
                 continue
@@ -1451,7 +1425,7 @@ def link_issuers(
                 _row(inst, "cik", r["id_value"], r["valid_date"], r["valid_date"],
                      r["source_code"], load)
             )  # fmt: skip
-        new.append(_row(inst, "cik", cik, load_date, None, source, load))
+        new.append(_row(inst, "cik", cik, load_date, None, SEC_SOURCE, load))
     base = identifiers.select(_SCHEMA.names).cast(_SCHEMA)
     table = pa.concat_tables([base, pa.Table.from_pylist(new, schema=_SCHEMA)])
     return conform(INSTRUMENT_IDENTIFIERS, table) if table.num_rows else table
