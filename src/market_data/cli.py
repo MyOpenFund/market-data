@@ -13,18 +13,30 @@ adapters allowed). Published identifiers are read from the store (``OPEN_DATA_ST
 Commands:
 
 - ``load-history --dir PATH [--previous-snapshots PARQUET]``: a history-file export.
+- ``declare (--from-manifest DIR | --installed CODE [CODE ...])``: only a ``sources`` batch: a
+  history manifest's declaration, or installed ones (``pipeline.declarations``), for rows
+  already published (no reload). Without ``--write`` it lists what it would land.
 - ``fetch --source massive|tiingo [--kind K] [--date D | --from D --to D] [--symbols ...]``.
 - ``map [--observations PARQUET ...] [--spans PARQUET ...] [--existing PARQUET | --no-existing]
   [--openfigi]``: defaults to the newest history load's observations and spans, plus the
   archived symbols and prices of every allowed adapter; ``--no-existing`` is required for a
   first mapping (no published identifiers), so ids are never re-minted by accident.
-- ``build --source massive|tiingo [--identifiers PARQUET] [--all-symbols]``: restricted to the
+- ``build --source massive|tiingo [--identifiers PARQUET] [--all-symbols]``: limited to the
   source's mapped universe (``--all-symbols``: every archived symbol, an explicit choice).
 - ``report [--index CODE [--as-of T] [--precedence ...] [--snapshot-precedence ...]
-  [--allowed-restricted ...] [--staleness-days N] [--max-missing-share X]
+  [--staleness-days N] [--max-missing-share X]
   [--min-delisting-gap-sessions N]]``: the newest pieces merged into ``<run_id>-report.json`` /
   ``.md``, with the store's coverage of the index (defaults: the store recipes'); without
   ``--index`` the report is degraded (``coverage_not_run``).
+
+Declarations: every ``--write`` landing carries the declarations of its rows' source codes that
+differ from the store's published ones (``pipeline``'s module docstring). Those are read from the
+store when it is configured (``OPEN_DATA_STORE_DATA_ROOT`` and ``OPEN_DATA_STORE_CATALOG``); else,
+and in a dry run, none is (every declaration lands; a dry run lists them all), except for
+``declare``, whose dry run reads the store when configured and says which declarations would land
+and which are already published. ``map`` also reads
+them when it reads the published identifiers, and takes the newest history load's declaration
+from its run directory (its rows may not be published yet).
 
 A usage error (arguments, missing paths, an adapter not allowed, an unregistered source code)
 is refused before any work: exit 2, a message on stderr, no run record and no report.
@@ -53,6 +65,7 @@ from open_data_store.market.coverage import (
     DEFAULT_MIN_DELISTING_GAP_SESSIONS,
 )
 from open_data_store.market.membership import DEFAULT_STALENESS_DAYS
+from open_data_store.sources import SourceInfo
 
 from market_data import pipeline
 from market_data.adapters.base import Adapter, allowed_adapters, load_adapters
@@ -134,6 +147,19 @@ def _store_identifiers() -> pa.Table:
     return table.select(schema.names).cast(schema)
 
 
+def _published_sources() -> dict[str, SourceInfo]:
+    """The store's published declarations (``published_sources``); empty when no store is
+    configured (every declaration then lands)."""
+    from open_data_store.config import ENV_CATALOG, ENV_DATA_ROOT, StoreConfig
+    from open_data_store.reader import Store
+    from open_data_store.sources import published_sources
+
+    if not (os.environ.get(ENV_DATA_ROOT) and os.environ.get(ENV_CATALOG)):
+        return {}
+    with Store.open(StoreConfig.from_env()) as store:
+        return published_sources(store)
+
+
 def _identifiers(path: Path | None) -> pa.Table:
     if path is not None:
         schema = INSTRUMENT_IDENTIFIERS.schema
@@ -162,7 +188,44 @@ def _load_history(args: argparse.Namespace, run_id: str, started: datetime) -> p
         landing=landing,
         reports=reports,
         previous_snapshots=previous,
+        published=_published_sources() if args.write else None,
         **options,
+    )
+
+
+def _declare(args: argparse.Namespace, run_id: str, started: datetime) -> pipeline.StepResult:
+    from market_data.adapters.file import read_declaration
+
+    landing = None
+    if args.write:
+        landing, _ = _write_needs(args)
+    if args.from_manifest is not None:
+        infos = [read_declaration(args.from_manifest)]
+    else:
+        installed = pipeline.declarations()
+        unknown = sorted(set(args.installed) - set(installed))
+        if unknown:  # source codes, not labels: safe to name
+            raise UsageError(
+                f"--installed names code(s) {unknown} nobody installed declares "
+                f"(installed: {sorted(installed)})"
+            )
+        infos = [installed[c] for c in dict.fromkeys(args.installed)]
+    # the store's declarations whenever it is configured (a dry run then says what lands)
+    published = _published_sources()
+    if not args.write:
+        changed = {i.code for i in pipeline.changed_declarations(infos, published)}
+        for i in infos:
+            if i.code in changed:
+                print(f"  would declare {i.code} (origin {i.origin}): {i.licence}")
+            else:
+                print(f"  already published {i.code} (origin {i.origin}): unchanged")
+    return pipeline.declare(
+        infos,
+        run_id=run_id,
+        started_at=started,
+        write=args.write,
+        landing=landing,
+        published=published,
     )
 
 
@@ -227,12 +290,15 @@ def _map(args: argparse.Namespace, run_id: str, started: datetime) -> pipeline.S
     reports = _reports(args)
     if args.write:
         landing, reports = _write_needs(args)
+    from_store = args.existing is None and not args.no_existing
     if args.existing is not None:
         existing = _identifiers(args.existing)
     elif args.no_existing:
         existing = None
     else:
         existing = _store_identifiers()
+    # the store's declarations whenever the store is read (a dry run then says what a write does)
+    published = _published_sources() if args.write or from_store else {}
     observations = [pq.read_table(p) for p in args.observations or []]
     spans = [pq.read_table(p) for p in args.spans or []]
     if not args.observations and reports is not None:
@@ -241,6 +307,10 @@ def _map(args: argparse.Namespace, run_id: str, started: datetime) -> pipeline.S
     if not args.spans and reports is not None:
         found = pipeline.saved_artifacts(reports, "load-history", pipeline.SPANS_FILE)
         spans += [pq.read_table(p) for p in found]
+    extra = []
+    if reports is not None:  # the newest history load's declaration: maybe not published yet
+        found = pipeline.saved_artifacts(reports, "load-history", pipeline.DECLARATION_FILE)
+        extra = pipeline.saved_declarations(found)
     archive_path = _path(args.archive, ARCHIVE_ENV)
     if archive_path is not None:
         archive = RawArchive(archive_path)
@@ -275,6 +345,8 @@ def _map(args: argparse.Namespace, run_id: str, started: datetime) -> pipeline.S
             write=args.write,
             landing=landing,
             reports=reports,
+            published=published,
+            extra=extra,
         )
     finally:
         if client is not None:
@@ -304,6 +376,7 @@ def _build(args: argparse.Namespace, run_id: str, started: datetime) -> pipeline
             started_at=started,
             write=args.write,
             landing=landing,
+            published=_published_sources() if args.write else None,
         )
     finally:
         _close(adapter)
@@ -313,26 +386,17 @@ def _coverage(args: argparse.Namespace):
     """The store's coverage of ``--index`` (None without ``--index``: ``coverage_not_run``)."""
     if args.index is None:
         return None
-    from open_data_store import sources
     from open_data_store.config import StoreConfig
     from open_data_store.reader import Store
 
     as_of = args.as_of or datetime.now(UTC)
     if as_of.tzinfo is None or as_of.utcoffset() is None:
         raise UsageError("--as-of must carry a UTC offset, e.g. 2026-11-20T21:00:00+00:00")
-    registry = sources.discover_sources()
-    allowed = args.allowed_restricted
-    if allowed is None:  # the operator's own store: every registered restricted source
-        allowed = sorted(sources.restricted_codes(registry))
-    unknown = sorted(set(allowed) - set(registry))
-    if unknown:  # source codes, not labels: safe to name
-        raise UsageError(f"--allowed-restricted names unregistered source code(s) {unknown}")
     with Store.open(StoreConfig.from_env()) as store:
         return pipeline.store_coverage(
             store,
             index_code=args.index,
             as_of=as_of,
-            allowed_restricted=allowed,
             precedence=args.precedence,
             snapshot_precedence=args.snapshot_precedence,
             staleness_days=args.staleness_days,
@@ -354,6 +418,7 @@ def _report(args: argparse.Namespace, run_id: str, started: datetime) -> pipelin
 
 _BODIES: dict[str, Body] = {
     "load-history": _load_history,
+    "declare": _declare,
     "fetch": _fetch,
     "map": _map,
     "build": _build,
@@ -407,9 +472,15 @@ def _record(step: str, args: argparse.Namespace, result: pipeline.StepResult) ->
 
 
 def _step_source(step: str, args: argparse.Namespace) -> str | None:
-    """The source a step's pieces are keyed by, the same whether it fails or succeeds."""
+    """The source a step's pieces are keyed by, the same whether it fails or succeeds: a history
+    load's is its manifest's ``source_code`` (None when the manifest cannot be read)."""
     if step == "load-history":
-        return pipeline.HISTORY_SOURCE
+        from market_data.adapters.file import HistoryFileError, read_declaration
+
+        try:
+            return read_declaration(args.dir).code
+        except HistoryFileError:
+            return None
     return getattr(args, "source", None)
 
 
@@ -458,6 +529,13 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--previous-snapshots", type=Path)
     p.add_argument("--max-non-session-share", type=float)
 
+    p = sub.add_parser(
+        "declare", parents=[common, landing], help="land only source declarations (no rows)"
+    )
+    door = p.add_mutually_exclusive_group(required=True)
+    door.add_argument("--from-manifest", type=Path, metavar="DIR", help="a history export")
+    door.add_argument("--installed", nargs="+", metavar="CODE", help="installed declarations")
+
     p = sub.add_parser("fetch", parents=[common], help="fetch into the raw archive")
     p.add_argument("--source", required=True, choices=PROVIDER_SOURCES)
     p.add_argument("--kind", default="prices", choices=("prices", "actions", "symbols"))
@@ -488,11 +566,6 @@ def _parser() -> argparse.ArgumentParser:
         nargs="*",
         default=[],
         help="index-snapshot source precedence for membership (separate from prices')",
-    )
-    p.add_argument(
-        "--allowed-restricted",
-        nargs="*",
-        help="restricted sources read (default: every registered one: your own store)",
     )
     p.add_argument("--staleness-days", type=int, default=DEFAULT_STALENESS_DAYS)
     p.add_argument("--max-missing-share", type=float, default=DEFAULT_MAX_MISSING_SHARE)

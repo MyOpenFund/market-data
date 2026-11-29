@@ -6,11 +6,14 @@ and writes nothing (a dry run):
 ``load_history``
     The history-file adapter (``FileHistory.build_all``): landing batches for ``prices``,
     ``corporate_actions``, ``vendor_total_return``, ``index_snapshots`` and ``fetch_log``
-    (producer ``PRODUCER``, rows of source ``private_history``), and, in the step's private run
-    directory, ``observations.parquet`` (the only place the export's labels live) and
+    (producer ``PRODUCER``, rows of the code the export's manifest declares), and, in the step's
+    private run directory, ``observations.parquet`` (the only place the export's labels live),
     ``spans.parquet`` (per member, from the fetch log and every filed snapshot, a restated
-    load included) for ``map``. Those two
+    load included) and ``sources.parquet`` (the manifest's declaration) for ``map``. Those
     are written first: batches that landed without them could never be mapped.
+``declare``
+    Only a ``sources`` batch: declarations given by the caller (a manifest's, installed
+    adapters'), for a store whose rows are already published (no reload).
 ``plan_fetch`` / ``fetch``
     The requests a fetch would make and the quota they would spend (dry run); with ``write``,
     every FetchResult the adapter yields is put in the raw archive as it arrives (an ``error``
@@ -23,7 +26,7 @@ and writes nothing (a dry run):
     directory: they hold source symbols, never published).
 ``build``
     ``build_prices`` / ``build_actions`` / ``build_fetch_log`` over the archive of one source,
-    restricted to the symbols given (the CLI passes the source's mapped universe): landing
+    limited to the symbols given (the CLI passes the source's mapped universe): landing
     batches for ``prices``, ``corporate_actions`` and ``fetch_log``. The published fetch log
     holds **prices fetches only**: the contract has no kind column, and an actions or symbols
     fetch would read as price coverage; every kind is still counted in the run summary. An
@@ -35,13 +38,24 @@ and writes nothing (a dry run):
     ``<run_id>-report.json`` / ``.md`` (``reports.write_report``). The report requires coverage:
     without it the reason ``coverage_not_run`` degrades it.
 
+Declarations (Chantier 2 Spec §5.2): every landing of a step carries, in one ``sources`` batch
+(``SOURCES``), the declaration of each ``source_code`` its batches hold whose declaration differs
+from the published one (``published``: ``open_data_store.sources.published_sources``; none
+given, or no store configured: every one lands, a same-content vintage at worst). A code with no
+declaration at all raises ``UndeclaredSourceError`` before any batch is written: its rows would
+not be published (left pending by the publisher, an error in its run report). The declarations a
+step knows: the installed ones (``declarations``), the store's, and the step's own (a
+manifest's). Producers fail closed on an undeclared code (``map_identifiers``,
+``openfigi_series``, ``store_coverage``); readers (``api.prices``) stay permissive.
+
 Run directory and pieces: a ``--write`` step keeps ``<reports>/runs/<run_id>/summary.json`` (its
 ``RunSummary`` as a dict, label-free) plus its private artifacts; ``reports`` is
 ``MOF_MARKET_REPORTS``, a private path outside any git checkout. ``report`` reads the newest
-``summary.json`` per (step, source, kind) (the source of a history load is ``private_history``,
-failed or not, so a later success supersedes a failure); a ``fetch`` piece is left out for a
-source that has a ``build`` piece (the build re-reads every archived fetch of the source: a
-superset).
+``summary.json`` per (step, source, kind) (the source of a history load is its manifest's
+``source_code``, failed or not, so a later success supersedes a failure; a load whose manifest
+could not be read has none, and any later history load supersedes it); a ``fetch`` piece is left
+out for a source that has a ``build`` piece (the build re-reads every archived fetch of the
+source: a superset).
 
 Step outcome: ``error`` when the step raised; else ``degraded`` when the summary has a reason in
 the step's scope (``STEP_SCOPES``: a fetch is judged on failed fetches and on having recorded a
@@ -76,6 +90,7 @@ from open_data_store.contracts.standard.market import (
     PRICES,
     VENDOR_TOTAL_RETURN,
 )
+from open_data_store.contracts.standard.sources import SOURCES
 from open_data_store.market.asof import latest, sessions
 from open_data_store.market.coverage import (
     COVERAGE_PER_MEMBER_SCHEMA,
@@ -92,6 +107,13 @@ from open_data_store.market.membership import (
 )
 from open_data_store.market.returns import resolve_prices
 from open_data_store.market.store import load_market_inputs
+from open_data_store.sources import (
+    SourceInfo,
+    describe_sources,
+    discover_sources,
+    infos_from_table,
+    sources_table,
+)
 from open_data_store.writer.batch import write_batch
 
 from market_data.adapters.base import FETCH_KINDS, WHOLE_MARKET_SYMBOL, Adapter, FetchResult
@@ -104,17 +126,20 @@ from market_data.resolve.openfigi import figi_results, us_ticker_job
 
 __all__ = [
     "DEFAULT_MIC",
-    "HISTORY_SOURCE",
     "PRODUCER",
     "STEPS",
     "STEP_SCOPES",
     "FetchPlan",
     "PlannedRequest",
     "StepResult",
+    "UndeclaredSourceError",
     "archive_observations",
     "archive_spans",
     "build",
+    "changed_declarations",
     "corroborating_codes",
+    "declarations",
+    "declare",
     "fetch",
     "landing_root",
     "load_history",
@@ -129,22 +154,24 @@ __all__ = [
     "store_coverage",
     "vendor_adjusted",
     "saved_artifacts",
+    "saved_declarations",
     "summarize_safely",
 ]
 
 PRODUCER = "market-data"
-HISTORY_SOURCE = "private_history"
 DEFAULT_MIC = "XNYS"
 RUNS_DIR = "runs"
 SUMMARY_FILE = "summary.json"
 OBSERVATIONS_FILE = "observations.parquet"
 SPANS_FILE = "spans.parquet"
-STEPS = ("load-history", "fetch", "map", "build", "report")
+DECLARATION_FILE = "sources.parquet"  # a history load's declaration, for ``map``
+STEPS = ("load-history", "declare", "fetch", "map", "build", "report")
 # A fetch step that archived nothing of its kind (a step-level reason, not a report one).
 FETCHES_NOT_RECORDED = "fetches_not_recorded"
 # The reasons a step is judged on (``report``: all of them).
 STEP_SCOPES: Mapping[str, tuple[str, ...]] = {
     "load-history": ("fetch_logs_not_recorded", "failed_fetches", "unusable_cash_actions"),
+    "declare": (),
     "fetch": ("failed_fetches",),  # plus FETCHES_NOT_RECORDED for its own kind
     "map": ("mapping_not_recorded", "unresolved_identifiers", "ambiguous_identifiers"),
     "build": ("fetch_logs_not_recorded", "failed_fetches", "unusable_cash_actions"),
@@ -268,22 +295,107 @@ def saved_artifacts(reports: Path | str, step: str, name: str) -> list[Path]:
     return []
 
 
+# --- declarations -------------------------------------------------------------------------------
+
+
+class UndeclaredSourceError(ValueError):
+    """Rows of source codes nobody declares: refused before any batch is written (they would not
+    be published: left pending by the publisher). ``codes``: the codes, sorted."""
+
+    def __init__(self, codes: Iterable[str]) -> None:
+        self.codes = tuple(sorted(set(codes)))
+        super().__init__(
+            f"no declaration for source code(s) {list(self.codes)}: declare them first "
+            "(a history file's manifest, an installed adapter, or `market-data declare`)"
+        )
+
+
+def declarations(extra: Iterable[SourceInfo] = ()) -> dict[str, SourceInfo]:
+    """Code -> declaration: the installed ones (``discover_sources``: adapters and the built-in
+    ``manual``) plus ``extra`` (a manifest's). A code declared twice with different content is
+    a ``ContractError``."""
+    return discover_sources(list(extra))
+
+
+def changed_declarations(
+    infos: Iterable[SourceInfo], published: Mapping[str, SourceInfo]
+) -> list[SourceInfo]:
+    """The declarations of ``infos`` that differ from the published one of their code (every
+    field compared; none published: it differs), sorted by code."""
+    return sorted((i for i in infos if published.get(i.code) != i), key=lambda i: i.code)
+
+
 def _write(
     contracts_tables: Iterable[tuple[Contract, pa.Table]],
     *,
     landing: Path,
     run_id: str,
+    declared: Mapping[str, SourceInfo],
+    published: Mapping[str, SourceInfo],
+    known_at: datetime | None = None,
 ) -> dict[str, int]:
-    """One landing batch per non-empty table (an empty batch is refused by the writer)."""
+    """One landing batch per non-empty table (an empty batch is refused by the writer), after
+    one ``sources`` batch holding the declaration (from ``declared``) of every ``source_code``
+    of those tables that differs from ``published`` (stamped ``known_at``, default now). A code
+    absent from ``declared``: ``UndeclaredSourceError``, before anything is written. Returns
+    contract -> rows written (``sources`` only when its batch landed)."""
+    pairs = list(contracts_tables)
+    codes: set[str] = set()
+    for _, table in pairs:
+        if table.num_rows and "source_code" in table.column_names:
+            codes.update(c for c in pc.unique(table["source_code"]).to_pylist() if c is not None)
+    missing = codes - set(declared)
+    if missing:
+        raise UndeclaredSourceError(missing)
     written: dict[str, int] = {}
-    for contract, table in contracts_tables:
-        written[contract.name] = 0
+    changed = changed_declarations((declared[c] for c in codes), published)
+    if changed:
+        table = sources_table(changed, known_at=known_at or datetime.now(UTC))
+        ref = write_batch(SOURCES, table, landing_root=landing, run_id=run_id, producer=PRODUCER)
+        written[SOURCES.name] = ref.rows
+    for contract, table in pairs:
+        written.setdefault(contract.name, 0)
         if table.num_rows:
             ref = write_batch(
                 contract, table, landing_root=landing, run_id=run_id, producer=PRODUCER
             )
-            written[contract.name] = ref.rows
+            written[contract.name] += ref.rows
     return written
+
+
+def declare(
+    infos: Iterable[SourceInfo],
+    *,
+    run_id: str,
+    started_at: datetime,
+    write: bool,
+    landing: Path | None = None,
+    published: Mapping[str, SourceInfo] | None = None,
+    known_at: datetime | None = None,
+) -> StepResult:
+    """Land only a ``sources`` batch: the declarations of ``infos`` that differ from
+    ``published`` (none given: every one). ``counts["sources"]``: the declarations that land
+    (dry run: would land). Two different declarations of one code: ``ValueError``, before
+    anything is written (the same one twice counts once)."""
+    if write and landing is None:
+        raise ValueError("declare --write needs a landing root")
+    by_code: dict[str, SourceInfo] = {}
+    for info in infos:
+        if by_code.setdefault(info.code, info) != info:
+            raise ValueError(f"two different declarations of source code {info.code!r}")
+    changed = changed_declarations(by_code.values(), published or {})
+    written = None
+    if write:
+        assert landing is not None
+        written = {SOURCES.name: 0}
+        if changed:
+            table = sources_table(changed, known_at=known_at or datetime.now(UTC))
+            ref = write_batch(
+                SOURCES, table, landing_root=landing, run_id=run_id, producer=PRODUCER
+            )
+            written[SOURCES.name] = ref.rows
+    summary = summarize_safely(run_id, started_at=started_at, written=written)
+    return StepResult("declare", summary, write, None, {"sources": len(changed)})
 
 
 # --- load-history -------------------------------------------------------------------------------
@@ -299,16 +411,19 @@ def load_history(
     reports: Path | str | None = None,
     previous_snapshots: pa.Table | None = None,
     load_time: datetime | None = None,
+    published: Mapping[str, SourceInfo] | None = None,
     **file_options: Any,
 ) -> StepResult:
-    """Load a history-file export (see the module docstring). ``file_options`` go to
-    ``FileHistory`` (``salt``, ``exchange_mics``, ``max_non_session_share``...)."""
+    """Load a history-file export (see the module docstring). ``published``: the store's
+    declarations (none: the manifest's declaration lands whatever the store holds).
+    ``file_options`` go to ``FileHistory`` (``salt``, ``exchange_mics``,
+    ``max_non_session_share``...)."""
     from market_data.adapters.file import FileHistory
 
     if write and (landing is None or reports is None):
         raise ValueError("load-history --write needs a landing root and a reports directory")
     load = load_time or datetime.now(UTC)
-    history = FileHistory(directory, HISTORY_SOURCE, **file_options)
+    history = FileHistory(directory, **file_options)
     loaded = history.build_all(load, previous_snapshots=previous_snapshots)
     tables = (
         (PRICES, loaded.prices),
@@ -328,7 +443,15 @@ def load_history(
         # rows that changed, and would shorten (or drop) the span of every unchanged member
         spans = _mapping.spans_from_fetch_log(loaded.fetch_log, snapshots=history.snapshots())
         pq.write_table(spans, run / SPANS_FILE)
-        written = _write(tables, landing=landing, run_id=run_id)
+        pq.write_table(sources_table([history.info], known_at=load), run / DECLARATION_FILE)
+        written = _write(
+            tables,
+            landing=landing,
+            run_id=run_id,
+            declared=declarations([history.info]),
+            published=published or {},
+            known_at=load,
+        )
     summary = summarize_safely(
         run_id,
         started_at=started_at,
@@ -338,7 +461,7 @@ def load_history(
     )
     counts = {c.name: t.num_rows for c, t in tables}
     counts["observations"] = loaded.observations.num_rows
-    return StepResult("load-history", summary, write, HISTORY_SOURCE, counts, run)
+    return StepResult("load-history", summary, write, history.source_code, counts, run)
 
 
 # --- fetch --------------------------------------------------------------------------------------
@@ -559,16 +682,33 @@ def archive_spans(archive: RawArchive, adapter: Adapter) -> pa.Table:
     return _mapping.combine_spans(*spans)
 
 
+def saved_declarations(paths: Iterable[Path | str]) -> list[SourceInfo]:
+    """The declarations kept in history-load run directories (``DECLARATION_FILE``)."""
+    return [i for p in paths for i in infos_from_table(pq.read_table(p)).values()]
+
+
+def _map_declarations(
+    published: Mapping[str, SourceInfo], extra: Iterable[SourceInfo]
+) -> dict[str, SourceInfo]:
+    """What the map step declares by code: ``extra`` (a history load's, maybe not published
+    yet) for a code the store has not published, else the store's; the installed ones win
+    (their terms are the code's, a changed one lands as a new vintage)."""
+    return {**{i.code: i for i in extra}, **published, **declarations()}
+
+
 def openfigi_series(
     observations: pa.Table | None,
     spans: pa.Table,
     *,
-    export_dated: Iterable[str] = _mapping.EXPORT_DATED_SOURCES,
+    sources: Mapping[str, SourceInfo | None] | None = None,
 ) -> list[tuple[str, str]]:
-    """Series worth an OpenFIGI job: a span, no composite observation, and not export-dated
-    (a private export's members map through their own composite FIGIs; their labels never
-    leave the host)."""
-    skip = set(export_dated)
+    """Series worth an OpenFIGI job: a span, no composite observation, a code declared in
+    ``sources`` (the declarations by code; default: the installed ones) and not export-dated
+    (``origin == "file"``: a history file's members map through their own composite FIGIs).
+    Fails closed: a code ``sources`` does not declare (absent, or None) is never sent, nor is
+    a file code, so a history's tokens never leave the host."""
+    declared = declarations() if sources is None else sources
+    ask = {c for c, info in declared.items() if info is not None and info.origin != "file"}
     composite = set()
     if observations is not None and observations.num_rows:
         rows = observations.filter(pc.equal(observations["id_scheme"], "composite_figi"))
@@ -576,7 +716,21 @@ def openfigi_series(
             zip(*(rows[c].to_pylist() for c in ("source_code", "source_symbol")), strict=True)
         )
     series = zip(*(spans[c].to_pylist() for c in ("source_code", "source_symbol")), strict=True)
-    return sorted(s for s in series if s not in composite and s[0] not in skip and s[1] != "*")
+    return sorted(s for s in series if s not in composite and s[0] in ask and s[1] != "*")
+
+
+def _codes_of(*tables: pa.Table | None) -> set[str]:
+    """The source codes ``tables`` carry: their ``source_code`` column, and the code prefix of
+    their ``source_symbol`` mapping rows (``<code>:<symbol>``)."""
+    codes: set[str] = set()
+    for t in tables:
+        if t is None or not t.num_rows:
+            continue
+        codes.update(c for c in pc.unique(t["source_code"]).to_pylist() if c is not None)
+        if "id_scheme" in t.column_names:
+            rows = t.filter(pc.equal(t["id_scheme"], _mapping.SYMBOL_SCHEME))
+            codes.update(v.partition(":")[0] for v in pc.unique(rows["id_value"]).to_pylist())
+    return codes
 
 
 def map_identifiers(
@@ -592,11 +746,25 @@ def map_identifiers(
     landing: Path | None = None,
     reports: Path | str | None = None,
     load_time: datetime | None = None,
+    published: Mapping[str, SourceInfo] | None = None,
+    extra: Iterable[SourceInfo] = (),
 ) -> StepResult:
     """``build_mapping`` over the inputs (see the module docstring). ``figi_client``: an
-    ``OpenFigiClient`` to ask for the series ``openfigi_series`` selects (None: no request)."""
+    ``OpenFigiClient`` to ask for the series ``openfigi_series`` selects (None: no request).
+    ``published``: the store's declarations; ``extra``: declarations the store may not hold yet
+    (the history load's, ``saved_declarations``). Together with the installed ones they say
+    which codes are export-dated (``origin == "file"``) and are what lands with the batch.
+    A code that ``observations``, ``spans`` or ``existing`` carry and none of them declares:
+    ``UndeclaredSourceError`` before any OpenFIGI job or write (dry run included): without its
+    declaration a file code would be taken for an adapter's (its tokens sent to OpenFIGI, its
+    labels re-dated)."""
+    declared = _map_declarations(published or {}, extra)
+    sources: dict[str, SourceInfo | None] = dict(declared)
     if write and (landing is None or reports is None):
         raise ValueError("map --write needs a landing root and a reports directory")
+    missing = _codes_of(*observations, *spans, existing) - set(declared)
+    if missing:
+        raise UndeclaredSourceError(missing)
     # each input cast on its own: the history load's and the archive's schemas differ in
     # nullability, which concat_tables refuses
     schema = _mapping.OBSERVATION_INPUT_SCHEMA
@@ -611,7 +779,7 @@ def map_identifiers(
     figi = None
     asked = 0
     if figi_client is not None:
-        series = openfigi_series(obs, span)
+        series = openfigi_series(obs, span, sources=sources)
         asked = len(series)
         if series:
             answers = figi_client.map([us_ticker_job(sym) for _, sym in series])
@@ -623,13 +791,18 @@ def map_identifiers(
         load_time=load_time or datetime.now(UTC),
         spans=span,
         manual=manual,
+        sources=sources,
     )
     written = None
     run = None
     if write:
         assert landing is not None and reports is not None
         written = _write(
-            [(INSTRUMENT_IDENTIFIERS, result.identifiers)], landing=landing, run_id=run_id
+            [(INSTRUMENT_IDENTIFIERS, result.identifiers)],
+            landing=landing,
+            run_id=run_id,
+            declared=declared,
+            published=published or {},
         )
         run = _run_dir(reports, run_id)
         for name in ("unresolved", "ambiguous", "changed", "labels_left_out", "listed_not_priced"):
@@ -649,7 +822,7 @@ def map_identifiers(
 
 def mapped_symbols(identifiers: pa.Table, source_code: str) -> list[str]:
     """The source's symbols with a ``source_symbol`` mapping row (read latest) whose window is
-    not empty: the mapped universe ``build`` is restricted to."""
+    not empty: the mapped universe ``build`` is limited to."""
     if not identifiers.num_rows:
         return []
     rows = latest(identifiers, INSTRUMENT_IDENTIFIERS.natural_key)
@@ -685,9 +858,11 @@ def build(
     write: bool,
     landing: Path | None = None,
     mic: str = DEFAULT_MIC,
+    published: Mapping[str, SourceInfo] | None = None,
 ) -> StepResult:
     """Contract tables of one source from the archive (see the module docstring). ``symbols``:
-    the mapped universe (None: every archived symbol, a caller's explicit choice)."""
+    the mapped universe (None: every archived symbol, a caller's explicit choice).
+    ``published``: the store's declarations (the adapter's lands when it differs)."""
     if write and landing is None:
         raise ValueError("build --write needs a landing root")
     code = adapter.source_code
@@ -725,7 +900,13 @@ def build(
     written = None
     if write:
         assert landing is not None
-        written = _write(tables, landing=landing, run_id=run_id)
+        written = _write(
+            tables,
+            landing=landing,
+            run_id=run_id,
+            declared={**(published or {}), **declarations()},
+            published=published or {},
+        )
     summary = summarize_safely(
         run_id,
         started_at=started_at,
@@ -790,6 +971,15 @@ def _pieces(reports: Path | str) -> list[dict[str, Any]]:
             key = (data["step"], data["source"], data.get("kind"))
             newest[key] = data  # sorted by run id: newest last
     built = {source for step, source, _ in newest if step == "build"}
+    # a history load whose manifest could not be read has no source: any later load supersedes it
+    unread = newest.get(("load-history", None, None))
+    if unread is not None and any(
+        k[0] == "load-history"
+        and k[1] is not None
+        and d["summary"]["run_id"] > unread["summary"]["run_id"]
+        for k, d in newest.items()
+    ):
+        del newest[("load-history", None, None)]
     return [
         d
         for (step, source, _), d in sorted(
@@ -810,23 +1000,27 @@ def _merge(into: dict[str, Any], value: Mapping[str, Any]) -> None:
 
 
 def shipped_adapter_classes() -> dict[str, type]:
-    """Source code -> class of the adapters the CLI uses: the history file (``load-history``,
-    ``HISTORY_SOURCE``), Massive and Tiingo."""
+    """Source code -> class of the provider adapters the CLI uses: Massive and Tiingo (a history
+    file is no adapter of a fixed code: its manifest declares one)."""
     from market_data.adapters import massive, tiingo
-    from market_data.adapters.file import FileHistory
 
     return {
-        HISTORY_SOURCE: FileHistory,
         massive.SOURCE_CODE: massive.MassiveAdapter,
         tiingo.SOURCE_CODE: tiingo.TiingoAdapter,
     }
 
 
-def corroborating_codes(adapters: Mapping[str, Any]) -> frozenset[str]:
-    """The source codes (keys) whose adapter (an instance or its class) declares
-    ``corroborates_delisting`` true (absent: false; see ``adapters.base.Adapter``):
-    ``quality.fetch_coverage``'s ``corroborating_sources``."""
-    return frozenset(
+def corroborating_codes(
+    declared: Mapping[str, SourceInfo | None], adapters: Mapping[str, Any] | None = None
+) -> frozenset[str]:
+    """``quality.fetch_coverage``'s ``corroborating_sources``: the codes ``declared`` with
+    ``origin == "file"`` (a history file's windows end at its last filed price, its fetch log
+    at the export: ``FileHistory.corroborates_delisting``), plus the codes (keys) of
+    ``adapters`` (instances or classes; default ``shipped_adapter_classes``) declaring
+    ``corroborates_delisting`` true (absent: false; see ``adapters.base.Adapter``)."""
+    adapters = shipped_adapter_classes() if adapters is None else adapters
+    files = _mapping.export_dated_codes(declared)
+    return files | frozenset(
         code for code, a in adapters.items() if getattr(a, "corroborates_delisting", False) is True
     )
 
@@ -836,7 +1030,6 @@ def store_coverage(
     *,
     index_code: str,
     as_of: datetime,
-    allowed_restricted: Iterable[str],
     precedence: Sequence[str] = (),
     snapshot_precedence: Sequence[str] = (),
     staleness_days: int = DEFAULT_STALENESS_DAYS,
@@ -846,18 +1039,17 @@ def store_coverage(
     corroborating_sources: Iterable[str] | None = None,
 ) -> CoverageResult:
     """The store's coverage of ``index_code`` as known at ``as_of``: ``load_market_inputs``
-    (strict), ``membership_intervals`` and ``unresolved_members`` (``snapshot_precedence``,
+    (every source), ``membership_intervals`` and ``unresolved_members`` (``snapshot_precedence``,
     ``staleness_days``), ``resolve_prices`` (``precedence``), ``quality.fetch_coverage`` of the
     published (prices) fetch log, then ``coverage`` over the sessions from the first membership
     date to the last one closed at ``as_of`` (a session still open is left out). No membership
     (or no closed session) at all: an empty result that does not pass (the report's
     ``coverage_empty``). ``corroborating_sources``: the source codes passed to
     ``fetch_coverage`` (its rule 6: windows ending at an export date corroborate a delisting);
-    None, those of the adapters the CLI uses (``shipped_adapter_classes``) that declare
-    ``corroborates_delisting``: the history file only."""
-    inputs = load_market_inputs(
-        store, as_of=as_of, allowed_restricted=frozenset(allowed_restricted)
-    )
+    None, ``corroborating_codes`` of the store's declarations (``describe_sources``): the file
+    sources; a code with rows in the store and no declaration is then an
+    ``UndeclaredSourceError`` (declare it first: ``market-data declare``)."""
+    inputs = load_market_inputs(store, as_of=as_of)
     kw = dict(
         index_code=index_code,
         as_of=as_of,
@@ -891,7 +1083,14 @@ def store_coverage(
             "and session: pass --precedence (or make that source's mapping windows disjoint)"
         ) from None
     if corroborating_sources is None:
-        corroborating_sources = corroborating_codes(shipped_adapter_classes())
+        # an undeclared code would silently change the verdict (a file source's windows
+        # corroborate delistings): refused, like the producers
+        held = _codes_of(inputs.prices, inputs.fetch_log, inputs.identifiers)
+        declared = describe_sources(store, present=sorted(held))
+        missing = {c for c, info in declared.items() if info is None}
+        if missing:
+            raise UndeclaredSourceError(missing)
+        corroborating_sources = corroborating_codes(declared)
     covered = fetch_coverage(
         inputs.fetch_log,
         inputs.identifiers,

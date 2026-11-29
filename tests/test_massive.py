@@ -736,8 +736,8 @@ def test_adapter_protocol_and_registry():
     a = make()
     assert isinstance(a, Adapter)
     assert a.source_code == "massive" == a.info.code
-    assert a.info.access == "restricted"
-    assert a.info.no_public_display and a.info.no_ml_training
+    assert (a.info.redistribution, a.info.public_display, a.info.ml_training) == (False,) * 3
+    assert a.info.origin == "adapter"
     assert a.info.terms_url == "https://massive.com/legal/market-data-terms-of-service"
 
 

@@ -17,6 +17,7 @@ from open_data_store.contracts.standard.market import (
     VENDOR_TOTAL_RETURN,
 )
 from open_data_store.market.asof import asof, latest
+from open_data_store.sources import SourceInfo
 
 from market_data.adapters.base import RAW_SYMBOL_SCHEMA
 from market_data.adapters.file import (
@@ -29,6 +30,7 @@ from market_data.adapters.file import (
     MAX_NON_SESSION_SHARE,
     FileHistory,
     HistoryFileError,
+    read_declaration,
 )
 from market_data.tokens import SALT_ENV, salt_from_env, token
 
@@ -1232,3 +1234,100 @@ def test_unusable_cash_counted_at_load(tmp_path):
         "cash_without_currency": 1,
         "split_day_cash_without_basis": 1,
     }
+
+
+# --- the manifest declares the source ----------------------------------------------------------
+
+
+def set_manifest(path: Path, **changes) -> None:
+    manifest = json.loads((path / "manifest.json").read_text())
+    for key, value in changes.items():
+        if value is None:
+            manifest.pop(key, None)
+        else:
+            manifest[key] = value
+    rewrite(path, "manifest.json", json.dumps(manifest))
+
+
+def test_manifest_declares_source(tmp_path):
+    path = csv_export(tmp_path)
+    set_manifest(path, source_code="my_broker", licence="broker terms", redistribution="FALSE")
+    fh = history(path)
+    assert fh.info == SourceInfo("my_broker", "broker terms", redistribution=False, origin="file")
+    assert fh.source_code == "my_broker"
+    assert read_declaration(path) == fh.info
+    for table in (fh.prices(), fh.actions(), fh.vendor_total_return()):
+        assert set(table["source_code"].to_pylist()) == {"my_broker"}
+
+
+def test_manifest_without_code_and_licence_lists_both(tmp_path):
+    path = csv_export(tmp_path)
+    set_manifest(path, source_code=None, licence=None)
+    problems = history(path).validate()
+    assert any("source_code" in p for p in problems)
+    assert any("licence" in p for p in problems)
+    with pytest.raises(HistoryFileError, match="source_code"):
+        read_declaration(path)
+    with pytest.raises(HistoryFileError, match="licence"):
+        _ = history(path).info
+
+
+def test_manifest_bad_code_listed(tmp_path):
+    path = csv_export(tmp_path)
+    set_manifest(path, source_code="My_Broker")
+    problems = history(path).validate()
+    bad = [p for p in problems if "source_code" in p]
+    assert len(bad) == 1 and "[a-z][a-z0-9_]{0,62}" in bad[0]
+
+
+@pytest.mark.parametrize(
+    ("word", "expected"),
+    [("true", True), ("Yes", True), ("1", True), ("FALSE", False), ("no", False), ("0", False)],
+)
+def test_manifest_flag_spellings(tmp_path, word, expected):
+    path = csv_export(tmp_path)
+    set_manifest(path, ml_training=word, public_display="")
+    info = history(path).info
+    assert info.ml_training is expected and info.public_display is None
+
+
+def test_manifest_json_native_boolean_flags(tmp_path):
+    path = csv_export(tmp_path)
+    set_manifest(path, redistribution=True, public_display=False, ml_training="")
+    fh = history(path)
+    assert not [p for p in fh.validate() if "redistribution" in p or "public_display" in p]
+    info = fh.info
+    assert (info.redistribution, info.public_display, info.ml_training) == (True, False, None)
+    assert read_declaration(path) == info
+
+
+def test_manifest_json_number_flag_listed(tmp_path):
+    path = csv_export(tmp_path)
+    set_manifest(path, ml_training=1)
+    problems = history(path).validate()
+    assert any("ml_training" in p for p in problems)
+
+
+def test_manifest_flag_unknown_word_listed(tmp_path):
+    path = csv_export(tmp_path)
+    set_manifest(path, public_display="maybe")
+    problems = history(path).validate()
+    assert any("public_display" in p and "true/yes/1" in p for p in problems)
+
+
+@pytest.mark.parametrize("code", ["massive", "manual"])
+def test_manifest_code_of_an_installed_adapter_refused(tmp_path, code):
+    path = csv_export(tmp_path)
+    set_manifest(path, source_code=code)
+    problems = history(path).validate()
+    assert any(f"belongs to the installed adapter {code}" in p for p in problems)
+
+
+def test_tokens_depend_on_the_declared_code(tmp_path):
+    out = {}
+    for code in ("a", "b"):
+        path = tmp_path / code
+        shutil.copytree(FIXTURE, path)
+        set_manifest(path, source_code=code)
+        out[code] = history(path).prices()["source_symbol"].to_pylist()
+    assert out["a"] != out["b"]

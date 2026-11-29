@@ -1,6 +1,10 @@
 """Sources this package registers under the ``open_data_store.sources`` entry point.
 
-Restricted sources are denied by default by open-data-store readers (market-data spec §13).
+The flags (``redistribution``, ``public_display``, ``ml_training``) describe each provider's
+terms for the operator and for the open-data-store licence report. They are descriptive, never
+enforced: no code path drops, hides or refuses a row because of a flag. ``None`` means the
+terms do not state the point (or the operator decides). Choosing a source stays the caller's
+(``source=``, ``precedence=``).
 """
 
 from open_data_store.sources import SourceInfo
@@ -15,9 +19,9 @@ def sources() -> list[SourceInfo]:
             licence="Massive market data terms of service; personal use, no redistribution",
             terms_url="https://massive.com/legal/market-data-terms-of-service",
             attribution="",
-            access="restricted",
-            no_public_display=True,
-            no_ml_training=True,
+            redistribution=False,
+            public_display=False,
+            ml_training=False,
         ),
         SourceInfo(
             code="tiingo",
@@ -25,40 +29,31 @@ def sources() -> list[SourceInfo]:
             licence="Tiingo terms of service; personal use, no redistribution",
             terms_url="https://www.tiingo.com/about/terms",
             attribution="",
-            access="restricted",
-            no_public_display=True,
-            no_ml_training=True,
-        ),
-        SourceInfo(
-            code="private_history",
-            licence="personal one-shot export; never redistributed",
-            terms_url="",
-            attribution="",
-            access="restricted",
-            no_public_display=True,
-            no_ml_training=True,
+            redistribution=False,
+            public_display=False,
+            ml_training=False,
         ),
         SourceInfo(
             code="openfigi",
             licence="OpenFIGI terms of service",
             terms_url="https://www.openfigi.com/docs/terms-of-service",
             attribution="OpenFIGI",
-            access="open",
+            redistribution=True,
+            public_display=True,
         ),
         SourceInfo(
             code="manual",
-            licence="operator's reviewed mapping; never redistributed",
+            licence="operator's reviewed mapping",
             terms_url="",
             attribution="",
-            access="restricted",
-            no_public_display=True,
-            no_ml_training=True,
+            origin="operator",
         ),
         SourceInfo(
             code="sec",
             licence="SEC EDGAR public data",
             terms_url="https://www.sec.gov/privacy",
             attribution="SEC EDGAR",
-            access="open",
+            redistribution=True,
+            public_display=True,
         ),
     ]

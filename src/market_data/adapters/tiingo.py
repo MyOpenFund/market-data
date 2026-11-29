@@ -2,8 +2,9 @@
 daily history for a few US companies).
 
 Terms (``sources.py``, terms URL still to verify in the live spike): personal, internal use with
-the user's own key; no display or sharing with another person. The source is registered
-``restricted`` with ``no_public_display`` and ``no_ml_training``.
+the user's own key; no display or sharing with another person. The source declares
+``redistribution``, ``public_display`` and ``ml_training`` as ``False``: descriptive flags for the
+licence report, never enforced.
 
 Endpoint (documented end-of-day API, ``base_url`` default ``BASE_URL``)
     ``GET /tiingo/daily/{ticker}/prices?startDate=..&endDate=..&resampleFreq=daily&format=json``,

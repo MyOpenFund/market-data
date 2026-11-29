@@ -35,7 +35,7 @@ class FakeEntryPoint:
 class FakeAdapter:
     def __init__(self, code, api_key=None, info_code=None):
         self.source_code = code
-        self.info = SourceInfo(info_code or code, "test", "https://example.test", "", "open")
+        self.info = SourceInfo(info_code or code, "test", "https://example.test", "")
         self._api_key = Secret(api_key) if api_key else None
 
     def require_key(self):
@@ -56,7 +56,7 @@ def patch_entry_points(monkeypatch, eps):
         return eps
 
     monkeypatch.setattr(base, "entry_points", fake)
-    registry = {c: SourceInfo(c, "t", "u", "", "open") for c in ("alpha", "beta", "other")}
+    registry = {c: SourceInfo(c, "t", "u", "") for c in ("alpha", "beta", "other")}
     monkeypatch.setattr(base, "discover_sources", lambda: registry)
 
 
@@ -69,26 +69,19 @@ def test_every_shipped_adapter_is_registered_as_a_source():
     assert set(loaded) == shipped
 
 
-def test_sources_registered_with_expected_access():
+def test_sources_registered_with_expected_flags():
     by_code = {s.code: s for s in sources()}
-    assert {c for c, s in by_code.items() if s.access == "restricted"} == {
-        "massive",
-        "tiingo",
-        "private_history",
-        "manual",
-    }
-    assert by_code["manual"].no_public_display and by_code["manual"].no_ml_training
-    assert by_code["sec"].access == "open" and by_code["sec"].attribution == "SEC EDGAR"
-    assert by_code["openfigi"].access == "open"
+    assert by_code["sec"].attribution == "SEC EDGAR"
     assert by_code["openfigi"].attribution == "OpenFIGI"
-    assert by_code["massive"].no_public_display and by_code["massive"].no_ml_training
-    assert "alpaca" not in by_code
+    assert by_code["manual"].origin == "operator"
+    for code in ("massive", "tiingo"):
+        s = by_code[code]
+        assert (s.redistribution, s.public_display, s.ml_training) == (False, False, False)
+    assert "alpaca" not in by_code and "private_history" not in by_code
 
 
 def test_sources_discovered_through_entry_point():
-    assert {"massive", "tiingo", "private_history", "openfigi", "manual", "sec"} <= set(
-        discover_sources()
-    )
+    assert {"massive", "tiingo", "openfigi", "manual", "sec"} <= set(discover_sources())
 
 
 def test_adapter_not_allowed_is_not_loaded(monkeypatch):
@@ -195,12 +188,6 @@ def test_raw_schema_matches_contract(raw, contract):
     dropped = {"price_basis", "known_at", "known_at_kind", "known_at_basis", "source_doc_id"}
     expected = {k: v for k, v in _shape(contract.schema).items() if k not in dropped}
     assert _shape(raw) == expected
-
-
-def test_restricted_price_sources_forbid_display_and_training():
-    for s in sources():
-        if s.access == "restricted":
-            assert s.no_public_display and s.no_ml_training, s.code
 
 
 def test_raw_symbol_schema():

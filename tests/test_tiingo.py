@@ -811,7 +811,7 @@ def test_adapter_protocol_and_registry(monkeypatch):
     a = make()
     assert isinstance(a, Adapter)
     assert a.source_code == a.info.code == "tiingo"
-    assert a.info.access == "restricted" and a.info.no_public_display
+    assert (a.info.redistribution, a.info.public_display, a.info.ml_training) == (False,) * 3
     monkeypatch.setenv(API_KEY_ENV, FAKE_KEY)
     loaded = load_adapters(["tiingo"])["tiingo"]
     assert isinstance(loaded, TiingoAdapter) and loaded._key.reveal() == FAKE_KEY

@@ -13,7 +13,7 @@ from open_data_store.market._mapping import resolve, symbol_mappings
 from open_data_store.market.asof import latest
 from open_data_store.market.membership import membership_intervals, unresolved_members
 from open_data_store.market.returns import resolve_prices
-from open_data_store.sources import discover_sources, filter_sources, restricted_codes
+from open_data_store.sources import SourceInfo, describe_sources
 
 from market_data.adapters.base import RAW_SYMBOL_SCHEMA
 from market_data.adapters.file import FileHistory
@@ -28,6 +28,7 @@ from market_data.resolve.mapping import (
     MANUAL_SCHEMA,
     MANUAL_SOURCE,
     OBSERVATION_INPUT_SCHEMA,
+    OPENFIGI_SOURCE,
     REPORT_SCHEMA,
     SEC_SOURCE,
     SPAN_SCHEMA,
@@ -86,8 +87,22 @@ def spans(*rows: tuple) -> pa.Table:
     return pa.Table.from_pylist([dict(zip(keys, r, strict=True)) for r in rows], schema=SPAN_SCHEMA)
 
 
+def file_source(code: str) -> SourceInfo:
+    """A synthetic history-file declaration (origin ``file``)."""
+    return SourceInfo(code, "synthetic licence", origin="file")
+
+
+# the installed declarations plus the synthetic file sources the tests use
+SOURCES = {
+    **describe_sources(),
+    "private_history": file_source("private_history"),
+    "my_export": file_source("my_export"),
+}
+
+
 def build(obs=None, figi=None, **kw):
     kw.setdefault("load_time", LOAD)
+    kw.setdefault("sources", SOURCES)
     return build_mapping(obs if obs is not None else observations(), figi, **kw)
 
 
@@ -406,40 +421,30 @@ def test_private_labels_keep_source_private_history():
     )
     sp = spans(("private_history", "t_dddd", date(2001, 1, 2), END))
     ids = build(obs, spans=sp).identifiers
+    # provenance: an observed label stays under the source that observed it
     assert {r["source_code"] for r in ids.to_pylist()} == {"private_history"}
-    # the default read (restricted sources denied) sees none of the labels, nor the mapping
-    registry = discover_sources()
-    public = filter_sources(
-        ids,
-        allowed_restricted=frozenset(),
-        restricted=restricted_codes(registry),
-        strict=True,
-        registered=frozenset(registry),
-    )
-    assert public.num_rows == 0
 
 
-def test_openfigi_rows_dated_at_load_under_the_most_restrictive_source():
+def test_openfigi_rows_dated_at_load_under_openfigi():
     series = [("massive", "SYNA"), ("massive", "GONE"), ("massive", "SYNB"), ("tiingo", "SYNC")]
     figi = figi_results(series, json.loads(RECORDED.read_text()))
     sp = spans(
         ("massive", "SYNA", date(2010, 1, 4), END), ("tiingo", "SYNC", date(2012, 1, 3), END)
     )
-    for restricted, source in ((None, "massive"), (frozenset(), "openfigi")):
-        result = build(None, figi, spans=sp, restricted=restricted)
-        syna = instrument_of(result.identifiers, "BBG000SYNC10")
-        rows = [r for r in result.identifiers.to_pylist() if r["instrument_id"] == syna]
-        labels = {(r["id_scheme"], r["id_value"], r["source_code"]) for r in rows}
-        assert labels == {
-            ("source_symbol", "massive:SYNA", "massive"),
-            ("composite_figi", "BBG000SYNC10", source),
-            ("figi", "BBG000SYNC10", source),
-            ("share_class_figi", "BBG001SYNS10", source),
-            ("ticker", "SYNA", source),
-        }
-        # present-time answers: dated at the load, open-ended, never at the span start
-        derived = [r for r in rows if r["id_scheme"] != "source_symbol"]
-        assert {(r["valid_date"], r["valid_to"]) for r in derived} == {(LOAD.date(), None)}
+    result = build(None, figi, spans=sp)
+    syna = instrument_of(result.identifiers, "BBG000SYNC10")
+    rows = [r for r in result.identifiers.to_pylist() if r["instrument_id"] == syna]
+    labels = {(r["id_scheme"], r["id_value"], r["source_code"]) for r in rows}
+    assert labels == {
+        ("source_symbol", "massive:SYNA", "massive"),
+        ("composite_figi", "BBG000SYNC10", OPENFIGI_SOURCE),
+        ("figi", "BBG000SYNC10", OPENFIGI_SOURCE),
+        ("share_class_figi", "BBG001SYNS10", OPENFIGI_SOURCE),
+        ("ticker", "SYNA", OPENFIGI_SOURCE),
+    }
+    # present-time answers: dated at the load, open-ended, never at the span start
+    derived = [r for r in rows if r["id_scheme"] != "source_symbol"]
+    assert {(r["valid_date"], r["valid_to"]) for r in derived} == {(LOAD.date(), None)}
     sync = instrument_of(result.identifiers, "BBG000SYNC30")
     figis = rows_of(result.identifiers, instrument_id=sync, id_scheme="figi")
     assert {r["id_value"] for r in figis} == {"BBG000SYNC30", "BBG000SYNX31"}
@@ -515,10 +520,10 @@ def test_cik_linked_for_current_ticker_only():
         (live, "0000320193"),
         (moved, "0000000888"),  # its current ticker, not the closed one
     }
-    # known only through restricted series: the link inherits their source (F4)
+    # provenance: the link is SEC's, whatever series carry the instrument
     assert {r["instrument_id"]: r["source_code"] for r in ciks} == {
-        live: "private_history",
-        moved: "massive",
+        live: SEC_SOURCE,
+        moved: SEC_SOURCE,
     }
     assert all(r["known_at"] == LATER for r in ciks)
     assert instrument_of(ids, CD) not in {r["instrument_id"] for r in ciks}  # dead: no link
@@ -612,7 +617,10 @@ def test_end_to_end_file_adapter_resolves_in_the_store(tmp_path):
     loaded = fh.build_all(load)
     sp = spans_from_fetch_log(loaded.fetch_log, snapshots=loaded.index_snapshots)
     obs = loaded.observations.select(OBSERVATION_INPUT_SCHEMA.names)
-    result = build_mapping(obs, None, load_time=load, spans=sp)
+    # the export's own declaration (origin file) is what makes its labels export-dated
+    sources = describe_sources(present=[fh.source_code])
+    sources[fh.source_code] = fh.info
+    result = build_mapping(obs, None, load_time=load, spans=sp, sources=sources)
     ids = conform(INSTRUMENT_IDENTIFIERS, result.identifiers, now=load)
 
     def tok(member: str) -> str:
@@ -663,7 +671,7 @@ def test_end_to_end_file_adapter_resolves_in_the_store(tmp_path):
     )
     assert sorted(zip(resolved["instrument_id"].to_pylist(),
                       resolved["session_date"].to_pylist(), strict=True)) == expected  # fmt: skip
-    # labels stay under the restricted source; a mapping row's id_value is a token, not a label
+    # labels stay under the export's source; a mapping row's id_value is a token, not a label
     labels = rows_of(ids, id_scheme="export_member_id")
     assert {r["source_code"] for r in labels} == {"private_history"}
     # every mapped member keeps its labels, the dead one included (labels dated at the export)
@@ -815,23 +823,19 @@ def test_openfigi_composite_shared_or_stale_is_not_mapped():
     assert mapping_rows(result, "private_history:t_dead")
 
 
-def test_openfigi_rows_of_a_private_token_stay_private():
-    obs = observations(ob("private_history", "t_live", "ticker", "LIVE", END))
-    sp = spans(("private_history", "t_live", date(2015, 1, 2), END))
-    ids = build(obs, openfigi_one([("private_history", "t_live")], ticker="LIVE"), spans=sp)
-    ids = ids.identifiers
-    derived = [r for r in ids.to_pylist() if r["id_scheme"] in ("figi", "composite_figi")]
-    assert derived and {r["source_code"] for r in derived} == {"private_history"}
-    assert "openfigi" not in ids["source_code"].to_pylist()
-    registry = discover_sources()
-    public = filter_sources(
-        ids,
-        allowed_restricted=frozenset(),
-        restricted=restricted_codes(registry),
-        strict=True,
-        registered=frozenset(registry),
-    )
-    assert public.num_rows == 0
+def test_derived_labels_under_openfigi_for_a_file_source():
+    obs = observations(ob("my_export", "t_live", "ticker", "LIVE", END))
+    sp = spans(("my_export", "t_live", date(2015, 1, 2), END))
+    ids = build(obs, openfigi_one([("my_export", "t_live")], ticker="LIVE"), spans=sp)
+    rows = ids.identifiers.to_pylist()
+    derived = [r for r in rows if r["id_scheme"] in ("figi", "composite_figi")]
+    # provenance: what OpenFIGI said is OpenFIGI's, even for a file source's series
+    assert derived and {r["source_code"] for r in derived} == {OPENFIGI_SOURCE}
+    assert {(r["valid_date"], r["valid_to"]) for r in derived} == {(LOAD.date(), None)}
+    # what the export observed stays the export's; the mapping row is the series'
+    assert {r["source_code"] for r in rows if r["id_scheme"] == "source_symbol"} == {"my_export"}
+    tickers = {(r["id_value"], r["source_code"]) for r in rows if r["id_scheme"] == "ticker"}
+    assert tickers == {("LIVE", "my_export"), ("LIVE", OPENFIGI_SOURCE)}
 
 
 def test_load_time_must_follow_existing():
@@ -970,20 +974,20 @@ def test_undated_composite_observation_is_a_present_time_answer():
 
 def test_openfigi_rows_not_repeated_and_changed_answer_not_applied():
     sp = spans(("tiingo", "LIVE", date(2005, 1, 3), END))
-    one = build(None, openfigi_one([("tiingo", "LIVE")]), spans=sp, restricted=frozenset())
+    one = build(None, openfigi_one([("tiingo", "LIVE")]), spans=sp)
     derived = {
         r["id_scheme"] for r in one.identifiers.to_pylist() if r["source_code"] == "openfigi"
     }
     assert derived == {"composite_figi", "figi", "ticker"}
     two = build(
         None, openfigi_one([("tiingo", "LIVE")]), spans=sp, existing=one.identifiers,
-        load_time=LATER, restricted=frozenset(),
+        load_time=LATER,
     )  # fmt: skip
     assert "openfigi" not in two.identifiers["source_code"].to_pylist()  # nothing new to say
     published = pa.concat_tables([one.identifiers, two.identifiers])
     three = build(
         None, openfigi_one([("tiingo", "LIVE")], composite=CY), spans=sp, existing=published,
-        load_time=LATER + timedelta(days=1), restricted=frozenset(),
+        load_time=LATER + timedelta(days=1),
     )  # fmt: skip
     assert report(three.ambiguous)[("tiingo", "LIVE")]["reason"] == "openfigi_changed"
     assert three.minted == () and CY not in three.identifiers["id_value"].to_pylist()
@@ -1012,28 +1016,15 @@ def test_manual_override_drops_the_series_observed_labels():
     ]  # fmt: skip
 
 
-def test_cik_source_follows_the_instrument_series():
+def test_cik_link_under_sec_for_a_file_only_instrument():
     obs, sp, sec = issuer_inputs()
     ids = build(obs, spans=sp).identifiers
     linked = link_issuers(ids, sec, load_time=LATER, as_of=END)
-    registry = discover_sources()
-    public = filter_sources(
-        linked,
-        allowed_restricted=frozenset(),
-        restricted=restricted_codes(registry),
-        strict=True,
-        registered=frozenset(registry),
-    )
-    assert not rows_of(public, id_scheme="cik")  # private- or restricted-only: no public link
-    # with an open series, the link is published under "sec"
-    from open_data_store.sources import SourceInfo
-
-    opened = {**registry, "massive": SourceInfo("massive", "x", "", "", "open")}
-    linked = link_issuers(ids, sec, load_time=LATER, as_of=END, sources=opened)
-    moved = instrument_of(ids, CX)
-    assert {r["source_code"] for r in rows_of(linked, id_scheme="cik", instrument_id=moved)} == {
-        SEC_SOURCE
-    }
+    live = instrument_of(ids, CL)  # known only through the file source's token
+    assert {r["source_code"] for r in rows_of(ids, instrument_id=live)} == {"private_history"}
+    assert {(r["id_value"], r["source_code"]) for r in rows_of(
+        linked, id_scheme="cik", instrument_id=live
+    )} == {("0000320193", SEC_SOURCE)}  # fmt: skip
 
 
 def test_one_composite_twice_on_a_symbol_keeps_the_gap():
@@ -1137,18 +1128,15 @@ def test_kept_window_reports_the_span_it_does_not_cover():
     assert not mapping_rows(second, "tiingo:LIVE")
 
 
-def test_openfigi_rows_of_an_unregistered_source_stay_under_it():
+def test_openfigi_rows_of_an_undeclared_source_go_under_openfigi():
     sp = spans(("history2", "tok", date(2005, 1, 3), END))
-    result = build(None, openfigi_one([("history2", "tok")]), spans=sp)
-    derived = [r for r in result.identifiers.to_pylist() if r["id_scheme"] != "source_symbol"]
-    assert derived and {r["source_code"] for r in derived} == {"history2"}
+    for sources in (SOURCES, {**SOURCES, "history2": None}):
+        result = build(None, openfigi_one([("history2", "tok")]), spans=sp, sources=sources)
+        derived = [r for r in result.identifiers.to_pylist() if r["id_scheme"] != "source_symbol"]
+        assert derived and {r["source_code"] for r in derived} == {OPENFIGI_SOURCE}
 
 
-def test_cik_link_ignores_closed_and_dead_open_series_and_never_doubles():
-    from open_data_store.sources import SourceInfo
-
-    registry = dict(discover_sources())
-    registry["tiingo"] = SourceInfo("tiingo", "x", "", "", "open")
+def test_cik_link_ignores_closed_series_and_never_doubles():
     private = observations(
         ob("private_history", "t1", "composite_figi", CX, END),
         ob("private_history", "t1", "ticker", "LIV", END),
@@ -1162,10 +1150,9 @@ def test_cik_link_ignores_closed_and_dead_open_series_and_never_doubles():
     )
     ids = build(pa.concat_tables([private, dead]), spans=sp).identifiers
     sec = pa.table({"cik": [1], "ticker": ["LIV"]})
-    linked = link_issuers(ids, sec, load_time=LATER, as_of=END, sources=registry)
-    # a dead open-source series never publishes a link found through the private token
-    assert {r["source_code"] for r in rows_of(linked, id_scheme="cik")} == {"private_history"}
-    # the link's source moving between restricted sources never leaves two open CIKs
+    linked = link_issuers(ids, sec, load_time=LATER, as_of=END)
+    assert {r["source_code"] for r in rows_of(linked, id_scheme="cik")} == {SEC_SOURCE}
+    # another series carrying the instrument never leaves two open CIKs
     massive = build(
         observations(ob("massive", "LIV", "composite_figi", CX, date(2005, 1, 3))),
         spans=spans(("massive", "LIV", date(2005, 1, 3), END)),
@@ -1511,7 +1498,9 @@ def test_changed_cik_closes_the_row_of_a_source_the_instrument_lost():
     linked = link_issuers(
         private.identifiers, pa.table({"cik": [1], "ticker": ["LIV"]}), load_time=LATER, as_of=END
     )
-    assert [r["source_code"] for r in rows_of(linked, id_scheme="cik")] == ["private_history"]
+    assert [r["source_code"] for r in rows_of(linked, id_scheme="cik")] == [SEC_SOURCE]
+    # a store linked by the old rule holds the row under the series' own source
+    linked = relabel(linked, {SEC_SOURCE: "private_history"}, schemes=("cik",))
     # the token moves away (corrected export); a massive series now carries the instrument
     later = LATER + timedelta(days=1)
     moved = build(
@@ -1532,7 +1521,7 @@ def test_changed_cik_closes_the_row_of_a_source_the_instrument_lost():
         for r in rows_of(now, id_scheme="cik", instrument_id=x)
         if r["valid_to"] is None or r["valid_to"] > r["valid_date"]
     ]
-    assert open_ciks == [("0000000007", "massive")]
+    assert open_ciks == [("0000000007", SEC_SOURCE)]
 
 
 # --- final review: the label loop over several runs (B5 must-fix) ------------------------------
@@ -1690,3 +1679,171 @@ def test_identical_rerun_emits_no_row():
         obs, spans=longer, existing=pa.concat_tables(tables), load_time=LOAD + timedelta(days=5)
     )
     assert [r["valid_to"] for r in mapping_rows(grown, "massive:AAA")] == [END + timedelta(days=4)]
+
+
+# --- provenance: where a row goes, and the switch from the old rule (Spec A9) -------------------
+
+
+def relabel(table: pa.Table, codes: dict, *, schemes=None, instruments=None) -> pa.Table:
+    """``table`` with the rows of ``codes``' keys moved under their values: a store written by
+    the old rule (OpenFIGI-derived labels and the cik link under the series' own source)."""
+    rows = table.to_pylist()
+    for r in rows:
+        if r["source_code"] not in codes:
+            continue
+        if schemes is not None and r["id_scheme"] not in schemes:
+            continue
+        if instruments is not None and r["instrument_id"] not in instruments:
+            continue
+        r["source_code"] = codes[r["source_code"]]
+    return pa.Table.from_pylist(rows, schema=table.schema)
+
+
+def assert_one_instrument_per_label(table: pa.Table) -> None:
+    """For every (scheme, value), at most one instrument holds an open row at any known_at."""
+    for k in sorted(set(table["known_at"].to_pylist())):
+        known = table.filter(pc.less_equal(table["known_at"], pa.scalar(k, table["known_at"].type)))
+        holders: dict[tuple, set[str]] = {}
+        for r in latest(known, INSTRUMENT_IDENTIFIERS.natural_key).to_pylist():
+            if r["valid_to"] is None or r["valid_to"] > r["valid_date"]:
+                holders.setdefault((r["id_scheme"], r["id_value"]), set()).add(r["instrument_id"])
+        assert {key: ids for key, ids in holders.items() if len(ids) > 1} == {}, k
+
+
+def test_export_dated_follows_origin_file():
+    obs = observations(
+        ob("zz_export", "t1", "composite_figi", CX, END),
+        ob("massive", "ABC", "composite_figi", CY, END),
+    )
+    sp = spans(
+        ("zz_export", "t1", date(2005, 1, 3), END), ("massive", "ABC", date(2005, 1, 3), END)
+    )
+    result = build(obs, spans=sp, sources={**SOURCES, "zz_export": file_source("zz_export")})
+    # a file source's label is dated at its export: the span rule maps the whole span
+    assert [r["valid_date"] for r in mapping_rows(result, "zz_export:t1")] == [date(2005, 1, 3)]
+    # an adapter's dated observation maps from its own date only
+    assert [r["valid_date"] for r in mapping_rows(result, "massive:ABC")] == [END]
+    # whatever the code is called: without the file declaration, no span rule
+    plain = build(obs, spans=sp, sources={**SOURCES, "zz_export": SourceInfo("zz_export", "x")})
+    assert [r["valid_date"] for r in mapping_rows(plain, "zz_export:t1")] == [END]
+
+
+def test_undeclared_code_in_sources_mapping_is_not_export_dated():
+    obs = observations(ob("legacy", "t1", "composite_figi", CX, END))
+    sp = spans(("legacy", "t1", date(2005, 1, 3), END))
+    for sources in ({**SOURCES, "legacy": None}, SOURCES):  # None, or not in the mapping at all
+        result = build(obs, spans=sp, sources=sources)
+        assert [r["valid_date"] for r in mapping_rows(result, "legacy:t1")] == [END]
+    # the same code declared a file source gets the span rule
+    filed = build(obs, spans=sp, sources={**SOURCES, "legacy": file_source("legacy")})
+    assert [r["valid_date"] for r in mapping_rows(filed, "legacy:t1")] == [date(2005, 1, 3)]
+
+
+def switch_inputs():
+    """A file series with an observed composite and ticker, a file series known only through
+    OpenFIGI, an adapter series known only through OpenFIGI; and the SEC map of the three."""
+    obs = observations(
+        ob("my_export", "t1", "composite_figi", CX, END),
+        ob("my_export", "t1", "ticker", "SYN", END),
+    )
+    figi = pa.concat_tables(
+        [
+            openfigi_one([("my_export", "t2")], composite=CY, ticker="TWO"),
+            openfigi_one([("tiingo", "LIV")], composite=CA, ticker="LIV"),
+        ]
+    )
+    sp = spans(
+        ("my_export", "t1", date(2005, 1, 3), END),
+        ("my_export", "t2", date(2015, 1, 2), END),
+        ("tiingo", "LIV", date(2018, 1, 2), END),
+    )
+    sec = pa.table({"cik": [1, 2, 3], "ticker": ["SYN", "TWO", "LIV"]})
+    return obs, figi, sp, sec
+
+
+def test_switch_does_not_reemit_labels():
+    obs, figi, sp, sec = switch_inputs()
+    first = build(obs, figi, spans=sp)
+    x, y, a = (instrument_of(first.identifiers, c) for c in (CX, CY, CA))
+    linked = link_issuers(first.identifiers, sec, load_time=LOAD + timedelta(hours=1), as_of=END)
+    # the store as the old rule wrote it: derived labels and the cik under the series' source
+    old = relabel(linked, {OPENFIGI_SOURCE: "my_export", SEC_SOURCE: "my_export"},
+                  instruments={x, y})  # fmt: skip
+    old = relabel(old, {OPENFIGI_SOURCE: "tiingo", SEC_SOURCE: "tiingo"}, instruments={a})
+    assert not {OPENFIGI_SOURCE, SEC_SOURCE} & set(old["source_code"].to_pylist())
+    assert {r["instrument_id"] for r in rows_of(old, id_scheme="cik")} == {x, y, a}
+
+    # the new rule at a later load: every label is already published, open, on its instrument
+    again = build(obs, figi, spans=sp, existing=old, load_time=LATER)
+    assert again.identifiers.num_rows == 0 and again.minted == ()
+    store = pa.concat_tables([old, again.identifiers])
+    relinked = link_issuers(store, sec, load_time=LATER + timedelta(hours=1), as_of=END)
+    assert relinked.num_rows == store.num_rows  # the same CIK under my_export / tiingo: same
+    assert_one_instrument_per_label(relinked)
+
+    # a changed CIK closes the old-rule row and opens the new one under sec
+    moved = link_issuers(
+        relinked, pa.table({"cik": [9], "ticker": ["TWO"]}), load_time=LATER + timedelta(hours=2),
+        as_of=END,
+    )  # fmt: skip
+    now = latest(moved, INSTRUMENT_IDENTIFIERS.natural_key)
+    open_ciks = {
+        (r["id_value"], r["source_code"])
+        for r in rows_of(now, id_scheme="cik", instrument_id=y)
+        if r["valid_to"] is None or r["valid_to"] > r["valid_date"]
+    }
+    assert open_ciks == {("0000000009", SEC_SOURCE)}
+    assert_one_instrument_per_label(moved)
+
+
+def test_derived_label_closed_elsewhere_this_run_is_still_emitted():
+    # run 1: the export maps t1 to CX's instrument, with its composite label
+    sp = spans(("my_export", "t1", date(2005, 1, 3), END), ("tiingo", "LIV", date(2018, 1, 2), END))
+    first = build(observations(ob("my_export", "t1", "composite_figi", CX, END)), spans=sp)
+    x = instrument_of(first.identifiers, CX)
+    # run 2: a corrected export moves t1 to CY (its labels on x are closed) while OpenFIGI names
+    # CX for a tiingo series: CX's label on x must stay open, now under openfigi
+    second = build(
+        observations(ob("my_export", "t1", "composite_figi", CY, END)),
+        openfigi_one([("tiingo", "LIV")], composite=CX, ticker="LIV"),
+        spans=sp, existing=first.identifiers, load_time=LATER,
+    )  # fmt: skip
+    tables = [first.identifiers, second.identifiers]
+    assert ("composite_figi", CX) in open_labels(tables, x)
+    assert {(r["source_code"], r["valid_to"]) for r in rows_of(
+        second.identifiers, instrument_id=x, id_scheme="composite_figi"
+    )} == {("my_export", END), (OPENFIGI_SOURCE, None)}  # fmt: skip
+    assert_one_instrument_per_label(pa.concat_tables(tables))
+
+
+def test_ended_label_never_holds_back_a_present_time_row():
+    # run 1: a dead tiingo series observed CX and ticker LIV, both ended in 2010
+    old = observations(
+        ob("tiingo", "OLD", "composite_figi", CX, date(2005, 1, 3), date(2010, 1, 4)),
+        ob("tiingo", "OLD", "ticker", "LIV", date(2005, 1, 3), date(2010, 1, 4)),
+    )
+    sp1 = spans(("tiingo", "OLD", date(2005, 1, 3), date(2010, 1, 3)))
+    first = build(old, spans=sp1)
+    x = instrument_of(first.identifiers, CX)
+    # run 2: OpenFIGI maps a live massive series to the same instrument (CX, LIV)
+    sp2 = combine_spans(sp1, spans(("massive", "LIV", date(2018, 1, 2), END)))
+    second = build(
+        None, openfigi_one([("massive", "LIV")], composite=CX, ticker="LIV"), spans=sp2,
+        existing=first.identifiers, load_time=LATER,
+    )  # fmt: skip
+    assert [r["instrument_id"] for r in mapping_rows(second, "massive:LIV")] == [x]
+    derived = {
+        (r["id_scheme"], r["id_value"])
+        for r in rows_of(second.identifiers, instrument_id=x, source_code=OPENFIGI_SOURCE)
+    }
+    assert {("ticker", "LIV"), ("composite_figi", CX)} <= derived  # the ended labels hold none
+    both = pa.concat_tables([first.identifiers, second.identifiers])
+    linked = link_issuers(
+        both, pa.table({"cik": [5], "ticker": ["LIV"]}), load_time=LATER + timedelta(hours=1),
+        as_of=END,
+    )  # fmt: skip
+    ciks = {(r["instrument_id"], r["id_value"], r["source_code"]) for r in rows_of(
+        linked, id_scheme="cik"
+    )}  # fmt: skip
+    assert ciks == {(x, "0000000005", SEC_SOURCE)}
+    assert_one_instrument_per_label(linked)
