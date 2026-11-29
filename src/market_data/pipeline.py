@@ -567,6 +567,7 @@ def _mapping_sources() -> dict[str, SourceInfo | None]:
     declaration below only makes it export-dated and is never landed."""
     out = describe_sources()
     if out.get(HISTORY_SOURCE) is None:
+        # TODO(B3): replace with the stored declarations
         out[HISTORY_SOURCE] = SourceInfo(
             HISTORY_SOURCE, "declared by the history file's manifest", origin="file"
         )

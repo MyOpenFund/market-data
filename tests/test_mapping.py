@@ -1019,14 +1019,12 @@ def test_manual_override_drops_the_series_observed_labels():
 def test_cik_link_under_sec_for_a_file_only_instrument():
     obs, sp, sec = issuer_inputs()
     ids = build(obs, spans=sp).identifiers
-    linked = link_issuers(ids, sec, load_time=LATER, as_of=END, sources=SOURCES)
+    linked = link_issuers(ids, sec, load_time=LATER, as_of=END)
     live = instrument_of(ids, CL)  # known only through the file source's token
     assert {r["source_code"] for r in rows_of(ids, instrument_id=live)} == {"private_history"}
     assert {(r["id_value"], r["source_code"]) for r in rows_of(
         linked, id_scheme="cik", instrument_id=live
     )} == {("0000320193", SEC_SOURCE)}  # fmt: skip
-    # the declarations say nothing about where the link goes: same rows without them
-    assert link_issuers(ids, sec, load_time=LATER, as_of=END).equals(linked)
 
 
 def test_one_composite_twice_on_a_symbol_keeps_the_gap():
@@ -1816,3 +1814,36 @@ def test_derived_label_closed_elsewhere_this_run_is_still_emitted():
         second.identifiers, instrument_id=x, id_scheme="composite_figi"
     )} == {("my_export", END), (OPENFIGI_SOURCE, None)}  # fmt: skip
     assert_one_instrument_per_label(pa.concat_tables(tables))
+
+
+def test_ended_label_never_holds_back_a_present_time_row():
+    # run 1: a dead tiingo series observed CX and ticker LIV, both ended in 2010
+    old = observations(
+        ob("tiingo", "OLD", "composite_figi", CX, date(2005, 1, 3), date(2010, 1, 4)),
+        ob("tiingo", "OLD", "ticker", "LIV", date(2005, 1, 3), date(2010, 1, 4)),
+    )
+    sp1 = spans(("tiingo", "OLD", date(2005, 1, 3), date(2010, 1, 3)))
+    first = build(old, spans=sp1)
+    x = instrument_of(first.identifiers, CX)
+    # run 2: OpenFIGI maps a live massive series to the same instrument (CX, LIV)
+    sp2 = combine_spans(sp1, spans(("massive", "LIV", date(2018, 1, 2), END)))
+    second = build(
+        None, openfigi_one([("massive", "LIV")], composite=CX, ticker="LIV"), spans=sp2,
+        existing=first.identifiers, load_time=LATER,
+    )  # fmt: skip
+    assert [r["instrument_id"] for r in mapping_rows(second, "massive:LIV")] == [x]
+    derived = {
+        (r["id_scheme"], r["id_value"])
+        for r in rows_of(second.identifiers, instrument_id=x, source_code=OPENFIGI_SOURCE)
+    }
+    assert {("ticker", "LIV"), ("composite_figi", CX)} <= derived  # the ended labels hold none
+    both = pa.concat_tables([first.identifiers, second.identifiers])
+    linked = link_issuers(
+        both, pa.table({"cik": [5], "ticker": ["LIV"]}), load_time=LATER + timedelta(hours=1),
+        as_of=END,
+    )  # fmt: skip
+    ciks = {(r["instrument_id"], r["id_value"], r["source_code"]) for r in rows_of(
+        linked, id_scheme="cik"
+    )}  # fmt: skip
+    assert ciks == {(x, "0000000005", SEC_SOURCE)}
+    assert_one_instrument_per_label(linked)

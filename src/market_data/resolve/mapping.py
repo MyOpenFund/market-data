@@ -98,11 +98,12 @@ Rules
     - OpenFIGI-derived rows (``composite_figi``, ``figi``, ``share_class_figi``, ``ticker``)
       are dated at the load date and open-ended (present-time answers: never a span start or
       an exit date), always under ``openfigi`` (what OpenFIGI said, whatever the series'
-      source); they are emitted only for a series whose answer this run applied. A label already
-      published open for the instrument (same scheme and value) under **any** source is not
-      emitted again: a store written when these rows went under the series' own source keeps
-      its rows as they are, never a second copy. When this run closes every such published
-      label (a moved series' labels), the derived row is emitted.
+      source); they are emitted only for a series whose answer this run applied. A label
+      published for the instrument (same scheme and value) under **any** source and still open
+      at the load date is not emitted again (one that ended before does not count): a store
+      written when these rows went under the series' own source keeps its rows as they are,
+      never a second copy. When this run closes every such published label (a moved series'
+      labels), the derived row is emitted.
     - Manual mapping (``load_manual_mapping``; a reviewed private CSV at
       ``MOF_MARKET_MANUAL_MAPPING``) wins for every series it names: that series gets only the
       manual rows (source ``manual``, ``link_reason`` as filed, default ``manual``), whatever
@@ -1239,11 +1240,13 @@ def build_mapping(
             _row(w.instrument_id, r["id_scheme"], r["id_value"], r["valid_date"] or w.start,
                  r["valid_to"], r["source_code"], load)
         )  # fmt: skip
-    # the open published labels, whatever their source (an earlier rule put OpenFIGI-derived
-    # labels under the series' own source): instrument, scheme, value -> their natural keys
+    # the published labels still open at the load date (where a derived row starts), whatever
+    # their source (an earlier rule put OpenFIGI-derived labels under the series' own source):
+    # instrument, scheme, value -> their natural keys. A label that ended before never holds
+    # a present-time row back.
     published_open: dict[tuple[str, str, str], list[tuple]] = defaultdict(list)
     for r in prior:
-        if _is_open(r):
+        if _is_open(r) and (r["valid_to"] is None or r["valid_to"] > load_date):
             published_open[_label(r)].append(_natural_key(r))
     held: list[dict[str, Any]] = []  # derived rows a published open label already states
     for r in figi:
@@ -1331,7 +1334,6 @@ def link_issuers(
     load_time: datetime,
     as_of: date,
     max_staleness_days: int = CURRENT_MAX_STALENESS_DAYS,
-    sources: Mapping[str, SourceInfo | None] | None = None,
 ) -> pa.Table:
     """``identifiers`` plus a ``cik`` row (source ``sec``) for each current instrument whose
     current ticker is in ``sec_tickers`` (the SEC ``company_tickers.json`` map: columns ``cik``,
@@ -1342,8 +1344,7 @@ def link_issuers(
     observation), open-ended; ``known_at`` = ``load_time`` (``collected`` / ``load_time``).
 
     Provenance: the row is always under ``sec`` (the SEC map is what says it), whatever series
-    carry the instrument; ``sources`` (the declarations by code) is accepted for symmetry with
-    ``build_mapping`` and changes nothing.
+    carry the instrument.
 
     Idempotent: an instrument with an open cik row holding the CIK, under any source (``sec``,
     or the series' own source where an earlier rule put the link), gets nothing new; open cik
