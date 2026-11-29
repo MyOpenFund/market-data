@@ -1447,6 +1447,47 @@ def test_rerun_is_idempotent(env, run, index_args, capsys):
         assert pending(landing, name) == []
 
 
+def test_change_dropped_from_the_public_set_is_retired(env, run, index_args, capsys):
+    from open_data_store.contracts.standard.market import INDEX_CALENDAR, INDEX_CHANGES
+    from open_data_store.market.asof import latest
+
+    from market_data.tokens import token
+
+    assert run(*index_args, "--write") == EXIT_OK
+    assert publish_pending(env["cfg"]).exit_code == 0
+    # run 2 omits the CCC add: the complete public set no longer confirms it
+    public_file(Path(index_args[-1]), rows=PUBLIC_ROWS[1:])
+    capsys.readouterr()
+    assert run(*index_args, "--write") == EXIT_OK
+    counts = counts_of(capsys.readouterr().out)
+    assert counts["calendar"] == "0" and counts["changes"] == "1"
+    landing = env["store"] / "landing"
+    assert pending(landing, INDEX_CALENDAR.table_name) == []
+    (batch,) = pending(landing, INDEX_CHANGES.table_name)
+    (row,) = pq.read_table(batch / "data.parquet").to_pylist()
+    ccc = token("private_history", "CCC UN Equity", SALT.encode())
+    assert (row["source_symbol"], row["change"], row["is_active"]) == (ccc, "add", False)
+    assert row["valid_date"] == date(2024, 2, 12)
+
+    assert publish_pending(env["cfg"]).exit_code == 0
+    with Store.open(env["cfg"]) as store:
+        m = load_market_inputs(store, as_of=datetime.now(UTC))
+    current = latest(m.changes, INDEX_CHANGES.natural_key).to_pylist()
+    active = {r["source_symbol"] for r in current if r["is_active"]}
+    assert len(current) == 3 and len(active) == 2 and ccc not in active
+
+
+def test_shorter_horizon_rerun_retires_nothing(env, run, index_args, capsys):
+    from open_data_store.contracts.standard.market import INDEX_CALENDAR
+
+    assert run(*index_args, "--write") == EXIT_OK  # horizon 2: projections up to load year + 2
+    assert publish_pending(env["cfg"]).exit_code == 0
+    capsys.readouterr()
+    assert run(*index_args, "--horizon-years", "0", "--write") == EXIT_OK
+    assert counts_of(capsys.readouterr().out)["calendar"] == "0"
+    assert pending(env["store"] / "landing", INDEX_CALENDAR.table_name) == []
+
+
 def test_index_reference_refuses_missing_paths(env, run, index_args, capsys):
     argv = list(index_args)
     argv[argv.index("--public-changes") + 1] = str(env["root"] / "nope.csv")

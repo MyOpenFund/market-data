@@ -15,6 +15,7 @@ import csv
 import re
 from bisect import bisect_left
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from difflib import SequenceMatcher
@@ -27,6 +28,7 @@ from market_data.index_calendar import (
     KNOWN_AT_KIND,
     RULES,
     events,
+    retirements,
 )
 from market_data.tokens import token
 
@@ -289,16 +291,28 @@ def changes_table(
     snapshot_source_code: str,
     salt: bytes,
     load_time: datetime,
+    previous: pa.Table | None = None,
+    indices: Iterable[str] | None = None,
 ) -> pa.Table:
     """``confirmed`` as an INDEX_CHANGES table; the member id is replaced by its token.
 
     ``reason`` and ``reference`` are published null: a public file's free text and URLs often
     name the company, which next to the token would undo it. They stay in ``confirmed`` (the
-    caller keeps it private); ``evidence_source`` is published."""
+    caller keeps it private); ``evidence_source`` is published.
+
+    ``previous`` is the published ``index_changes`` (``indices`` is then required: the indices
+    this run confirms against). Every latest active row of ``source_code`` and
+    ``snapshot_source_code`` whose ``index_code`` is in ``indices`` and whose natural key is
+    absent from the new confirmed set gets a retirement row (``is_active`` false): the confirmed
+    set of a run replaces the previous one, so a run must be given the complete public changes,
+    and a change no longer confirmed (its public row dropped, or now ambiguous) is retired."""
     from open_data_store.contracts.standard.market import INDEX_CHANGES
 
     if load_time.tzinfo is None:
         raise ValueError("load_time must be timezone-aware")
+    if previous is not None and indices is None:
+        raise ValueError("changes_table: previous needs indices (the retirement scope)")
+    codes = set(indices or ())
     load_time = load_time.astimezone(UTC)
     rows = [
         {
@@ -319,4 +333,21 @@ def changes_table(
         }
         for r in confirmed.to_pylist()
     ]
+    retired = retirements(
+        previous,
+        natural_key=INDEX_CHANGES.natural_key,
+        current=rows,
+        in_scope=lambda r: (
+            r["source_code"] == source_code
+            and r["snapshot_source_code"] == snapshot_source_code
+            and r["index_code"] in codes
+        ),
+    )
+    stamp = {
+        "known_at": load_time,
+        "known_at_kind": KNOWN_AT_KIND,
+        "known_at_basis": KNOWN_AT_BASIS,
+        "source_doc_id": None,
+    }
+    rows += [{**r, **stamp} for r in retired]
     return pa.Table.from_pylist(rows, schema=INDEX_CHANGES.schema)

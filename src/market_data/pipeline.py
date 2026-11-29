@@ -36,9 +36,12 @@ and writes nothing (a dry run):
     For the indices of a history export's snapshots that have a calendar rule
     (``index_calendar.RULES``): an ``index_calendar`` batch (``CALENDAR_SOURCE``, events from
     the first snapshot year to the load year + ``horizon_years``, retirements of published
-    events that moved), and an ``index_changes`` batch (``CHANGES_SOURCE``): the public dated
-    changes confirmed against the export's snapshot transitions, keyed on the export's tokens
-    (``snapshot_source_code`` = the export's ``source_code``). A row identical to the latest
+    events of those indices and that range that moved), and an ``index_changes`` batch
+    (``CHANGES_SOURCE``): the public dated changes confirmed against the export's snapshot
+    transitions, keyed on the export's tokens (``snapshot_source_code`` = the export's
+    ``source_code``), with retirements of the published changes of that snapshot source and the
+    export's indices that are no longer confirmed (so the public files must be the complete
+    set; ``index_changes.changes_table``). A row identical to the latest
     published version of its key (every column but ``known_at``) is not written again: an
     identical rerun writes nothing. ``reason`` and ``reference`` are published null (free text
     that may name the company); the confirmed detail (member id, change, date, reason,
@@ -898,9 +901,9 @@ def index_reference(
             start=date(first.year, 1, 1),
             end_year=load.year + horizon_years,
             load_time=load,
+            indices=ruled,
             previous=previous_calendar,
         )
-        calendar = calendar.filter(pc.is_in(calendar["index_code"], pa.array(ruled)))
     calendar = _news(calendar, previous_calendar, INDEX_CALENDAR)
 
     public = pa.concat_tables([read_public_changes(Path(p)) for p in public_changes])
@@ -913,6 +916,8 @@ def index_reference(
         snapshot_source_code=history.source_code,
         salt=salt,
         load_time=load,
+        previous=previous_changes,
+        indices=sorted(found),
     )
     changes = _news(changes, previous_changes, INDEX_CHANGES)
 

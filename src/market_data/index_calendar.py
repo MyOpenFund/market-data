@@ -9,7 +9,7 @@ data) marks the effective dates confirmed against public notices.
 from __future__ import annotations
 
 import csv
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from importlib import resources
@@ -84,6 +84,40 @@ def load_exceptions() -> list[dict[str, str]]:
     return _read_csv("exceptions.csv")
 
 
+EVENT_TYPES = ("review", "rebalance")
+
+
+def _check_exception(row: Mapping[str, str]) -> tuple[str, date]:
+    """``(event_type, rule_effective_date)`` of a valid exception row; a bad row raises."""
+    what = f"exception row {dict(row)!r}"
+    if row.get("index_code") not in RULES:
+        raise ValueError(f"{what}: unknown index_code; known: {sorted(RULES)}")
+    if row.get("event_type") not in EVENT_TYPES:
+        raise ValueError(f"{what}: unknown event_type; expected one of {EVENT_TYPES}")
+    try:
+        rule, last_old, effective = (
+            date.fromisoformat(row[c])
+            for c in ("rule_effective_date", "last_old_session", "effective_date")
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"{what}: bad or missing date") from exc
+    if not last_old < effective:
+        raise ValueError(f"{what}: last_old_session must be before effective_date")
+    return row["event_type"], rule
+
+
+def validate_exceptions(exceptions: Iterable[Mapping[str, str]] | None = None) -> None:
+    """Every exception row (default: the package data) is valid and moves a generated rule
+    event: an unknown index or event type, a bad date, ``last_old_session >= effective_date``
+    or a row matching no rule event raises ``ValueError``."""
+    rows = load_exceptions() if exceptions is None else list(exceptions)
+    by_index: dict[str, list[date]] = {}
+    for row in rows:
+        by_index.setdefault(row["index_code"], []).append(_check_exception(row)[1])
+    for code, days in by_index.items():
+        events(code, min(days), max(days), today=date.max, verified={}, exceptions=rows)
+
+
 def third_friday(year: int, month: int) -> date:
     first = date(year, month, 1)
     return first + timedelta(days=(_FRIDAY - first.weekday()) % 7 + 14)
@@ -108,17 +142,16 @@ def events(
 ) -> list[CalendarEvent]:
     """Events of ``index_code`` whose effective date is in ``[start, end]``, in date order.
 
-    ``verified`` and ``exceptions`` default to the package data."""
+    ``verified`` and ``exceptions`` default to the package data. An exception row of
+    ``index_code`` that is invalid, or whose rule effective date is in ``[start, end]`` but
+    matches no rule event of that type, raises ``ValueError`` (``validate_exceptions``)."""
     if index_code not in RULES:
         raise ValueError(f"no calendar rule for index {index_code!r}; known: {sorted(RULES)}")
     rule = RULES[index_code]
     verified = load_verified() if verified is None else verified
     exceptions = load_exceptions() if exceptions is None else exceptions
-    moved = {
-        (r["event_type"], date.fromisoformat(r["rule_effective_date"])): r
-        for r in exceptions
-        if r["index_code"] == index_code
-    }
+    moved = {_check_exception(r): r for r in exceptions if r.get("index_code") == index_code}
+    consumed: set[tuple[str, date]] = set()
     cal = calendar(rule.mic, start - SESSION_MARGIN, end + SESSION_MARGIN)
     import pandas as pd
 
@@ -145,6 +178,7 @@ def events(
             reference = None
             exc = moved.get((kind, effective))
             if exc is not None:
+                consumed.add((kind, effective))
                 last_old = date.fromisoformat(exc["last_old_session"])
                 effective = date.fromisoformat(exc["effective_date"])
                 reference = exc["reference"] or None
@@ -158,7 +192,38 @@ def events(
             else:
                 status = "rule"
             out.append(CalendarEvent(index_code, kind, last_old, effective, status, reference))
+    unconsumed = sorted(k for k in moved if start <= k[1] <= end and k not in consumed)
+    if unconsumed:
+        raise ValueError(
+            f"{index_code}: exception rows match no rule event (event_type, rule_effective_date):"
+            f" {unconsumed}"
+        )
     return sorted(out, key=lambda e: (e.effective_date, e.event_type))
+
+
+def retirements(
+    previous: pa.Table | None,
+    *,
+    natural_key: Sequence[str],
+    current: Iterable[Mapping],
+    in_scope: Callable[[Mapping], bool],
+) -> list[dict]:
+    """Retirement rows for ``previous`` (published rows of one dataset; the latest ``known_at``
+    per ``natural_key`` is read): each latest row that is active, that ``in_scope`` accepts and
+    whose natural key is absent from ``current`` (the new rows) comes back with ``is_active``
+    false. The caller stamps ``known_at`` and the other provenance columns. ``in_scope`` is
+    what this run regenerates in full: a row outside it is never retired."""
+    if previous is None or not previous.num_rows:
+        return []
+    keys = {tuple(r[c] for c in natural_key) for r in current}
+    latest: dict[tuple, dict] = {}
+    for row in sorted(previous.to_pylist(), key=lambda r: r["known_at"]):
+        latest[tuple(row[c] for c in natural_key)] = row
+    return [
+        {**row, "is_active": False}
+        for key, row in latest.items()
+        if row["is_active"] and key not in keys and in_scope(row)
+    ]
 
 
 def calendar_table(
@@ -167,28 +232,42 @@ def calendar_table(
     start: date,
     end_year: int,
     load_time: datetime,
+    indices: Iterable[str] | None = None,
     previous: pa.Table | None = None,
     verified: Mapping[tuple[str, date], str | None] | None = None,
     exceptions: Iterable[Mapping[str, str]] | None = None,
 ) -> pa.Table:
-    """Every ruled index over ``[start, 31 Dec end_year]`` as an INDEX_CALENDAR table.
+    """The ruled ``indices`` (default: every one in ``RULES``) over ``[start, 31 Dec end_year]``
+    as an INDEX_CALENDAR table.
 
-    ``previous`` is the published calendar: every active row of ``source_code`` whose key
-    (index, event type, effective date) is absent from the new output gets a retirement row
-    (``is_active`` false)."""
+    ``previous`` is the published calendar. Retirement is scoped to what this call regenerates:
+    every latest active row of ``source_code`` whose ``index_code`` is in ``indices`` and whose
+    ``valid_date`` is in ``[start, 31 Dec end_year]``, and whose key (index, event type,
+    effective date) is absent from the new output, gets a retirement row (``is_active`` false).
+    A previous row outside that range (an earlier year, a projection past a shorter horizon)
+    or of another index is never retired."""
     from open_data_store.contracts.standard.market import INDEX_CALENDAR
 
     if load_time.tzinfo is None:
         raise ValueError("load_time must be timezone-aware")
+    codes = list(RULES) if indices is None else sorted(set(indices))
+    unknown = [c for c in codes if c not in RULES]
+    if unknown:
+        raise ValueError(f"no calendar rule for indices {unknown}; known: {sorted(RULES)}")
     today = load_time.astimezone(UTC).date()
     end = date(end_year, 12, 31)
     verified = load_verified() if verified is None else verified
     exceptions = load_exceptions() if exceptions is None else list(exceptions)
+    stamp = {
+        "known_at": load_time,
+        "known_at_kind": KNOWN_AT_KIND,
+        "known_at_basis": KNOWN_AT_BASIS,
+        "source_code": source_code,
+        "source_doc_id": None,
+    }
     rows: list[dict] = []
-    keys: set[tuple[str, str, date]] = set()
-    for code in RULES:
+    for code in codes:
         for ev in events(code, start, end, today=today, verified=verified, exceptions=exceptions):
-            keys.add((code, ev.event_type, ev.effective_date))
             rows.append(
                 {
                     "index_code": code,
@@ -199,32 +278,18 @@ def calendar_table(
                     "reference": ev.reference,
                     "is_active": True,
                     "valid_date": ev.effective_date,
+                    **stamp,
                 }
             )
-    if previous is not None and previous.num_rows:
-        latest: dict[tuple[str, str, date], dict] = {}
-        for row in sorted(previous.to_pylist(), key=lambda r: r["known_at"]):
-            if row["source_code"] != source_code:
-                continue
-            latest[(row["index_code"], row["event_type"], row["valid_date"])] = row
-        for key, row in latest.items():
-            if row["is_active"] and key not in keys:
-                rows.append(
-                    {
-                        **{c: row[c] for c in ("index_code", "event_type", "last_old_session")},
-                        "announce_date": row["announce_date"],
-                        "status": row["status"],
-                        "reference": row["reference"],
-                        "is_active": False,
-                        "valid_date": row["valid_date"],
-                    }
-                )
-    for row in rows:
-        row.update(
-            known_at=load_time,
-            known_at_kind=KNOWN_AT_KIND,
-            known_at_basis=KNOWN_AT_BASIS,
-            source_code=source_code,
-            source_doc_id=None,
-        )
+    retired = retirements(
+        previous,
+        natural_key=INDEX_CALENDAR.natural_key,
+        current=rows,
+        in_scope=lambda r: (
+            r["source_code"] == source_code
+            and r["index_code"] in codes
+            and start <= r["valid_date"] <= end
+        ),
+    )
+    rows += [{**r, **stamp} for r in retired]
     return pa.Table.from_pylist(rows, schema=INDEX_CALENDAR.schema)

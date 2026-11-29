@@ -176,3 +176,56 @@ def test_read_public_changes_refuses_bad_rows(tmp_path):
         ic.read_public_changes(_write(tmp_path, [HEADER, good.replace(",add,", ",swap,")]))
     with pytest.raises(ValueError, match="undated"):
         ic.read_public_changes(_write(tmp_path, [HEADER, good.replace("2020-03-23", "")]))
+
+
+LOAD1 = datetime(2026, 11, 1, tzinfo=UTC)
+LOAD2 = datetime(2026, 11, 29, tzinfo=UTC)
+
+
+def _published(confirmed, *, load_time=LOAD1, previous=None, snapshot="snap", indices=("SPX",)):
+    return ic.changes_table(
+        confirmed,
+        source_code="pub",
+        snapshot_source_code=snapshot,
+        salt=SALT,
+        load_time=load_time,
+        previous=previous,
+        indices=indices,
+    )
+
+
+def test_change_no_longer_confirmed_is_retired():
+    both = pub(
+        {"change": "add", "ticker": "AAA", "effective_date": date(2020, 3, 23)},
+        {"change": "remove", "ticker": "BBB", "effective_date": date(2020, 3, 23)},
+    )
+    first = _published(ic.confirm_changes(both, BASE, SECS, today=TODAY).confirmed)
+    only_add = pub({"change": "add", "ticker": "AAA", "effective_date": date(2020, 3, 23)})
+    confirmed = ic.confirm_changes(only_add, BASE, SECS, today=TODAY).confirmed
+    second = _published(confirmed, load_time=LOAD2, previous=first)
+    rows = {(r["change"], r["is_active"]): r for r in second.to_pylist()}
+    assert set(rows) == {("add", True), ("remove", False)}
+    retired = rows[("remove", False)]
+    assert retired["source_symbol"] == token("snap", "BBB UW", SALT)
+    assert retired["known_at"] == LOAD2 and retired["valid_date"] == date(2020, 3, 23)
+
+
+def test_changes_retirement_scope():
+    public = pub({"change": "remove", "ticker": "BBB", "effective_date": date(2020, 3, 23)})
+    confirmed = ic.confirm_changes(public, BASE, SECS, today=TODAY).confirmed
+    nothing = confirmed.slice(0, 0)
+    first = _published(confirmed)
+    # another export's tokens, an index not in this run, another source: never retired
+    assert _published(nothing, previous=first, snapshot="other").num_rows == 0
+    assert _published(nothing, previous=first, indices=("NDX",)).num_rows == 0
+    other_source = first.set_column(
+        first.schema.get_field_index("source_code"), "source_code", pa.array(["x"], pa.string())
+    )
+    assert _published(nothing, previous=other_source).num_rows == 0
+    # already retired: nothing more
+    retired = _published(nothing, previous=first, load_time=LOAD2)
+    assert retired["is_active"].to_pylist() == [False]
+    again = _published(nothing, previous=pa.concat_tables([first, retired]), load_time=LOAD2)
+    assert again.num_rows == 0
+    with pytest.raises(ValueError, match="indices"):
+        _published(nothing, previous=first, indices=None)

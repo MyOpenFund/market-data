@@ -179,20 +179,35 @@ in the **private** run directory under `MOF_MARKET_REPORTS`: keep it off any sha
 any git checkout. An identical rerun writes no row.
 
 Rerun it each quarter, with the new public changes. A projected event that keeps its date
-keeps its key (index, event type, effective date): its row is updated in place
-(status projected to rule or verified) and nothing is retired. A retirement row
-(`is_active = false`) is written only when an event's key is no longer in the new output, that is
-when a projection moves or disappears. Retirement needs the store to be configured
-(`OPEN_DATA_STORE_DATA_ROOT` and `OPEN_DATA_STORE_CATALOG` both set), because the previous
-calendar is read from it; without them no previous rows are read and nothing is retired.
+keeps its key (index, event type, effective date): it is restated with a later `known_at`
+(status projected to rule or verified) and nothing is retired. A calendar retirement row
+(`is_active = false`) is written only for a published active event of `index_rules` whose index
+is one of this run's ruled indices, whose effective date is inside this run's range (1 January of
+the first snapshot year to 31 December of the load year + `--horizon-years`), and whose key is no
+longer in the new output, that is when a projection moves or disappears. An event outside that
+range (a shorter `--horizon-years` than the previous run, or an earlier year) or of another index
+is left as it is.
+
+The changes are retired the same way: a published active `index_public` change of this export's
+`snapshot_source_code` and of one of the export's indices that is not in the new confirmed set
+gets a retirement row. So **a run must be given the complete set of public changes** (every
+file, every quarter so far): a file left out retires the changes it confirmed. An index absent
+from a later export keeps its rows.
+
+Retirement needs the store to be configured (`OPEN_DATA_STORE_DATA_ROOT` and
+`OPEN_DATA_STORE_CATALOG` both set), because the previous rows are read from it; without them no
+previous rows are read and nothing is retired.
 
 A dry run (no `--write`) reads the store's previous rows and declarations, when a store is
 configured, exactly as a write does.
 
 The package data (verified review dates and exceptions) is extended by editing the two CSVs under
-`src/market_data/data/index_calendar/`.
+`src/market_data/data/index_calendar/`. Each exceptions row must move one rule event (its
+`rule_effective_date` is the rule's effective date for that index and event type) and have
+`last_old_session` before `effective_date`; `index_calendar.validate_exceptions()` checks it, and
+the calendar refuses a row that moves nothing.
 
-Once published, `store_coverage(membership_dates="reference")` (open-data-store) reads the
+Once published, `market_data.pipeline.store_coverage(membership_dates="reference")` reads the
 membership dates from this reference data, and the acceptance module's
 `equal_weight_index(rebalance="calendar", calendar=<the parent index's index_calendar rows>)`
 rebalances on its review sessions.
