@@ -159,10 +159,11 @@ market-data report --index sp500 --as-of 2026-11-20T22:00:00+00:00 --write
 Publish the index reference data of a history export's indices (`--export DIR`, the export
 `load-history` read). `--public-changes FILE...` takes one or more CSV files of public dated
 changes, with the header
-`index_code,change,ticker,name,effective_date,reason,reference,evidence_source` (`change` is `add` or `remove`). Each row is confirmed only when exactly one member of the
+`index_code,change,ticker,name,effective_date,reason,reference,evidence_source`
+(`change` is `add` or `remove`). Each row is confirmed only when exactly one member of the
 matching month-end snapshot transition fits its ticker, then its name; a row that fits none or
-several stays unconfirmed and is counted, not published. `--horizon-years N` (default 2) is how many calendar years past today the review calendar is
-projected:
+several stays unconfirmed and is counted, not published. `--horizon-years N` (default 2) is how
+many calendar years past today the review calendar is projected:
 
 ```
 market-data index-reference --export /private/exports/2026-11 \
@@ -177,8 +178,15 @@ rules give, with the verified dates and exceptions applied) and `index_changes` 
 in the **private** run directory under `MOF_MARKET_REPORTS`: keep it off any shared path and out of
 any git checkout. An identical rerun writes no row.
 
-Rerun it each quarter, with the new public changes: a projected event whose date has come is
-replaced by a rule or verified event, and the earlier projection is retired. The package data
+Rerun it each quarter, with the new public changes. A projected event whose date has come and
+is unchanged keeps its key (index, event type, effective date): its row is updated in place
+(status projected to rule or verified) and nothing is retired. A retirement row
+(`is_active = false`) is written only when an event's key is no longer in the new output, that is
+when a projection moves or disappears. Retirement needs the store to be configured
+(`OPEN_DATA_STORE_DATA_ROOT` and `OPEN_DATA_STORE_CATALOG` both set), because the previous
+calendar is read from it; without them no previous rows exist and nothing is retired. The same
+holds for a dry run (no `--write`): when a store is configured it still reads the store's previous
+rows and declarations, and reports what a write would do. The package data
 (verified review dates and exceptions) is extended by editing the two CSVs under
 `src/market_data/data/index_calendar/`.
 
