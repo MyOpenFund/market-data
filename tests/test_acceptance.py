@@ -98,6 +98,90 @@ def test_rebalance_dates_refuse_an_unknown_frequency():
         rebalance_dates(_sessions("2024-01-02"), "weekly")  # type: ignore[arg-type]
 
 
+def _calendar(*last_old: str, index_code: str = "synthetic", kind: str = "review") -> pa.Table:
+    n = len(last_old)
+    return pa.table(
+        {
+            "index_code": pa.array([index_code] * n, pa.string()),
+            "event_type": pa.array([kind] * n, pa.string()),
+            "last_old_session": pa.array([D(d) for d in last_old], pa.date32()),
+            "is_active": pa.array([True] * n, pa.bool_()),
+            "valid_date": pa.array([D(d) + timedelta(days=3) for d in last_old], pa.date32()),
+        }
+    )
+
+
+def test_calendar_rebalance_dates():
+    march = calendar_sessions("XNYS", D("2020-03-02"), D("2020-03-31"))
+    got = rebalance_dates(
+        march, "calendar", calendar=_calendar("2020-03-20"), index_code="synthetic"
+    )
+    assert got == [D("2020-03-02"), D("2020-03-20")]
+    other = _calendar("2020-03-20", index_code="other")
+    assert rebalance_dates(march, "calendar", calendar=other, index_code="synthetic") == [
+        D("2020-03-02")
+    ]
+
+
+def test_calendar_mode_requires_calendar():
+    days = _sessions("2020-03-02", "2020-03-03")
+    with pytest.raises(ValueError, match="calendar"):
+        rebalance_dates(days, "calendar")
+    with pytest.raises(ValueError, match="calendar"):
+        rebalance_dates(days, "calendar", calendar=_calendar("2020-03-02"))
+    with pytest.raises(ValueError, match="calendar"):
+        rebalance_dates(days, "monthly", calendar=_calendar("2020-03-02"), index_code="synthetic")
+    with pytest.raises(ValueError, match="calendar"):
+        equal_weight_index(BOTH, DRIFT_TR, DRIFT_SESSIONS, rebalance="calendar")
+
+
+CAL_DAYS = ("2020-03-18", "2020-03-19", "2020-03-20", "2020-03-23", "2020-03-24")
+CAL_SESSIONS = _sessions(*CAL_DAYS)
+CAL_TR = _tr(
+    {
+        "mof:a": dict(zip(CAL_DAYS, [1.0, 1.0, 1.0, 2.0, 2.0], strict=True)),
+        "mof:leaver": dict(zip(CAL_DAYS, [1.0, 1.0, 1.0, 5.0, 5.0], strict=True)),
+        "mof:joiner": dict(zip(CAL_DAYS, [1.0, 1.0, 1.0, 1.0, 3.0], strict=True)),
+    }
+)
+CAL_INTERVALS = _intervals(
+    [
+        ("mof:a", "2020-01-01", None),
+        ("mof:leaver", "2020-01-01", "2020-03-23"),
+        ("mof:joiner", "2020-03-23", None),
+    ]
+)
+
+
+def test_calendar_rebalance_buys_post_review_members():
+    index = equal_weight_index(
+        CAL_INTERVALS,
+        CAL_TR,
+        CAL_SESSIONS,
+        rebalance="calendar",
+        calendar=_calendar("2020-03-20"),
+    )
+    assert index.rebalances.column("rebalance_date").to_pylist() == [
+        D("2020-03-18"),
+        D("2020-03-20"),
+    ]
+    assert index.rebalances.column("members").to_pylist() == [2, 2]
+    # the joiner is bought at the close of the 20th, the leaver is not: a and the joiner hold
+    # half each; on the 23rd a doubles (1.5), on the 24th the joiner triples (2.5)
+    assert list(_levels(index).values()) == pytest.approx([1.0, 1.0, 1.0, 1.5, 2.5])
+
+
+def test_last_event_without_next_session_is_skipped():
+    index = equal_weight_index(
+        CAL_INTERVALS,
+        CAL_TR,
+        CAL_SESSIONS,
+        rebalance="calendar",
+        calendar=_calendar("2020-03-24"),
+    )
+    assert index.rebalances.column("rebalance_date").to_pylist() == [D("2020-03-18")]
+
+
 # --- equal-weight index -------------------------------------------------------------------------
 
 DRIFT_SESSIONS = _sessions(

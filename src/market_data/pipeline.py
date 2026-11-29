@@ -61,7 +61,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -865,6 +865,7 @@ def store_coverage(
     min_delisting_gap_sessions: int = DEFAULT_MIN_DELISTING_GAP_SESSIONS,
     mic: str = DEFAULT_MIC,
     corroborating_sources: Iterable[str] | None = None,
+    membership_dates: Literal["snapshot", "reference"] = "snapshot",
 ) -> CoverageResult:
     """The store's coverage of ``index_code`` as known at ``as_of``: ``load_market_inputs``
     (strict), ``membership_intervals`` and ``unresolved_members`` (``snapshot_precedence``,
@@ -875,7 +876,14 @@ def store_coverage(
     ``coverage_empty``). ``corroborating_sources``: the source codes passed to
     ``fetch_coverage`` (its rule 6: windows ending at an export date corroborate a delisting);
     None, those of the adapters the CLI uses (``shipped_adapter_classes``) that declare
-    ``corroborates_delisting``: the history file only."""
+    ``corroborates_delisting``: the history file only. ``membership_dates``: ``"snapshot"``
+    (default) dates each entry and exit at the snapshot; ``"reference"`` passes the inputs'
+    ``calendar`` and ``changes`` to ``membership_intervals`` and ``unresolved_members`` so each
+    one is dated at its review or confirmed change."""
+    if membership_dates not in ("snapshot", "reference"):
+        raise ValueError(
+            f"membership_dates must be 'snapshot' or 'reference', got {membership_dates!r}"
+        )
     inputs = load_market_inputs(
         store, as_of=as_of, allowed_restricted=frozenset(allowed_restricted)
     )
@@ -885,6 +893,8 @@ def store_coverage(
         staleness_days=staleness_days,
         precedence=tuple(snapshot_precedence),
     )
+    if membership_dates == "reference":
+        kw.update(calendar=inputs.calendar, changes=inputs.changes)
     intervals = membership_intervals(inputs.snapshots, inputs.identifiers, **kw)
     first = pc.min(intervals["valid_from"]).as_py() if intervals.num_rows else None
     last = as_of.astimezone(UTC).date()
