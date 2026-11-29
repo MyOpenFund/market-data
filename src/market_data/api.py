@@ -37,16 +37,22 @@ Profile ``server``
     alphabetically (sources a ``precedence`` leaves out rank last, never ignored; codes with
     rows but no declaration, from before declarations, are read too). Two file sources left
     out of ``precedence`` for one requested instrument: ``AmbiguousSourceError``, never a
-    silent pick. The declarations are read from the store at call time (``describe_sources``).
-    For a total return, each source's actions count only on the sessions its prices win (the
-    first valid price at or after the ex-date): conventions differ across sources (spec G5).
+    silent pick. The declarations are read from the store at call time (``describe_sources``),
+    as they stand now, whatever ``as_of``: a reproducible as-of backtest passes an explicit
+    ``precedence``. For a total return (``actions_from="winning_source"``, the default), each
+    source's actions count only on the sessions its prices win (the first valid price at or
+    after the ex-date): conventions differ across sources (spec G5); a session where an action
+    of another source was dropped carries the flag ``action_of_other_source_dropped``
+    (``ACTION_OF_OTHER_SOURCE_DROPPED``). ``actions_from="any"``: every action of the
+    instrument's series counts, resolved per ex-date in the same precedence.
     Output is keyed by ``instrument_id`` only: an as-of answer carries no label.
 
 Output (sorted by instrument_id, session_date; ``start``..``end`` inclusive)
     ``adjust="raw"``: ``RAW_LIVE_SCHEMA`` / ``RAW_SERVER_SCHEMA`` (raw close, volume, currency,
     source_code). ``adjust="total_return"``: ``TOTAL_RETURN_LIVE_SCHEMA`` /
     ``TOTAL_RETURN_SERVER_SCHEMA`` (``tr_index`` based 1.0 on the first session of the range
-    with a valid price, and the recipe's ``flags``).
+    with a valid price, and the recipe's ``flags``, plus ``action_of_other_source_dropped`` in the
+    server profile).
 
 Errors (``ApiError``, a ``ValueError``): ``MissingKeyError`` (no key for the live source; the
 key itself is never shown), ``UnknownInstrumentError`` (inputs nothing names, listed as the
@@ -89,6 +95,7 @@ from market_data.archive import MemoryArchive
 from market_data.build import build_actions, build_prices
 
 __all__ = [
+    "ACTION_OF_OTHER_SOURCE_DROPPED",
     "DEFAULT_LIVE_SOURCE",
     "DEFAULT_MIC",
     "LIVE_PREFIX",
@@ -117,6 +124,10 @@ LABEL_SCHEMES = ("ticker", "cik", "figi", "composite_figi", "share_class_figi")
 _CIK_WIDTH = 10
 _ADJUST = ("raw", "total_return")
 _PROFILES = ("none", "server")
+_ACTIONS_FROM = ("winning_source", "any")
+# total-return flag of a session where an action of a source other than the winning one was
+# dropped (``actions_from="winning_source"``); same convention as the recipe's flags
+ACTION_OF_OTHER_SOURCE_DROPPED = "action_of_other_source_dropped"
 _IDENTITY_FROM = date(1900, 1, 1)  # the in-memory identity mapping covers every row
 _MAX_LISTED = 20  # inputs quoted in an error message
 
@@ -270,6 +281,7 @@ def prices(
     mic: str = DEFAULT_MIC,
     adapter: Adapter | None = None,
     precedence: Sequence[str] | None = None,
+    actions_from: Literal["winning_source", "any"] = "winning_source",
 ) -> pa.Table:
     """Daily prices of ``instruments`` from ``start`` to ``end`` (inclusive); see the module
     docstring for the profiles, the output and the errors.
@@ -282,13 +294,23 @@ def prices(
     custom adapter); the caller closes it. ``precedence`` (server): source codes in order, the
     first with a row wins per (instrument, session), so one series spans a junction (a history
     file, then a daily provider); sources it leaves out rank after it in the default order
-    (``effective_precedence``); ``source=`` still reads one source only."""
+    (``effective_precedence``); ``source=`` still reads one source only. ``actions_from``
+    (server, total return): ``"winning_source"`` (default), a source's corporate actions count
+    only on the sessions where its prices win (sources' conventions differ, spec G5), and a
+    session where an action of another source is dropped carries the flag
+    ``ACTION_OF_OTHER_SOURCE_DROPPED``; ``"any"``, every action of the instrument's series
+    counts, resolved per ex-date in the same precedence (a price-only source then takes
+    another source's splits and dividends). The declarations (file sources first in the
+    default order) are read as stored now, whatever ``as_of``: a reproducible as-of backtest
+    passes an explicit ``precedence``."""
     if adjust not in _ADJUST:
         raise ValueError(f"adjust must be one of {_ADJUST}, got {adjust!r}")
     if profile not in _PROFILES:
         raise ValueError(f"profile must be one of {_PROFILES}, got {profile!r}")
     if start > end:
         raise ValueError(f"start {start.isoformat()} is after end {end.isoformat()}")
+    if actions_from not in _ACTIONS_FROM:
+        raise ValueError(f"actions_from must be one of {_ACTIONS_FROM}, got {actions_from!r}")
     labels = _inputs(instruments)
     at = _aware(as_of)
     order = _precedence(precedence)
@@ -296,7 +318,7 @@ def prices(
         if order:
             raise ValueError("precedence applies to the server profile only (one live source)")
         return _live(labels, start, end, source, adjust, at, mic, api_key, adapter)
-    return _server(labels, start, end, source, adjust, at, mic, store, order)
+    return _server(labels, start, end, source, adjust, at, mic, store, order, actions_from)
 
 
 def _precedence(precedence: Sequence[str] | None) -> tuple[str, ...]:
@@ -515,6 +537,7 @@ def _server(
     mic: str,
     store: Any,
     order: tuple[str, ...] = (),
+    actions_from: str = "winning_source",
 ) -> pa.Table:
     own = store is None
     if own:
@@ -560,13 +583,18 @@ def _server(
         # only the requested instruments
         return table.filter(pc.is_in(table["instrument_id"], value_set=wanted))
 
-    def resolved_for(tokens: set[str]) -> tuple[pa.Table, pa.Table | None]:
+    Resolved = tuple[pa.Table, pa.Table | None, list[tuple[str, date, date]]]
+
+    def resolved_for(tokens: set[str]) -> Resolved:
         rp = resolve_prices(
             _of_series(prices_in, tokens), identifiers, as_of=as_of, precedence=precedence
         )
         if actions_in is None:
-            return requested(rp), None
+            return requested(rp), None, []
         mine = _of_series(actions_in, tokens)
+        if actions_from == "any":  # every source's actions, resolved in the same precedence
+            ra = resolve_actions(mine, identifiers, as_of=as_of, precedence=precedence)
+            return requested(rp), requested(ra), []
         held = set(mine["source_code"].to_pylist())
         # each source's actions resolved on their own, then kept on that source's sessions
         ra = [
@@ -577,10 +605,10 @@ def _server(
         if not ra:  # no action at all: the recipe's empty output gives the schema
             ra = [resolve_actions(mine, identifiers, as_of=as_of, precedence=precedence)]
         rp = requested(rp)
-        return rp, _on_own_sessions(requested(pa.concat_tables(ra)), rp)
+        return (rp, *_on_own_sessions(requested(pa.concat_tables(ra)), rp))
 
     try:
-        resolved, actions = resolved_for(set().union(*series.values()))
+        resolved, actions, dropped = resolved_for(set().union(*series.values()))
     except ValueError:
         # name the caller's inputs only: the recipe's message names other series
         clashing = []
@@ -606,7 +634,8 @@ def _server(
     if adjust == "raw":
         return _raw(resolved, start, end).cast(RAW_SERVER_SCHEMA)
     assert actions is not None
-    return _total_return(resolved, actions, start, end, mic).cast(TOTAL_RETURN_SERVER_SCHEMA)
+    out = _total_return(resolved, actions, start, end, mic, dropped)
+    return out.cast(TOTAL_RETURN_SERVER_SCHEMA)
 
 
 def _facts(
@@ -623,11 +652,15 @@ def _facts(
     return _of_series(table, tokens)
 
 
-def _on_own_sessions(actions: pa.Table, resolved: pa.Table) -> pa.Table:
+def _on_own_sessions(
+    actions: pa.Table, resolved: pa.Table
+) -> tuple[pa.Table, list[tuple[str, date, date]]]:
     """The ``actions`` whose source is that of the price row they are placed on (the first
-    valid price at or after the ex-date: ``total_return``'s placement); the others are dropped.
-    Sources differ in their corporate-action conventions (spec G5: ``factor_ex``, gross/net):
-    a source's actions never adjust another source's closes."""
+    valid price at or after the ex-date: ``total_return``'s placement), and the dropped
+    others' (instrument_id, ex_date, session they fell on); an action with no valid price at
+    or after it is dropped silently (it falls on no session). Sources differ in their
+    corporate-action conventions (spec G5: ``factor_ex``, gross/net): a source's actions never
+    adjust another source's closes."""
     sessions_of: dict[str, list[tuple[date, str]]] = {}
     for r in resolved.select(["instrument_id", "session_date", "close", "source_code"]).to_pylist():
         if r["close"] is not None and math.isfinite(r["close"]) and r["close"] > 0:
@@ -637,14 +670,16 @@ def _on_own_sessions(actions: pa.Table, resolved: pa.Table) -> pa.Table:
     for rows in sessions_of.values():
         rows.sort()
     keep = []
+    dropped: list[tuple[str, date, date]] = []
     for r in actions.select(["instrument_id", "ex_date", "source_code"]).to_pylist():
         rows = sessions_of.get(r["instrument_id"], [])
         at = bisect.bisect_left(rows, (r["ex_date"], ""))
         keep.append(at < len(rows) and rows[at][1] == r["source_code"])
+        if at < len(rows) and not keep[-1]:
+            dropped.append((r["instrument_id"], r["ex_date"], rows[at][0]))
     out = actions.filter(pa.array(keep, pa.bool_()))
-    return out.sort_by(
-        [(c, "ascending") for c in ("instrument_id", "ex_date", "action_type", "action_seq")]
-    )
+    order = ("instrument_id", "ex_date", "action_type", "action_seq")
+    return out.sort_by([(c, "ascending") for c in order]), dropped
 
 
 def _code(token: str) -> str:
@@ -668,13 +703,17 @@ def _check_files(
 
 
 def _series_of(identifiers: pa.Table, instruments: set[str]) -> dict[str, set[str]]:
-    """instrument_id -> its ``<source_code>:<symbol>`` series (mapping rows, read latest)."""
+    """instrument_id -> its ``<source_code>:<symbol>`` series (mapping rows, read latest; an
+    empty window, ``valid_to <= valid_date``, maps nothing: a series moved to another
+    instrument is not this one's)."""
     out: dict[str, set[str]] = {i: set() for i in instruments}
     if not identifiers.num_rows:
         return out
     rows = latest(identifiers, INSTRUMENT_IDENTIFIERS.natural_key)
     rows = rows.filter(pc.equal(rows["id_scheme"], "source_symbol"))
-    for r in rows.select(["instrument_id", "id_value"]).to_pylist():
+    for r in rows.select(["instrument_id", "id_value", "valid_date", "valid_to"]).to_pylist():
+        if r["valid_to"] is not None and r["valid_to"] <= r["valid_date"]:
+            continue
         if r["instrument_id"] in out:
             out[r["instrument_id"]].add(r["id_value"])
     return out
@@ -708,9 +747,28 @@ def _raw(resolved: pa.Table, start: date, end: date) -> pa.Table:
 
 
 def _total_return(
-    resolved: pa.Table, actions: pa.Table, start: date, end: date, mic: str
+    resolved: pa.Table,
+    actions: pa.Table,
+    start: date,
+    end: date,
+    mic: str,
+    dropped: Iterable[tuple[str, date, date]] = (),
 ) -> pa.Table:
-    """The recipe over ``start``..``end``: based 1.0 on the first valid price of the range."""
+    """The recipe over ``start``..``end``: based 1.0 on the first valid price of the range.
+    ``dropped``: (instrument_id, ex_date, session) of actions of another source left out; each
+    such session of the range (ex-date in the range) gets ``ACTION_OF_OTHER_SOURCE_DROPPED`` in
+    its ``flags`` (comma-joined, sorted, like the recipe's)."""
     window = _in_range(resolved, "session_date", start, end)
     acts = _in_range(actions, "ex_date", start, end)
-    return _sorted(total_return(window, acts, sessions(mic, start, end)))
+    out = _sorted(total_return(window, acts, sessions(mic, start, end)))
+    marked = {(i, s) for i, ex, s in dropped if start <= ex <= end}
+    if not marked:
+        return out
+    keys = zip(out["instrument_id"].to_pylist(), out["session_date"].to_pylist(), strict=True)
+    flags = []
+    for key, f in zip(keys, out["flags"].to_pylist(), strict=True):
+        if key in marked:
+            f = ",".join(sorted({*(f.split(",") if f else ()), ACTION_OF_OTHER_SOURCE_DROPPED}))
+        flags.append(f)
+    i = out.schema.get_field_index("flags")
+    return out.set_column(i, out.schema.field(i), pa.array(flags, pa.string()))
