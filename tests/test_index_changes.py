@@ -88,6 +88,15 @@ def test_non_session_date_rolls_forward():
     assert res.confirmed.to_pylist()[0]["effective_date"] == date(2020, 3, 23)
 
 
+@pytest.mark.parametrize("day", [date(1976, 7, 1), date(2101, 1, 4)])
+def test_date_before_session_calendar_is_unconfirmed_not_an_error(day):
+    public = pub({"ticker": "AAA", "effective_date": day})
+    res = ic.confirm_changes(public, BASE, SECS, today=TODAY)
+    assert res.confirmed.num_rows == 0
+    (row,) = [r for r in res.counts.to_pylist() if r["year"] == day.year]
+    assert (row["public_rows"], row["public_unconfirmed"]) == (1, 1)
+
+
 def test_change_outside_any_transition_unconfirmed():
     public = pub({"change": "add", "ticker": "CCC", "effective_date": date(2020, 3, 23)})
     res = ic.confirm_changes(public, BASE, SECS, today=TODAY)

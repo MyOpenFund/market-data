@@ -132,8 +132,14 @@ def _normalise_date(index_code: str, day: date, today: date, sessions) -> date:
     return sessions(index_code, day)
 
 
+_CAL_START, _CAL_END = date(1990, 1, 1), date(2100, 12, 31)
+
+
 def _session_roller():
-    """``(index_code, day) -> day`` rolled forward to the next session of the index's exchange."""
+    """``(index_code, day) -> day`` rolled forward to the next session of the index's exchange.
+
+    A day outside the session calendar's range is returned unchanged (never rolled, never raises).
+    """
     import pandas as pd
 
     from market_data._calendars import calendar
@@ -143,7 +149,9 @@ def _session_roller():
     def roll(index_code: str, day: date) -> date:
         mic = RULES[index_code].mic
         if mic not in cache:
-            cache[mic] = calendar(mic, date(1990, 1, 1), date(2100, 12, 31))
+            cache[mic] = calendar(mic, _CAL_START, _CAL_END)
+        if not _CAL_START <= day <= _CAL_END:
+            return day
         return cache[mic].date_to_session(pd.Timestamp(day), direction="next").date()
 
     return roll
