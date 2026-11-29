@@ -30,10 +30,13 @@ comparison on fewer than ``min_sessions`` common sessions does not pass.
     - ``rebalance="calendar"`` (``calendar``: the parent index's ``INDEX_CALENDAR`` rows; the
       index code is the intervals' ``index_code``): the rebalance dates are the first session,
       then the ``last_old_session`` of each active ``review`` and ``rebalance`` row of that index
-      that falls on a session. A rebalance on such a date t buys the post-review composition,
-      the members of session t + 1, at the levels of t (the close before the change takes
-      effect); the first session buys its own members, unless it is itself an event date (then
-      those of session 2). An event on the last session has no next
+      that falls on a session, read on the latest row per natural key (an event a later row
+      retires never rebalances). A calendar with no active event of that index between the
+      first and the last session raises ``ValueError`` (a wrong calendar or index code would
+      otherwise give a silent buy and hold). A rebalance on such a date t buys the post-review
+      composition, the members of session t + 1, at the levels of t (the close before the
+      change takes effect); the first session buys its own members, unless it is itself an
+      event date (then those of session 2). An event on the last session has no next
       session: that rebalance is skipped. Every other rule below is unchanged.
     - Between rebalances, holdings drift with each one's total-return level (buy and hold). A
       member added between rebalances waits for the next rebalance.
@@ -252,13 +255,21 @@ def _months(rebalance: Rebalance, rebalance_months: Sequence[int] | None) -> tup
     return tuple(sorted(months))
 
 
+_CALENDAR_COLUMNS = ("index_code", "event_type", "last_old_session", "is_active")
+
+
 def _calendar_events(calendar: pa.Table, index_code: str) -> set[date]:
-    """The ``last_old_session`` of each active review and rebalance row of ``index_code``."""
-    _require_columns(
-        calendar, "calendar", ["index_code", "event_type", "last_old_session", "is_active"]
-    )
+    """The ``last_old_session`` of each active review and rebalance row of ``index_code``, read
+    on the latest row per natural key (``open_data_store.market.asof.latest``): an event retired
+    by a later row (``is_active`` false) never rebalances."""
+    from open_data_store.contracts.standard.market import INDEX_CALENDAR
+    from open_data_store.market.asof import latest
+
+    key = INDEX_CALENDAR.natural_key
+    _require_columns(calendar, "calendar", list(dict.fromkeys([*_CALENDAR_COLUMNS, *key])))
+    _require_columns(calendar, "calendar", ["known_at"])
     _require_date(calendar, "last_old_session", "calendar")
-    cols = calendar.select(["index_code", "event_type", "last_old_session", "is_active"])
+    cols = latest(calendar, key).select(list(_CALENDAR_COLUMNS))
     out: set[date] = set()
     for code, kind, last_old, active in zip(
         *(cols.column(n).to_pylist() for n in cols.column_names), strict=True
@@ -288,6 +299,11 @@ def rebalance_dates(
             raise ValueError("rebalance_months applies to rebalance='quarterly' only")
         days = _session_dates(sessions)
         events = _calendar_events(calendar, index_code)
+        if days and not any(days[0] <= e <= days[-1] for e in events):
+            raise ValueError(
+                f"rebalance='calendar': no active review or rebalance event of {index_code!r} "
+                f"between {days[0]} and {days[-1]} (wrong calendar or index_code?)"
+            )
         return [d for i, d in enumerate(days) if i == 0 or d in events]
     if calendar is not None or index_code is not None:
         raise ValueError("calendar and index_code apply to rebalance='calendar' only")
@@ -742,9 +758,12 @@ def survivors_only_delta(
     annual_fee: float = 0.0,
     max_stale_sessions: int | None = None,
     rebalance_months: Sequence[int] | None = None,
+    calendar: pa.Table | None = None,
 ) -> SurvivorsResult:
     """Equal-weight index on the point-in-time membership vs on the members at ``as_of`` (a date,
-    or a tz-aware datetime read as its UTC date) back-filled; see the module docstring."""
+    or a tz-aware datetime read as its UTC date) back-filled; see the module docstring. The
+    rebalance mode (``rebalance``, ``rebalance_months``, ``calendar``) is the same for both; in
+    calendar mode the back-filled intervals carry the intervals' ``index_code``."""
     cut = _as_of_date(as_of)
     _check_intervals(intervals)
     days = [d for d in _session_dates(sessions) if d <= cut]
@@ -769,6 +788,12 @@ def survivors_only_delta(
             "valid_to": pa.array([None] * len(survivors), pa.date32()),
         }
     )
+    if "index_code" in intervals.column_names:
+        codes = sorted(set(intervals.column("index_code").drop_null().to_pylist()))
+        if len(codes) == 1:
+            backfilled = backfilled.append_column(
+                "index_code", pa.array(codes * len(survivors), pa.string())
+            )
     options = {
         "rebalance": rebalance,
         "company_groups": company_groups,
@@ -776,6 +801,7 @@ def survivors_only_delta(
         "annual_fee": annual_fee,
         "max_stale_sessions": max_stale_sessions,
         "rebalance_months": rebalance_months,
+        "calendar": calendar,
     }
     full = equal_weight_index(intervals, tr, window, on_missing=full_on_missing, **options)
     biased = equal_weight_index(backfilled, tr, window, on_missing=survivors_on_missing, **options)
