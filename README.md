@@ -178,16 +178,18 @@ rules give, with the verified dates and exceptions applied) and `index_changes` 
 in the **private** run directory under `MOF_MARKET_REPORTS`: keep it off any shared path and out of
 any git checkout. An identical rerun writes no row.
 
-Rerun it each quarter, with the new public changes. A projected event whose date has come and
-is unchanged keeps its key (index, event type, effective date): its row is updated in place
+Rerun it each quarter, with the new public changes. A projected event that keeps its date
+keeps its key (index, event type, effective date): its row is updated in place
 (status projected to rule or verified) and nothing is retired. A retirement row
 (`is_active = false`) is written only when an event's key is no longer in the new output, that is
 when a projection moves or disappears. Retirement needs the store to be configured
 (`OPEN_DATA_STORE_DATA_ROOT` and `OPEN_DATA_STORE_CATALOG` both set), because the previous
-calendar is read from it; without them no previous rows exist and nothing is retired. The same
-holds for a dry run (no `--write`): when a store is configured it still reads the store's previous
-rows and declarations, and reports what a write would do. The package data
-(verified review dates and exceptions) is extended by editing the two CSVs under
+calendar is read from it; without them no previous rows are read and nothing is retired.
+
+A dry run (no `--write`) reads the store's previous rows and declarations, when a store is
+configured, exactly as a write does.
+
+The package data (verified review dates and exceptions) is extended by editing the two CSVs under
 `src/market_data/data/index_calendar/`.
 
 Once published, `store_coverage(membership_dates="reference")` (open-data-store) reads the
