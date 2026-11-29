@@ -102,7 +102,9 @@ between the steps that read the store:
 2. `fetch --write` (symbols, prices, actions: as many as the plan allows), `map --write` (reads
    the published identifiers), publish, `build --source ... --write` (restricted to the
    published mapping), publish;
-3. `report --index CODE --write` (with `--precedence my_export massive` once a provider
+3. `index-reference --export DIR --public-changes FILE... --write`, publish (after `map`, before
+   `report`; rerun it each quarter, see below);
+4. `report --index CODE --write` (with `--precedence my_export massive` once a provider
    overlaps the history: two sources for one instrument and session refuse a coverage without
    it).
 
@@ -153,6 +155,37 @@ degraded (`coverage_not_run`):
 ```
 market-data report --index sp500 --as-of 2026-11-20T22:00:00+00:00 --write
 ```
+
+Publish the index reference data of a history export's indices (`--export DIR`, the export
+`load-history` read). `--public-changes FILE...` takes one or more CSV files of public dated
+changes, with the header
+`index_code,change,ticker,name,effective_date,reason,reference,evidence_source` (`change` is `add` or `remove`). Each row is confirmed only when exactly one member of the
+matching month-end snapshot transition fits its ticker, then its name; a row that fits none or
+several stays unconfirmed and is counted, not published. `--horizon-years N` (default 2) is how many calendar years past today the review calendar is
+projected:
+
+```
+market-data index-reference --export /private/exports/2026-11 \
+    --public-changes /private/changes/2026-q3.csv --horizon-years 2 --write
+```
+
+It publishes two contracts, both declared with origin `operator` (`--write` declares them
+before landing): `index_calendar` (source `index_rules`: the review and rebalance events the
+rules give, with the verified dates and exceptions applied) and `index_changes` (source
+`index_public`: the confirmed changes, keyed by token, never by raw member id). `reason` and
+`reference` are never published. They stay, with the raw member ids and the unconfirmed counts,
+in the **private** run directory under `MOF_MARKET_REPORTS`: keep it off any shared path and out of
+any git checkout. An identical rerun writes no row.
+
+Rerun it each quarter, with the new public changes: a projected event whose date has come is
+replaced by a rule or verified event, and the earlier projection is retired. The package data
+(verified review dates and exceptions) is extended by editing the two CSVs under
+`src/market_data/data/index_calendar/`.
+
+Once published, `store_coverage(membership_dates="reference")` (open-data-store) reads the
+membership dates from this reference data, and the acceptance module's
+`equal_weight_index(rebalance="calendar", calendar=<the parent index's index_calendar rows>)`
+rebalances on its review sessions.
 
 See `market-data <command> --help` and the docstrings of `market_data.cli` and
 `market_data.pipeline`.
