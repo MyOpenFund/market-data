@@ -162,8 +162,14 @@ changes, with the header
 `index_code,change,ticker,name,effective_date,reason,reference,evidence_source`
 (`change` is `add` or `remove`). Each row is confirmed only when exactly one member of the
 matching month-end snapshot transition fits its ticker, then its name; a row that fits none or
-several stays unconfirmed and is counted, not published. `--horizon-years N` (default 2) is how
-many calendar years past today the review calendar is projected:
+several stays unconfirmed and is counted, not published. Rows giving the same change of the same
+member with the same normalised date (twice, or on the review's Friday and on its effective
+Monday) confirm once, the others are counted as `public_duplicates`; the same member with two
+distinct dates is a conflict and stays unconfirmed. The snapshot counts (`snapshot_adds`,
+`snapshot_removes`, `transitions_unconfirmed`) are by export member id, so a member whose id
+changes (a rename, a venue change) counts as a remove and an add: they overstate the undated
+changes. `--horizon-years N` (default 2) is how many calendar years past today the review
+calendar is projected:
 
 ```
 market-data index-reference --export /private/exports/2026-11 \

@@ -229,3 +229,134 @@ def test_changes_retirement_scope():
     assert again.num_rows == 0
     with pytest.raises(ValueError, match="indices"):
         _published(nothing, previous=first, indices=None)
+
+
+# --- one-to-one claims ----------------------------------------------------------------------
+
+
+def _counts_2020(res):
+    return next(r for r in res.counts.to_pylist() if r["year"] == 2020)
+
+
+def test_identical_rows_confirm_once_and_count_a_duplicate():
+    row = {"change": "add", "ticker": "AAA", "effective_date": date(2020, 3, 23)}
+    res = ic.confirm_changes(pub(row, row), BASE, SECS, today=TODAY)
+    assert [r["member_id"] for r in res.confirmed.to_pylist()] == ["AAA UN"]
+    c = _counts_2020(res)
+    assert (c["public_rows"], c["confirmed"], c["public_duplicates"]) == (2, 1, 1)
+    assert c["public_unconfirmed"] == 0
+
+
+def test_friday_and_monday_rows_of_one_change_confirm_once():
+    public = pub(
+        {"ticker": "AAA", "effective_date": date(2020, 3, 20)},  # the review's Friday
+        {"ticker": "AAA", "name": "Alpha Widgets", "effective_date": date(2020, 3, 23)},
+    )
+    res = ic.confirm_changes(public, BASE, SECS, today=TODAY)
+    (row,) = res.confirmed.to_pylist()
+    assert (row["member_id"], row["effective_date"]) == ("AAA UN", date(2020, 3, 23))
+    assert _counts_2020(res)["public_duplicates"] == 1
+
+
+def test_two_rows_with_distinct_dates_on_one_candidate_unconfirmed():
+    public = pub(
+        {"ticker": "AAA", "effective_date": date(2020, 3, 3)},
+        {"ticker": "AAA", "effective_date": date(2020, 3, 23)},
+    )
+    res = ic.confirm_changes(public, BASE, SECS, today=TODAY)
+    assert res.confirmed.num_rows == 0
+    c = _counts_2020(res)
+    assert (c["public_unconfirmed"], c["public_duplicates"]) == (2, 0)
+
+
+def test_two_ticker_hits_unconfirmed():
+    securities = secs([("AAA UN", "Alpha Widgets Inc", "AAA"), ("AAA UW", "Alpha Two Ltd", "")])
+    snapshots = snaps([("SPX", P, "CCC UN"), ("SPX", D, "AAA UN"), ("SPX", D, "AAA UW")])
+    public = pub({"ticker": "AAA", "effective_date": date(2020, 3, 23)})
+    assert ic.confirm_changes(public, snapshots, securities, today=TODAY).confirmed.num_rows == 0
+
+
+def test_ticker_hit_beats_a_better_name_match():
+    securities = secs([("XXA UN", "Kappa Foods", "XXA"), ("YYB UN", "Lambda Foods Inc", "YYB")])
+    snapshots = snaps([("SPX", P, "CCC UN"), ("SPX", D, "XXA UN"), ("SPX", D, "YYB UN")])
+    public = pub({"ticker": "XXA", "name": "Lambda Foods Inc", "effective_date": date(2020, 3, 23)})
+    res = ic.confirm_changes(public, snapshots, securities, today=TODAY)
+    assert [r["member_id"] for r in res.confirmed.to_pylist()] == ["XXA UN"]
+
+
+@pytest.mark.parametrize("ticker", ["qrs.b", "QRS/B", "QRS B", " qrs-b "])
+def test_ticker_normalisation(ticker):
+    securities = secs([("QRSB UN", "Rho Holdings", "QRS.B")])
+    snapshots = snaps([("SPX", P, "CCC UN"), ("SPX", D, "QRSB UN")])
+    public = pub({"ticker": ticker, "effective_date": date(2020, 3, 23)})
+    res = ic.confirm_changes(public, snapshots, securities, today=TODAY)
+    assert [r["member_id"] for r in res.confirmed.to_pylist()] == ["QRSB UN"]
+
+
+# --- window edges -----------------------------------------------------------------------------
+
+P0 = date(2020, 1, 31)
+EDGES = snaps(
+    [
+        ("SPX", P0, "BBB UW"),
+        ("SPX", P, "BBB UW"),
+        ("SPX", P, "AAA UN"),  # enters in (P0, P]
+        ("SPX", D, "BBB UW"),
+        ("SPX", D, "AAA UN"),
+        ("SPX", D, "CCC UN"),  # enters in (P, D]
+    ]
+)
+
+
+def _confirmed(public, snapshots=EDGES):
+    res = ic.confirm_changes(public, snapshots, SECS, today=TODAY)
+    return [(r["member_id"], r["effective_date"]) for r in res.confirmed.to_pylist()]
+
+
+def test_effective_date_on_a_snapshot_belongs_to_the_earlier_window():
+    assert _confirmed(pub({"ticker": "AAA", "effective_date": P})) == [("AAA UN", P)]
+    assert _confirmed(pub({"ticker": "CCC", "effective_date": P})) == []
+
+
+def test_effective_date_on_the_later_snapshot_confirms():
+    assert _confirmed(pub({"ticker": "CCC", "effective_date": D})) == [("CCC UN", D)]
+
+
+def test_effective_date_on_a_non_session_snapshot_rolls_into_the_later_window():
+    saturday = date(2020, 2, 29)
+    snapshots = snaps(
+        [("SPX", P0, "BBB UW"), ("SPX", saturday, "BBB UW"), ("SPX", D, "BBB UW"),
+         ("SPX", D, "AAA UN")]
+    )  # fmt: skip
+    public = pub({"ticker": "AAA", "effective_date": saturday})
+    assert _confirmed(public, snapshots) == [("AAA UN", date(2020, 3, 2))]
+
+
+# --- parameters and cost ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("threshold", [0, 0.0, -0.1, 1.01, float("nan"), True, "0.9"])
+def test_name_threshold_out_of_range_refused(threshold):
+    public = pub({"ticker": "AAA", "effective_date": date(2020, 3, 23)})
+    with pytest.raises(ValueError, match="name_threshold"):
+        ic.confirm_changes(public, BASE, SECS, today=TODAY, name_threshold=threshold)
+
+
+def test_name_threshold_one_is_allowed():
+    public = pub({"ticker": "AAA", "effective_date": date(2020, 3, 23)})
+    assert ic.confirm_changes(public, BASE, SECS, today=TODAY, name_threshold=1).confirmed.num_rows
+
+
+def test_events_built_once_per_index_and_year(monkeypatch):
+    calls = []
+    real = ic.events
+
+    def counting(code, start, end, **kw):
+        calls.append((code, start.year))
+        return real(code, start, end, **kw)
+
+    monkeypatch.setattr(ic, "events", counting)
+    days = [date(2020, 3, d) for d in (2, 3, 4, 5, 6, 20, 23)] + [date(2021, 3, 1)] * 2
+    public = pub(*({"ticker": "NOPE", "effective_date": d} for d in days))
+    ic.confirm_changes(public, BASE, SECS, today=TODAY)
+    assert sorted(calls) == [("SPX", 2020), ("SPX", 2021)]

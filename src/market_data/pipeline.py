@@ -937,7 +937,10 @@ def index_reference(
             known_at=load,
         )
     summary = summarize_safely(run_id, started_at=started_at, written=written)
-    totals = {c: sum(confirmed.counts[c].to_pylist()) for c in ("confirmed", "public_unconfirmed")}
+    totals = {
+        c: sum(confirmed.counts[c].to_pylist())
+        for c in ("confirmed", "public_duplicates", "public_unconfirmed")
+    }
     counts = {
         "indices": len(ruled),
         "unruled_indices": len(found) - len(ruled),

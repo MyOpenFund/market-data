@@ -5,8 +5,23 @@ one member of the matching snapshot transition fits it. The window is the pair o
 snapshots ``P < E <= D`` of the index (``E`` the normalised effective date). An add is matched among
 members present in ``D`` only, a remove among members present in ``P`` only. Matching is on the
 normalised ticker first, then on the normalised name (``difflib`` ratio >= ``name_threshold``,
-a documented parameter). Matching is one-to-one within a window; a row with two equally good
-candidates stays unconfirmed.
+a documented parameter, ``0 < name_threshold <= 1``). A row with two equally good candidates
+stays unconfirmed.
+
+Matching is one-to-one within a window. Rows claiming the same member for the same change in
+the same window with the same normalised effective date are one claim: the first row confirms
+it and the others are counted as ``public_duplicates`` (a file listing a change twice, or once
+on the review's Friday and once on its effective Monday). Claims of one member with distinct
+dates are a conflict: none of those rows is confirmed.
+
+Counts (``ConfirmResult.counts``, per index and year): ``snapshot_adds`` / ``snapshot_removes``
+(members entering / leaving between consecutive snapshots, by the year of the later snapshot),
+``public_rows``, ``confirmed``, ``public_duplicates`` and ``public_unconfirmed`` (by the year of
+the normalised date; ``confirmed + public_duplicates + public_unconfirmed = public_rows``), and
+``transitions_unconfirmed`` (snapshot adds and removes no public row confirmed). The snapshot
+counts are by ``member_id``: a member whose export id changes between two snapshots (a rename,
+a venue change) appears as one remove and one add, so ``snapshot_adds``, ``snapshot_removes``
+and ``transitions_unconfirmed`` overstate the real undated changes.
 """
 
 from __future__ import annotations
@@ -67,6 +82,7 @@ _COUNTS_COLUMNS = (
     "snapshot_removes",
     "public_rows",
     "confirmed",
+    "public_duplicates",
     "public_unconfirmed",
     "transitions_unconfirmed",
 )
@@ -125,13 +141,29 @@ def _norm_name(value: str | None) -> str:
         text = stripped
 
 
-def _normalise_date(index_code: str, day: date, today: date, sessions) -> date:
-    if index_code not in RULES:
-        return day
-    for ev in events(index_code, day, day + _EVENT_LOOKAHEAD, today=today):
-        if ev.last_old_session == day:
-            return ev.effective_date
-    return sessions(index_code, day)
+def _date_normaliser(today: date, sessions):
+    """``(index_code, day) -> date``: the effective date of the calendar event whose last old
+    session is ``day`` (effective date at most ``_EVENT_LOOKAHEAD`` after it), else ``day``
+    rolled by ``sessions``; an unruled index keeps ``day``. The events are built once per
+    (index, year) and reused for every row of the call."""
+    cache: dict[tuple[str, int], dict[date, date]] = {}
+
+    def normalise(index_code: str, day: date) -> date:
+        if index_code not in RULES:
+            return day
+        key = (index_code, day.year)
+        if key not in cache:
+            lookup: dict[date, date] = {}
+            year_end = date(day.year, 12, 31) + _EVENT_LOOKAHEAD
+            for ev in events(index_code, date(day.year, 1, 1), year_end, today=today):
+                lookup.setdefault(ev.last_old_session, ev.effective_date)
+            cache[key] = lookup
+        effective = cache[key].get(day)
+        if effective is not None and day <= effective <= day + _EVENT_LOOKAHEAD:
+            return effective
+        return sessions(index_code, day)
+
+    return normalise
 
 
 _CAL_START, _CAL_END = date(1990, 1, 1), date(2100, 12, 31)
@@ -168,6 +200,12 @@ def confirm_changes(
     name_threshold: float = DEFAULT_NAME_THRESHOLD,
 ) -> ConfirmResult:
     """Confirm public rows against the snapshot transitions (see the module docstring)."""
+    if (
+        isinstance(name_threshold, bool)
+        or not isinstance(name_threshold, int | float)
+        or not 0 < name_threshold <= 1
+    ):
+        raise ValueError(f"name_threshold must be in (0, 1], got {name_threshold!r}")
     members: dict[str, dict[date, set[str]]] = defaultdict(lambda: defaultdict(set))
     for r in snapshots.select(["index", "date", "member_id"]).to_pylist():
         members[r["index"]][r["date"]].add(r["member_id"])
@@ -181,10 +219,10 @@ def confirm_changes(
         tickers = {_norm_ticker(member_id.split()[0]), last_ticker} - {""}
         return tickers, name
 
-    roll = _session_roller()
+    normalise = _date_normaliser(today, _session_roller())
     rows = []
     for r in public.to_pylist():
-        r["effective"] = _normalise_date(r["index_code"], r["effective_date"], today, roll)
+        r["effective"] = normalise(r["index_code"], r["effective_date"])
         r["year"] = r["effective"].year
         rows.append(r)
 
@@ -210,17 +248,23 @@ def confirm_changes(
         candidates = transitions[window][r["change"]]
         picks.append((r, window, _match(r, candidates, keys_of, name_threshold)))
 
-    claims: dict[tuple, int] = defaultdict(int)
+    # One claim per (window, change, member, normalised date); distinct dates conflict.
+    claims: dict[tuple, set[date]] = defaultdict(set)
     for r, window, member in picks:
         if member is not None:
-            claims[(window, r["change"], member)] += 1
+            claims[(window, r["change"], member)].add(r["effective"])
 
     confirmed: list[dict] = []
     matched: set[tuple] = set()
+    duplicates: list[dict] = []
     for r, window, member in picks:
-        if member is None or claims[(window, r["change"], member)] > 1:
+        key = (window, r["change"], member)
+        if member is None or len(claims[key]) > 1:
             continue
-        matched.add((window, r["change"], member))
+        if key in matched:
+            duplicates.append(r)
+            continue
+        matched.add(key)
         confirmed.append(
             {
                 "index_code": r["index_code"],
@@ -248,8 +292,10 @@ def confirm_changes(
         stats[(r["index_code"], r["year"])]["public_rows"] += 1
     for c in confirmed:
         stats[(c["index_code"], c["effective_date"].year)]["confirmed"] += 1
+    for r in duplicates:
+        stats[(r["index_code"], r["year"])]["public_duplicates"] += 1
     for s in stats.values():
-        s["public_unconfirmed"] = s["public_rows"] - s["confirmed"]
+        s["public_unconfirmed"] = s["public_rows"] - s["confirmed"] - s["public_duplicates"]
 
     count_rows = [
         {"index_code": code, "year": year, **s} for (code, year), s in sorted(stats.items())
