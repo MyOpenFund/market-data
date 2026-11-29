@@ -58,9 +58,11 @@ Declarations (Chantier 2 Spec §5.2): every landing of a step carries, in one ``
 (``SOURCES``), the declaration of each ``source_code`` its batches hold whose declaration differs
 from the published one (``published``: ``open_data_store.sources.published_sources``; none
 given, or no store configured: every one lands, a same-content vintage at worst). A code with no
-declaration at all raises ``UndeclaredSourceError`` before any batch is written: the publisher
-would quarantine its rows (``undeclared_source``). The declarations a step knows: the installed
-ones (``declarations``), the store's, and the step's own (a manifest's).
+declaration at all raises ``UndeclaredSourceError`` before any batch is written: its rows would
+not be published (left pending by the publisher, an error in its run report). The declarations a
+step knows: the installed ones (``declarations``), the store's, and the step's own (a
+manifest's). Producers fail closed on an undeclared code (``map_identifiers``,
+``openfigi_series``, ``store_coverage``); readers (``api.prices``) stay permissive.
 
 Run directory and pieces: a ``--write`` step keeps ``<reports>/runs/<run_id>/summary.json`` (its
 ``RunSummary`` as a dict, label-free) plus its private artifacts; ``reports`` is
@@ -333,8 +335,8 @@ def saved_artifacts(reports: Path | str, step: str, name: str) -> list[Path]:
 
 
 class UndeclaredSourceError(ValueError):
-    """Rows of source codes nobody declares: refused before any batch is written (the publisher
-    would quarantine them). ``codes``: the codes, sorted."""
+    """Rows of source codes nobody declares: refused before any batch is written (they would not
+    be published: left pending by the publisher). ``codes``: the codes, sorted."""
 
     def __init__(self, codes: Iterable[str]) -> None:
         self.codes = tuple(sorted(set(codes)))
@@ -409,10 +411,15 @@ def declare(
 ) -> StepResult:
     """Land only a ``sources`` batch: the declarations of ``infos`` that differ from
     ``published`` (none given: every one). ``counts["sources"]``: the declarations that land
-    (dry run: would land)."""
+    (dry run: would land). Two different declarations of one code: ``ValueError``, before
+    anything is written (the same one twice counts once)."""
     if write and landing is None:
         raise ValueError("declare --write needs a landing root")
-    changed = changed_declarations(infos, published or {})
+    by_code: dict[str, SourceInfo] = {}
+    for info in infos:
+        if by_code.setdefault(info.code, info) != info:
+            raise ValueError(f"two different declarations of source code {info.code!r}")
+    changed = changed_declarations(by_code.values(), published or {})
     written = None
     if write:
         assert landing is not None
@@ -731,10 +738,13 @@ def openfigi_series(
     *,
     sources: Mapping[str, SourceInfo | None] | None = None,
 ) -> list[tuple[str, str]]:
-    """Series worth an OpenFIGI job: a span, no composite observation, and not export-dated
-    (``origin == "file"`` in ``sources``, the declarations by code; default: the installed
-    ones; a history file's members map through their own composite FIGIs)."""
-    skip = _mapping.export_dated_codes(declarations() if sources is None else sources)
+    """Series worth an OpenFIGI job: a span, no composite observation, a code declared in
+    ``sources`` (the declarations by code; default: the installed ones) and not export-dated
+    (``origin == "file"``: a history file's members map through their own composite FIGIs).
+    Fails closed: a code ``sources`` does not declare (absent, or None) is never sent, nor is
+    a file code, so a history's tokens never leave the host."""
+    declared = declarations() if sources is None else sources
+    ask = {c for c, info in declared.items() if info is not None and info.origin != "file"}
     composite = set()
     if observations is not None and observations.num_rows:
         rows = observations.filter(pc.equal(observations["id_scheme"], "composite_figi"))
@@ -742,7 +752,21 @@ def openfigi_series(
             zip(*(rows[c].to_pylist() for c in ("source_code", "source_symbol")), strict=True)
         )
     series = zip(*(spans[c].to_pylist() for c in ("source_code", "source_symbol")), strict=True)
-    return sorted(s for s in series if s not in composite and s[0] not in skip and s[1] != "*")
+    return sorted(s for s in series if s not in composite and s[0] in ask and s[1] != "*")
+
+
+def _codes_of(*tables: pa.Table | None) -> set[str]:
+    """The source codes ``tables`` carry: their ``source_code`` column, and the code prefix of
+    their ``source_symbol`` mapping rows (``<code>:<symbol>``)."""
+    codes: set[str] = set()
+    for t in tables:
+        if t is None or not t.num_rows:
+            continue
+        codes.update(c for c in pc.unique(t["source_code"]).to_pylist() if c is not None)
+        if "id_scheme" in t.column_names:
+            rows = t.filter(pc.equal(t["id_scheme"], _mapping.SYMBOL_SCHEME))
+            codes.update(v.partition(":")[0] for v in pc.unique(rows["id_value"]).to_pylist())
+    return codes
 
 
 def map_identifiers(
@@ -765,11 +789,18 @@ def map_identifiers(
     ``OpenFigiClient`` to ask for the series ``openfigi_series`` selects (None: no request).
     ``published``: the store's declarations; ``extra``: declarations the store may not hold yet
     (the history load's, ``saved_declarations``). Together with the installed ones they say
-    which codes are export-dated (``origin == "file"``) and are what lands with the batch."""
+    which codes are export-dated (``origin == "file"``) and are what lands with the batch.
+    A code that ``observations``, ``spans`` or ``existing`` carry and none of them declares:
+    ``UndeclaredSourceError`` before any OpenFIGI job or write (dry run included): without its
+    declaration a file code would be taken for an adapter's (its tokens sent to OpenFIGI, its
+    labels re-dated)."""
     declared = _map_declarations(published or {}, extra)
     sources: dict[str, SourceInfo | None] = dict(declared)
     if write and (landing is None or reports is None):
         raise ValueError("map --write needs a landing root and a reports directory")
+    missing = _codes_of(*observations, *spans, existing) - set(declared)
+    if missing:
+        raise UndeclaredSourceError(missing)
     # each input cast on its own: the history load's and the archive's schemas differ in
     # nullability, which concat_tables refuses
     schema = _mapping.OBSERVATION_INPUT_SCHEMA
@@ -1181,10 +1212,11 @@ def store_coverage(
     ``coverage_empty``). ``corroborating_sources``: the source codes passed to
     ``fetch_coverage`` (its rule 6: windows ending at an export date corroborate a delisting);
     None, ``corroborating_codes`` of the store's declarations (``describe_sources``): the file
-    sources. ``membership_dates``: ``"snapshot"`` (default) dates each entry and exit at the
-    snapshot; ``"reference"`` passes the inputs' ``calendar`` and ``changes`` to
-    ``membership_intervals`` and ``unresolved_members`` so each one is dated at its review or
-    confirmed change."""
+    sources; a code with rows in the store and no declaration is then an
+    ``UndeclaredSourceError`` (declare it first: ``market-data declare``).
+    ``membership_dates``: ``"snapshot"`` (default) dates each entry and exit at the snapshot;
+    ``"reference"`` passes the inputs' ``calendar`` and ``changes`` to ``membership_intervals``
+    and ``unresolved_members`` so each one is dated at its review or confirmed change."""
     if membership_dates not in ("snapshot", "reference"):
         raise ValueError(
             f"membership_dates must be 'snapshot' or 'reference', got {membership_dates!r}"
@@ -1225,7 +1257,14 @@ def store_coverage(
             "and session: pass --precedence (or make that source's mapping windows disjoint)"
         ) from None
     if corroborating_sources is None:
-        corroborating_sources = corroborating_codes(describe_sources(store))
+        # an undeclared code would silently change the verdict (a file source's windows
+        # corroborate delistings): refused, like the producers
+        held = _codes_of(inputs.prices, inputs.fetch_log, inputs.identifiers)
+        declared = describe_sources(store, present=sorted(held))
+        missing = {c for c, info in declared.items() if info is None}
+        if missing:
+            raise UndeclaredSourceError(missing)
+        corroborating_sources = corroborating_codes(declared)
     covered = fetch_coverage(
         inputs.fetch_log,
         inputs.identifiers,

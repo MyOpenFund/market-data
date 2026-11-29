@@ -1291,6 +1291,23 @@ def test_manifest_flag_spellings(tmp_path, word, expected):
     assert info.ml_training is expected and info.public_display is None
 
 
+def test_manifest_json_native_boolean_flags(tmp_path):
+    path = csv_export(tmp_path)
+    set_manifest(path, redistribution=True, public_display=False, ml_training="")
+    fh = history(path)
+    assert not [p for p in fh.validate() if "redistribution" in p or "public_display" in p]
+    info = fh.info
+    assert (info.redistribution, info.public_display, info.ml_training) == (True, False, None)
+    assert read_declaration(path) == info
+
+
+def test_manifest_json_number_flag_listed(tmp_path):
+    path = csv_export(tmp_path)
+    set_manifest(path, ml_training=1)
+    problems = history(path).validate()
+    assert any("ml_training" in p for p in problems)
+
+
 def test_manifest_flag_unknown_word_listed(tmp_path):
     path = csv_export(tmp_path)
     set_manifest(path, public_display="maybe")

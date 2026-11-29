@@ -339,7 +339,7 @@ the keys listed there, it names its source:
 | `licence` | required: a short text, e.g. the name of your agreement |
 | `terms_url` | optional: link to the terms |
 | `attribution` | optional: text to credit when you share |
-| `redistribution`, `public_display`, `ml_training` | optional flags: `true`/`yes`/`1`, `false`/`no`/`0`, or empty (not stated) |
+| `redistribution`, `public_display`, `ml_training` | optional flags: `true`/`yes`/`1`, `false`/`no`/`0` (in `manifest.json` also a JSON `true`/`false`), or empty (not stated) |
 
 A minimal synthetic `manifest.json`:
 
@@ -369,16 +369,26 @@ market-data declare --installed massive tiingo --write
 ```
 
 `--installed` takes codes that installed packages register (the `open_data_store.sources` entry
-point); both are dry runs without `--write`. On an existing store, approve the `sources`
-contract first, then run both before the next load.
+point); both are dry runs without `--write` (a dry run reads the store when it is configured
+and says which declarations would land and which are already published). On an existing store,
+follow "Upgrading an existing store" below before the next `map`, `report`, `build` or read.
 
 **Precedence.** No reader filters by source. Where several sources hold one instrument, the first
 source with a row wins per session: by default file sources (your history files) first, then the
 adapters in `MOF_MARKET_ADAPTERS` order, unlisted sources last. Two unlisted file sources on one
 instrument raise `AmbiguousSourceError`: pass `precedence=[...]` to `market_data.api.prices`
 or `--precedence` to the CLI steps that take it (the MCP server reads the same order from its
-`MOF_MARKET_PRECEDENCE` setting) to say which wins, or `source=` to keep one. A source's corporate
-actions count only on the sessions where its prices win.
+`MOF_MARKET_PRECEDENCE` setting) to say which wins, or `source=` to keep one. The declarations
+behind that default order are read as they stand now, whatever `as_of`: a reproducible as-of
+backtest passes an explicit `precedence`.
+
+**Corporate actions across sources.** `prices(..., adjust="total_return")` takes
+`actions_from`: with `"winning_source"` (the default) a source's corporate actions count only on
+the sessions where its prices win (conventions differ across sources), and every session where
+an action of another source was dropped carries the flag `action_of_other_source_dropped` in
+`flags`. A price-only history winning over a provider then shows the provider's split as a
+flagged drop, not a silent one. `actions_from="any"` counts every action of the instrument's
+series, resolved per ex-date in the same precedence (the previous behaviour).
 
 ## Licences
 
@@ -408,10 +418,67 @@ Sources this package registers:
 - `prices(..., allowed_restricted=...)` is removed, and so is `RestrictedSourceError`.
 - CLI `--allowed-restricted` is removed (`report`).
 - `HISTORY_SOURCE` is removed: no source name is special in library code.
-- A source's corporate actions follow the sessions where its prices win.
-- On an existing store: approve the `sources` contract, then run
-  `market-data declare --from-manifest DIR --write` and
-  `market-data declare --installed CODE... --write` before the next load.
+- A source's corporate actions follow the sessions where its prices win
+  (`actions_from="winning_source"`; `actions_from="any"` keeps the previous behaviour, see
+  Precedence).
+- `map`, `report --index` and `pipeline.store_coverage` refuse a store holding rows of a source
+  code nobody declares (`UndeclaredSourceError`); readers (`prices`) still read such rows.
+
+### Upgrading an existing store
+
+A store written by an earlier release holds rows and no `sources` rows. Before the next `map`,
+`report`, `build` or read, approve the `sources` contract, then declare and publish:
+
+1. **The manifest's `source_code` must be exactly the code your published rows already carry.**
+   The history file's tokens derive from that code: another code orphans every published row
+   and mapping (they would be re-minted under new tokens).
+2. **Declare and publish first**, before the next `map`, `report`, `build` or read:
+
+   ```
+   market-data declare --from-manifest /private/exports/2026-11 --write
+   market-data declare --installed massive openfigi manual --write
+   open-data-store publish
+   ```
+
+   Until then `map` stops with `UndeclaredSourceError` (dry run included) and sends nothing to
+   OpenFIGI.
+3. **`--installed` must list every other code that has rows in the store** (labels placed by
+   the previous release can sit under `openfigi`, `sec`, `manual` or an adapter's code). List
+   them per market table with the reader's role (`lake_reader`):
+
+   ```python
+   from open_data_store.reader import Store
+   from open_data_store.reader.api import UnknownDataset
+
+   MARKET = ("prices", "corporate_actions", "index_snapshots", "vendor_total_return",
+             "instrument_identifiers", "fetch_log")
+   with Store.open() as store:  # the reader's environment
+       held = set()
+       for name in MARKET:
+           try:
+               published = store.is_published(name)
+           except UnknownDataset:  # a contract this store never approved
+               continue
+           if published:
+               sql = f"SELECT DISTINCT source_code FROM lake.facts.{name}_v1"
+               held |= {code for (code,) in store.con.cursor().execute(sql).fetchall()}
+   print(sorted(held))  # e.g. ['massive', 'manual', 'openfigi', 'my_export']
+   ```
+
+   Your manifest declares your own code; pass the others to `--installed` (here
+   `massive openfigi manual`).
+4. **Check the result**: every code held has a declaration.
+
+   ```python
+   from open_data_store.sources import describe_sources
+
+   with Store.open() as store:
+       declared = describe_sources(store, present=held)
+   assert None not in declared.values(), [c for c, i in declared.items() if i is None]
+   ```
+
+Then `map` and `build` run as before: nothing is re-emitted, and a second run lands no new
+`sources` vintage.
 
 ## What never goes in this repository
 

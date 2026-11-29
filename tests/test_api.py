@@ -799,20 +799,23 @@ def test_source_choice_picks_the_series(tmp_path):
     actions = [_spin_off(days[2], 40.0, "my_broker")]
     mine_tr = [1.0, 1.01, 1.0, 61.0 / 60.0, 62.0 / 60.0]  # (60 + 40) / 101 on the ex-date
     theirs_tr = [c / 200.0 for c in theirs]  # never the other source's spin-off
+    none = [None] * 5
+    # massive winning over my_broker's rows: the dropped spin-off is flagged on its session
+    dropped = [None, None, api.ACTION_OF_OTHER_SOURCE_DROPPED, None, None]
     with junction_store(tmp_path, prices, ids, actions) as s:
         kw = dict(profile="server", store=s, as_of=AS_OF)
-        for choice, closes, levels in (
-            ({"source": "my_broker"}, mine, mine_tr),
-            ({"source": "massive"}, theirs, theirs_tr),
-            ({"precedence": ["massive"]}, theirs, theirs_tr),
-            ({"precedence": ["my_broker", "massive"]}, mine, mine_tr),
-            ({}, mine, mine_tr),  # the file source first by default
+        for choice, closes, levels, flags in (
+            ({"source": "my_broker"}, mine, mine_tr, none),
+            ({"source": "massive"}, theirs, theirs_tr, none),  # my_broker's rows not read
+            ({"precedence": ["massive"]}, theirs, theirs_tr, dropped),
+            ({"precedence": ["my_broker", "massive"]}, mine, mine_tr, none),
+            ({}, mine, mine_tr, none),  # the file source first by default
         ):
             raw = api.prices(["AAA"], START, END, **kw, **choice)
             assert raw["close"].to_pylist() == closes, choice
             tr = api.prices(["AAA"], START, END, adjust="total_return", **kw, **choice)
             assert tr["tr_index"].to_pylist() == pytest.approx(levels), choice
-            assert tr["flags"].to_pylist() == [None] * 5, choice
+            assert tr["flags"].to_pylist() == flags, choice
 
 
 def test_legacy_undeclared_rows_still_read(tmp_path, monkeypatch):
@@ -892,3 +895,71 @@ def test_actions_count_only_on_the_sessions_their_source_wins(tmp_path, invalid)
     assert raw["source_code"].to_pylist() == ["my_broker"] * 5 + ["massive"] * 3
     got = {r["session_date"]: r["tr_index"] for r in tr.to_pylist() if r["tr_index"] is not None}
     assert got == pytest.approx(expected)
+
+
+def test_a_series_moved_away_raises_no_ambiguity(tmp_path):
+    """other_broker's series of I1 was closed to an empty window (the mapping moved it to
+    another instrument): only my_broker holds I1, no ``AmbiguousSourceError``."""
+    days = SESS["session_date"].to_pylist()
+    prices = [_price("t_x", d, 100.0 + i, source="my_broker") for i, d in enumerate(days)]
+    prices += [_price("o_x", d, 300.0 + i, source="other_broker") for i, d in enumerate(days)]
+    gone = date(2000, 1, 1)
+    ids = [
+        _ident(I1, "source_symbol", "my_broker:t_x", "my_broker"),
+        _ident(I1, "source_symbol", "other_broker:o_x", "other_broker", gone, valid_to=gone),
+        _ident(I1, "ticker", "AAA", "openfigi"),
+    ]
+    with junction_store(tmp_path, prices, ids) as s:
+        out = api.prices(["AAA"], START, END, profile="server", store=s, as_of=AS_OF)
+    assert out["source_code"].to_pylist() == ["my_broker"] * 5
+
+
+def _split(symbol, day, source):
+    return dict(
+        _spin_off(day, None, source),
+        source_symbol=symbol,
+        action_type="split",
+        source_action_type="split",
+        currency=None,
+        ratio_old=1.0,
+        ratio_new=2.0,
+    )
+
+
+def _price_only_file_over_a_split(tmp_path):
+    """my_broker (a file source, price-only: no action) wins every session by default with
+    closes 100, 101, 51, 52, 53; massive holds the same instrument and a 2:1 split on day 2."""
+    days = SESS["session_date"].to_pylist()
+    mine = [100.0, 101.0, 51.0, 52.0, 53.0]
+    prices = [_price("t_x", d, c, source="my_broker") for d, c in zip(days, mine, strict=True)]
+    prices += [_price("AAA", d, c, source="massive") for d, c in zip(days, mine, strict=True)]
+    ids = [
+        _ident(I1, "source_symbol", "my_broker:t_x", "my_broker"),
+        _ident(I1, "source_symbol", "massive:AAA", "massive"),
+        _ident(I1, "ticker", "AAA", "openfigi"),
+    ]
+    return days, junction_store(tmp_path, prices, ids, [_split("AAA", days[2], "massive")])
+
+
+def test_dropped_action_of_another_source_is_flagged(tmp_path):
+    days, store = _price_only_file_over_a_split(tmp_path)
+    with store as s:
+        kw = dict(profile="server", store=s, as_of=AS_OF, adjust="total_return")
+        tr = api.prices(["AAA"], START, END, **kw)
+        same = api.prices(["AAA"], START, END, actions_from="winning_source", **kw)
+    assert tr.equals(same)
+    assert tr["tr_index"].to_pylist() == pytest.approx([1.0, 1.01, 0.51, 0.52, 0.53])
+    flags = dict(zip(tr["session_date"].to_pylist(), tr["flags"].to_pylist(), strict=True))
+    assert flags == {d: None for d in days} | {days[2]: api.ACTION_OF_OTHER_SOURCE_DROPPED}
+    assert api.ACTION_OF_OTHER_SOURCE_DROPPED == "action_of_other_source_dropped"
+
+
+def test_actions_from_any_applies_every_source_action(tmp_path):
+    days, store = _price_only_file_over_a_split(tmp_path)
+    with store as s:
+        kw = dict(profile="server", store=s, as_of=AS_OF, adjust="total_return")
+        tr = api.prices(["AAA"], START, END, actions_from="any", **kw)
+        with pytest.raises(ValueError, match="actions_from"):
+            api.prices(["AAA"], START, END, actions_from="all", **kw)
+    assert tr["tr_index"].to_pylist() == pytest.approx([1.0, 1.01, 1.02, 1.04, 1.06])
+    assert tr["flags"].to_pylist() == [None] * 5

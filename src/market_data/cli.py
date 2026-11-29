@@ -41,7 +41,9 @@ Commands:
 Declarations: every ``--write`` landing carries the declarations of its rows' source codes that
 differ from the store's published ones (``pipeline``'s module docstring). Those are read from the
 store when it is configured (``OPEN_DATA_STORE_DATA_ROOT`` and ``OPEN_DATA_STORE_CATALOG``); else,
-and in a dry run, none is (every declaration lands; a dry run lists them all). ``map`` also reads
+and in a dry run, none is (every declaration lands; a dry run lists them all), except for
+``declare``, whose dry run reads the store when configured and says which declarations would land
+and which are already published. ``map`` also reads
 them when it reads the published identifiers, and takes the newest history load's declaration
 from its run directory (its rows may not be published yet).
 
@@ -234,10 +236,15 @@ def _declare(args: argparse.Namespace, run_id: str, started: datetime) -> pipeli
                 f"(installed: {sorted(installed)})"
             )
         infos = [installed[c] for c in dict.fromkeys(args.installed)]
-    published = _published_sources() if args.write else {}
+    # the store's declarations whenever it is configured (a dry run then says what lands)
+    published = _published_sources()
     if not args.write:
-        for i in pipeline.changed_declarations(infos, published):
-            print(f"  would declare {i.code} (origin {i.origin}): {i.licence}")
+        changed = {i.code for i in pipeline.changed_declarations(infos, published)}
+        for i in infos:
+            if i.code in changed:
+                print(f"  would declare {i.code} (origin {i.origin}): {i.licence}")
+            else:
+                print(f"  already published {i.code} (origin {i.origin}): unchanged")
     return pipeline.declare(
         infos,
         run_id=run_id,

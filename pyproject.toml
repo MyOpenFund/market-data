@@ -22,10 +22,10 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
 ]
 dependencies = [
-    # Pinned to the commit of open-data-store 0.4.0 candidate until 0.4.0 is on PyPI
-    # (PyPI refuses git URL dependencies): switch to
+    # Pinned to the commit of open-data-store 0.4.0 candidate (open-data-store#23) until 0.4.0 is
+    # on PyPI (PyPI refuses git URL dependencies): switch to
     # "myopenfund-open-data-store[writer,recipes]>=0.4.0" once it is published.
-    "myopenfund-open-data-store[writer,recipes] @ git+https://github.com/MyOpenFund/open-data-store@7fba7c942c40596b8d3ed11e9de54ddd04725ace",
+    "myopenfund-open-data-store[writer,recipes] @ git+https://github.com/MyOpenFund/open-data-store@888c8defc31f269e7a2ecba23f6257abd858b701",
     "exchange_calendars>=4.13",
     "httpx>=0.27",
     "numpy>=1.26",

@@ -13,6 +13,7 @@ import math
 from datetime import UTC, date, datetime, timedelta
 
 import httpx
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from open_data_store.config import StoreConfig
@@ -25,7 +26,7 @@ from open_data_store.market.returns import resolve_prices
 from open_data_store.market.store import load_market_inputs
 from open_data_store.publisher import approve_contract, publish_pending
 from open_data_store.reader import Store
-from open_data_store.sources import published_sources
+from open_data_store.sources import describe_sources, published_sources
 
 from market_data import cli, pipeline
 from market_data.adapters._quota import STATE_DIR_ENV
@@ -394,3 +395,124 @@ def test_end_to_end_calendar_membership(calendar_world):
     # the same inputs again: nothing new
     assert run(*argv, "--write") == EXIT_OK
     assert publish(cfg) == 0
+
+
+# --- upgrading a store from before declarations (final review, Ruling 18) ----------------------
+
+
+def publish_as_before_declarations(paths, cfg) -> None:
+    """Publish the landed batches as the previous release did: no ``sources`` batch, the
+    OpenFIGI-derived labels and the cik link under the series' own source (the old rule)."""
+    import dataclasses
+    import shutil
+
+    from open_data_store.writer.batch import write_batch
+
+    landing = paths["store"] / "landing"
+    for batch in (landing / SOURCES.table_name).glob("*"):
+        shutil.rmtree(batch)
+    for batch in list((landing / INSTRUMENT_IDENTIFIERS.table_name).glob("*")):
+        rows = pq.read_table(batch / "data.parquet").to_pylist()
+        for r in rows:
+            if r["source_code"] in ("openfigi", "sec"):
+                r["source_code"] = HISTORY
+        shutil.rmtree(batch)
+        table = pa.Table.from_pylist(rows, schema=INSTRUMENT_IDENTIFIERS.schema)
+        write_batch(
+            INSTRUMENT_IDENTIFIERS, table, landing_root=landing, run_id="old", producer="old"
+        )
+    contracts = {
+        (c.name, c.major): dataclasses.replace(c, requires_declared_source=False)
+        for c in MARKET_CONTRACTS
+    }
+    result = publish_pending(cfg, contracts=contracts)
+    assert result.exit_code == 0 and not result.quarantined
+
+
+class SpyFigi:
+    jobs: list = []
+    keyed = True
+
+    @classmethod
+    def from_env(cls):
+        return cls()
+
+    def map(self, jobs):
+        SpyFigi.jobs.extend(jobs)
+        return [{"warning": "No identifier found."} for _ in jobs]
+
+    def close(self) -> None:
+        pass
+
+
+def test_upgrading_a_store_without_declarations(world, monkeypatch, capsys):
+    from market_data.resolve import openfigi
+
+    cal, paths, cfg = world
+    # one member filed without a composite FIGI: a series the OpenFIGI selection must skip
+    # because its code is a file source's, not because a FIGI was observed
+    securities = paths["export"] / "securities.csv"
+    securities.write_text(securities.read_text().replace(FIGI["CCC"][0], ""))
+    # the previous release: a history load, a Massive night, map and build, all published
+    assert run("load-history", "--dir", str(paths["export"]), "--write") == EXIT_OK
+    assert run("map", "--write", "--no-existing") in (EXIT_OK, EXIT_DEGRADED)
+    publish_as_before_declarations(paths, cfg)
+    nightly(cal)
+    assert run("map", "--write") in (EXIT_OK, EXIT_DEGRADED)
+    publish_as_before_declarations(paths, cfg)
+    assert run("build", "--write", "--source", "massive") in (EXIT_OK, EXIT_DEGRADED)
+    publish_as_before_declarations(paths, cfg)
+    # the previous release kept no declaration in the history load's run directory
+    for saved in (paths["reports"] / "runs").glob(f"*/{pipeline.DECLARATION_FILE}"):
+        saved.unlink()
+    with Store.open(cfg) as store:
+        assert not store.is_published(SOURCES.table_name)
+        held = {
+            c
+            for name in ("prices", "fetch_log", "instrument_identifiers")
+            for c in store.read_asof(name)["source_code"].to_pylist()
+        }
+        ids = store.read_asof("instrument_identifiers")
+    assert HISTORY in held and "openfigi" not in held  # old-rule labels
+    assert HISTORY in {r["source_code"] for r in ids.to_pylist() if r["id_scheme"] == "ticker"}
+
+    # after the upgrade, before declaring: map refuses (dry run too), nothing sent to OpenFIGI
+    monkeypatch.setattr(openfigi, "OpenFigiClient", SpyFigi)
+    SpyFigi.jobs = []
+    landed = sorted((paths["store"] / "landing").rglob("*"))
+    for write in ((), ("--write",)):
+        capsys.readouterr()
+        assert run("map", "--openfigi", *write) == EXIT_ERROR
+        err = capsys.readouterr().err
+        assert "UndeclaredSourceError" in err and HISTORY in err and "t_" not in err
+    assert SpyFigi.jobs == []
+    assert sorted((paths["store"] / "landing").rglob("*")) == landed  # nothing landed
+    assert run("report", "--index", "IDX1", "--precedence", HISTORY, "massive") == EXIT_ERROR
+    assert "UndeclaredSourceError" in capsys.readouterr().err
+
+    # declare (the manifest's code is the rows' code; --installed every other code held)
+    installed = sorted(held - {HISTORY})
+    assert installed == ["massive"]
+    assert run("declare", "--from-manifest", str(paths["export"]), "--write") == EXIT_OK
+    assert run("declare", "--installed", *installed, "--write") == EXIT_OK
+    assert publish(cfg) == len(held)
+    with Store.open(cfg) as store:
+        assert None not in describe_sources(store, present=sorted(held)).values()
+        vintages = store.read_asof(SOURCES.table_name).num_rows
+
+    # then map and build: nothing re-emitted, no new sources vintage, twice
+    for _ in range(2):
+        capsys.readouterr()
+        assert map_build_publish(cfg) == 0
+        assert "identifiers=0 " in capsys.readouterr().out
+        with Store.open(cfg) as store:
+            assert store.read_asof(SOURCES.table_name).num_rows == vintages
+    # declared now: map --openfigi may ask about adapter tickers, never a history token (CCC,
+    # filed without a composite FIGI, is unmapped: only its prices carry its token)
+    with Store.open(cfg) as store:
+        mine = store.read_asof("prices", filters={"source_code": [HISTORY]})
+    tokens = set(mine["source_symbol"].to_pylist())
+    assert len(tokens) == len(FIGI)
+    SpyFigi.jobs = []
+    assert run("map", "--openfigi") in (EXIT_OK, EXIT_DEGRADED)
+    assert not {j["idValue"] for j in SpyFigi.jobs} & tokens
