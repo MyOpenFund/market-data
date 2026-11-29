@@ -8,11 +8,13 @@ import pyarrow.parquet as pq
 import pytest
 from open_data_store.config import StoreConfig
 from open_data_store.contracts.standard.market import INSTRUMENT_IDENTIFIERS, MARKET_CONTRACTS
+from open_data_store.contracts.standard.sources import SOURCES
 from open_data_store.market.asof import sessions
 from open_data_store.market.returns import resolve_actions, resolve_prices, total_return
 from open_data_store.market.store import load_market_inputs
 from open_data_store.publisher import approve_contract, publish_pending
 from open_data_store.reader import Store
+from open_data_store.sources import SourceInfo, infos_from_table, published_sources
 from open_data_store.writer.batch import write_batch
 
 from market_data import api, cli, pipeline
@@ -30,7 +32,7 @@ I1 = "mof:" + "1" * 32
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    """Every path in tmp_path; a store with the six market contracts approved."""
+    """Every path in tmp_path; a store with the six market contracts and ``sources`` approved."""
     paths = {
         "archive": tmp_path / "archive",
         "reports": tmp_path / "reports",
@@ -39,7 +41,7 @@ def env(tmp_path, monkeypatch):
     }
     shutil.copytree(HISTORY, paths["export"])
     cfg = StoreConfig(data_root=paths["store"], catalog=str(tmp_path / "meta.ducklake"))
-    for c in MARKET_CONTRACTS:
+    for c in (*MARKET_CONTRACTS, SOURCES):
         approve_contract(cfg, c, "test")
     monkeypatch.setenv("MOF_MARKET_ARCHIVE", str(paths["archive"]))
     monkeypatch.setenv("MOF_MARKET_REPORTS", str(paths["reports"]))
@@ -150,6 +152,7 @@ def test_history_round_trip_into_the_store(env, run, capsys):
         "vendor_total_return_v1",
         "index_snapshots_v1",
         "fetch_log_v1",
+        "sources_v1",
     }
     manifests = [json.loads(p.read_text()) for p in landing.rglob("batch.json")]
     assert {m["producer"] for m in manifests} == {"market-data"}
@@ -166,9 +169,7 @@ def test_history_round_trip_into_the_store(env, run, capsys):
 
     assert publish_pending(env["cfg"]).exit_code == 0
     with Store.open(env["cfg"]) as store:
-        m = load_market_inputs(
-            store, as_of=HISTORY_AS_OF, allowed_restricted=frozenset({"private_history"})
-        )
+        m = load_market_inputs(store, as_of=HISTORY_AS_OF)
     assert m.prices.num_rows and m.identifiers.num_rows
     rp = resolve_prices(m.prices, m.identifiers, as_of=HISTORY_AS_OF, precedence=())
     ra = resolve_actions(m.actions, m.identifiers, as_of=HISTORY_AS_OF, precedence=())
@@ -177,10 +178,6 @@ def test_history_round_trip_into_the_store(env, run, capsys):
     days = rp["session_date"].to_pylist()
     tr = total_return(rp, ra, sessions("XNYS", min(days), max(days)))
     assert tr.num_rows == rp.num_rows
-
-    # the default gate denies the restricted history source
-    with Store.open(env["cfg"]) as store:
-        assert load_market_inputs(store, as_of=HISTORY_AS_OF).prices.num_rows == 0
 
     capsys.readouterr()
     code = run("report", "--write", "--allow-degraded")
@@ -259,7 +256,6 @@ def test_tiingo_fetch_build_round_trip(env, run, monkeypatch, capsys):
             profile="server",
             store=store,
             as_of=NOW,
-            allowed_restricted={"tiingo"},
         )
         log = store.read_asof("fetch_log", NOW)
     assert out["close"].to_pylist() == [100.0, 101.0, 100.0, 51.0, 52.0]
@@ -434,7 +430,8 @@ def test_openfigi_series_skips_export_dated_and_observed():
             "id_value": ["BBG000FAKC02"],
         }
     )
-    assert pipeline.openfigi_series(obs, spans) == [("tiingo", "AAA")]
+    history = {"private_history": SourceInfo("private_history", "synthetic", origin="file")}
+    assert pipeline.openfigi_series(obs, spans, sources=history) == [("tiingo", "AAA")]
 
 
 def test_landing_root():
@@ -508,7 +505,7 @@ def test_failed_history_load_is_superseded_by_a_later_success(env, run):
     assert run(*HISTORY_ARGS, "--write") == EXIT_OK
     run("map", "--write", "--no-existing")
     assert [(p["step"], p["source"]) for p in pieces(env)][:2] == [
-        ("load-history", "private_history"),
+        ("load-history", None),  # no manifest: no source code to key it by
         ("load-history", "private_history"),
     ]
     code = run("report", "--write", "--allow-degraded")
@@ -660,8 +657,8 @@ def test_usage_error_leaves_no_record(env, run, monkeypatch, capsys):
     assert run(*argv, "--symbols", "AAA") == EXIT_ERROR
     assert "usage:" in capsys.readouterr().err
     assert not env["reports"].exists() and not env["archive"].exists()
-    assert run("report", "--index", "IDX1", "--allowed-restricted", "nosuch") == EXIT_ERROR
-    assert "['nosuch']" in capsys.readouterr().err
+    assert run("report", "--index", "IDX1", "--as-of", "2026-11-20T21:00:00") == EXIT_ERROR
+    assert "UTC offset" in capsys.readouterr().err
     assert not env["reports"].exists()
 
 
@@ -923,7 +920,6 @@ def test_recycled_ticker_resolves_to_its_active_holder(env, run, monkeypatch, in
             store=store,
             as_of=NOW,
             source="massive",
-            allowed_restricted={"massive"},
         )
     assert set(out["instrument_id"].to_pylist()) == {holder}
     assert out["close"].to_pylist() == [31.0, 32.0]
@@ -968,13 +964,11 @@ def test_history_delisting_is_corroborated_by_its_fetch_log(env, run):
     assert run(*HISTORY_ARGS, "--write") == EXIT_OK
     assert run("map", "--write", "--no-existing") in (EXIT_OK, EXIT_DEGRADED)
     assert publish_pending(env["cfg"]).exit_code == 0
-    allowed = frozenset({"private_history"})
+    files = frozenset({"private_history"})  # the fixture export's code
     as_of = datetime.now(UTC)  # the history's fetch log is known at its load
     with Store.open(env["cfg"]) as store:
-        result = pipeline.store_coverage(
-            store, index_code="IDX1", as_of=as_of, allowed_restricted=allowed
-        )
-        m = load_market_inputs(store, as_of=as_of, allowed_restricted=allowed)
+        result = pipeline.store_coverage(store, index_code="IDX1", as_of=as_of)
+        m = load_market_inputs(store, as_of=as_of)
     bbb = {
         r["instrument_id"]
         for r in m.identifiers.to_pylist()
@@ -983,15 +977,12 @@ def test_history_delisting_is_corroborated_by_its_fetch_log(env, run):
     # BBB, dead on 2020-02-14, is still a member until the 2020-02-29 snapshot
     tail = [r for r in result.per_member.to_pylist() if r["instrument_id"] == bbb]
     assert {r["reason"] for r in tail if r["session_date"] > date(2020, 2, 14)} == {"delisted"}
-    # the history file is the only shipped adapter whose windows corroborate a delisting
-    assert pipeline.corroborating_codes(pipeline.shipped_adapter_classes()) == allowed
+    # a file source's windows corroborate a delisting; no shipped adapter's do
+    with Store.open(env["cfg"]) as store:
+        assert pipeline.corroborating_codes(published_sources(store)) == files
     with Store.open(env["cfg"]) as store:
         off = pipeline.store_coverage(
-            store,
-            index_code="IDX1",
-            as_of=as_of,
-            allowed_restricted=allowed,
-            corroborating_sources=(),
+            store, index_code="IDX1", as_of=as_of, corroborating_sources=()
         )
     tail = [r for r in off.per_member.to_pylist() if r["instrument_id"] == bbb]
     assert {r["reason"] for r in tail if r["session_date"] > date(2020, 2, 14)} == {"not_fetched"}
@@ -999,7 +990,7 @@ def test_history_delisting_is_corroborated_by_its_fetch_log(env, run):
     rp = resolve_prices(m.prices, m.identifiers, as_of=as_of, precedence=())
     cal = sessions("XNYS", date(2020, 1, 2), date(2020, 4, 9))
     covered = fetch_coverage(
-        m.fetch_log, m.identifiers, as_of=as_of, sessions=cal, corroborating_sources=allowed
+        m.fetch_log, m.identifiers, as_of=as_of, sessions=cal, corroborating_sources=files
     )
     exits = delisting_exits(iv, rp, cal, fetch_coverage=covered)
     assert (bbb, date(2020, 2, 14)) in {
@@ -1011,15 +1002,12 @@ def test_store_coverage_leaves_out_a_session_not_closed_at_as_of(env, run):
     assert run(*HISTORY_ARGS, "--write") == EXIT_OK
     assert run("map", "--write", "--no-existing") in (EXIT_OK, EXIT_DEGRADED)
     assert publish_pending(env["cfg"]).exit_code == 0
-    allowed = frozenset({"private_history"})
     with Store.open(env["cfg"]) as store:
         for as_of, last in (
             (datetime(2020, 4, 3, 15, 0, tzinfo=UTC), date(2020, 4, 2)),  # Friday, open
             (datetime(2020, 4, 3, 20, 0, tzinfo=UTC), date(2020, 4, 3)),  # at the close
         ):
-            result = pipeline.store_coverage(
-                store, index_code="IDX1", as_of=as_of, allowed_restricted=allowed
-            )
+            result = pipeline.store_coverage(store, index_code="IDX1", as_of=as_of)
             assert max(result.per_session["session_date"].to_pylist()) == last
 
 
@@ -1074,3 +1062,231 @@ def test_map_openfigi_without_a_key_says_how_to_get_one(env, run, monkeypatch, c
     monkeypatch.setattr(openfigi.OpenFigiClient, "map", lambda self, jobs: [])
     assert run("map", "--no-existing", "--openfigi") in (EXIT_OK, EXIT_DEGRADED)
     assert openfigi.KEY_HELP in capsys.readouterr().err
+
+
+# --- declarations (Chantier 2, Spec §5.2 and §5.4) ----------------------------------------------
+
+BROKER = {"source_code": "my_broker", "licence": "my broker's terms, personal use"}
+
+
+def set_manifest(env, **keys) -> None:
+    path = env["export"] / "manifest.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), **keys}))
+
+
+def pending(landing: Path, table: str) -> list[Path]:
+    """The batches of ``table`` waiting in the landing (not yet published)."""
+    d = landing / table
+    return sorted(p for p in d.iterdir() if p.is_dir()) if d.is_dir() else []
+
+
+def landed_codes(landing: Path, table: str) -> set[str]:
+    return {
+        c
+        for b in pending(landing, table)
+        for c in pq.read_table(b / "data.parquet")["source_code"].to_pylist()
+    }
+
+
+def test_load_history_lands_sources_batch(env, run):
+    set_manifest(env, **BROKER)
+    assert run(*HISTORY_ARGS, "--write") == EXIT_OK
+    landing = env["store"] / "landing"
+    (batch,) = pending(landing, SOURCES.table_name)
+    infos = infos_from_table(pq.read_table(batch / "data.parquet"))
+    assert infos == {"my_broker": SourceInfo("my_broker", BROKER["licence"], origin="file")}
+    assert landed_codes(landing, "prices_v1") == {"my_broker"}
+    assert publish_pending(env["cfg"]).exit_code == 0
+    with Store.open(env["cfg"]) as store:
+        assert published_sources(store)["my_broker"].origin == "file"
+        assert set(store.read_asof("prices")["source_code"].to_pylist()) == {"my_broker"}
+    pieces_ = [(p["step"], p["source"]) for p in pieces(env)]
+    assert pieces_ == [("load-history", "my_broker")]
+
+
+def test_unchanged_declaration_lands_no_new_vintage(env, run):
+    set_manifest(env, **BROKER)
+    assert run(*HISTORY_ARGS, "--write") == EXIT_OK
+    assert publish_pending(env["cfg"]).exit_code == 0
+    assert run(*HISTORY_ARGS, "--write") == EXIT_OK
+    assert pending(env["store"] / "landing", SOURCES.table_name) == []
+    assert publish_pending(env["cfg"]).exit_code == 0
+    with Store.open(env["cfg"]) as store:
+        assert store.read_asof(SOURCES.table_name).num_rows == 1
+
+
+def test_changed_licence_lands_new_vintage(env, run):
+    set_manifest(env, **BROKER)
+    assert run(*HISTORY_ARGS, "--write") == EXIT_OK
+    assert publish_pending(env["cfg"]).exit_code == 0
+    between = datetime.now(UTC)
+    set_manifest(env, licence="my broker's new terms", redistribution="no")
+    assert run(*HISTORY_ARGS, "--write") == EXIT_OK
+    assert len(pending(env["store"] / "landing", SOURCES.table_name)) == 1
+    assert publish_pending(env["cfg"]).exit_code == 0
+    with Store.open(env["cfg"]) as store:
+        now = published_sources(store)["my_broker"]
+        before = published_sources(store, as_of=between)["my_broker"]
+    assert (now.licence, now.redistribution) == ("my broker's new terms", False)
+    assert (before.licence, before.redistribution) == (BROKER["licence"], None)
+
+
+def test_undeclared_code_raises_before_writing(tmp_path):
+    declared = pipeline.declarations()
+    landing = tmp_path / "landing"
+    tables = [
+        (INSTRUMENT_IDENTIFIERS, identifiers({"tiingo:AAA": I1})),  # declared: would land
+        (INSTRUMENT_IDENTIFIERS, identifiers({"nope:BBB": I1, "zz:CCC": I1})),
+    ]
+    with pytest.raises(pipeline.UndeclaredSourceError) as info:
+        pipeline._write(tables, landing=landing, run_id="r", declared=declared, published={})
+    assert isinstance(info.value, ValueError)
+    assert info.value.codes == ("nope", "zz")
+    assert "nope" in str(info.value)
+    assert not landing.exists() or not any(landing.rglob("*"))
+
+
+def test_write_lands_only_declarations_that_differ_from_published(tmp_path):
+    declared = pipeline.declarations()
+    landing = tmp_path / "landing"
+    ids = identifiers({"tiingo:AAA": I1, "massive:BBB": I1})
+    written = pipeline._write(
+        [(INSTRUMENT_IDENTIFIERS, ids)],
+        landing=landing,
+        run_id="r",
+        declared=declared,
+        published={"tiingo": declared["tiingo"]},
+    )
+    assert written == {"sources": 1, "instrument_identifiers": 2}
+    assert landed_codes(landing, SOURCES.table_name) == {"massive"}
+
+
+class FakeFigi:
+    """``OpenFigiClient.map``: one composite per job (a made-up FIGI per ticker)."""
+
+    def map(self, jobs):
+        return [
+            {"data": [{"figi": f"BBG000SYN{j['idValue']}", "ticker": j["idValue"],
+                       "compositeFIGI": f"BBG000SYN{j['idValue']}", "exchCode": "US"}]}
+            for j in jobs
+        ]  # fmt: skip
+
+
+def test_map_step_declares_openfigi_sec_manual(env):
+    from market_data.resolve.mapping import (
+        MANUAL_SCHEMA,
+        OBSERVATION_INPUT_SCHEMA,
+        SPAN_SCHEMA,
+        link_issuers,
+    )
+
+    end = date(2025, 6, 6)
+    obs = pa.Table.from_pylist(
+        [{"source_code": "tiingo", "source_symbol": "AAA", "id_scheme": "ticker",
+          "id_value": "AAA", "valid_date": end, "valid_to": None, "name": None}],
+        schema=OBSERVATION_INPUT_SCHEMA,
+    )  # fmt: skip
+    spans = pa.Table.from_pylist(
+        [{"source_code": "tiingo", "source_symbol": s, "first_date": date(2025, 1, 2),
+          "last_date": end} for s in ("AAA", "MMM")],
+        schema=SPAN_SCHEMA,
+    )  # fmt: skip
+    manual = pa.Table.from_pylist(
+        [{"source_code": "tiingo", "source_symbol": "MMM", "instrument_id": None,
+          "composite_figi": "BBG000SYNMAN", "valid_date": date(2025, 1, 2), "valid_to": None,
+          "link_reason": None}],
+        schema=MANUAL_SCHEMA,
+    )  # fmt: skip
+    landing = env["store"] / "landing"
+    result = pipeline.map_identifiers(
+        observations=[obs], spans=[spans], existing=None, run_id="m", started_at=NOW,
+        write=True, manual=manual, figi_client=FakeFigi(), landing=landing,
+        reports=env["reports"], load_time=NOW, published={},
+    )  # fmt: skip
+    assert result.outcome != "error", result.summary.error
+    ids = landed_codes(landing, "instrument_identifiers_v1")
+    assert {"openfigi", "manual"} <= ids
+    assert landed_codes(landing, SOURCES.table_name) == ids
+    # the issuer link lands its own declaration (``sec``) with its rows
+    (batch,) = pending(landing, "instrument_identifiers_v1")
+    linked = link_issuers(
+        pq.read_table(batch / "data.parquet"),
+        pa.table({"cik": ["0000000901"], "ticker": ["AAA"]}),
+        load_time=NOW,
+        as_of=end,
+    )
+    other = env["root"] / "landing2"
+    pipeline._write(
+        [(INSTRUMENT_IDENTIFIERS, linked)], landing=other, run_id="s",
+        declared=pipeline.declarations(), published={},
+    )  # fmt: skip
+    assert "sec" in landed_codes(other, SOURCES.table_name)
+
+
+def test_declare_from_manifest(env, run, capsys):
+    set_manifest(env, **BROKER)
+    before = tree(env["root"])
+    assert run("declare", "--from-manifest", "{export}") == EXIT_OK
+    assert tree(env["root"]) == before
+    out = capsys.readouterr().out
+    assert "would declare my_broker" in out and "declare: ok (dry run)" in out
+    assert run("declare", "--from-manifest", "{export}", "--write") == EXIT_OK
+    landing = env["store"] / "landing"
+    assert [p.name for p in landing.iterdir()] == [SOURCES.table_name]
+    (batch,) = pending(landing, SOURCES.table_name)
+    assert set(infos_from_table(pq.read_table(batch / "data.parquet"))) == {"my_broker"}
+    assert [(p["step"], p["source"]) for p in pieces(env)] == [("declare", None)]
+    assert publish_pending(env["cfg"]).exit_code == 0
+    with Store.open(env["cfg"]) as store:
+        assert published_sources(store)["my_broker"].licence == BROKER["licence"]
+    # declared again, unchanged: nothing lands
+    assert run("declare", "--from-manifest", "{export}", "--write") == EXIT_OK
+    assert pending(landing, SOURCES.table_name) == []
+
+
+def test_declare_installed(env, run, capsys):
+    assert run("declare", "--installed", "massive", "manual", "--write") == EXIT_OK
+    landing = env["store"] / "landing"
+    (batch,) = pending(landing, SOURCES.table_name)
+    installed = pipeline.declarations()
+    assert infos_from_table(pq.read_table(batch / "data.parquet")) == {
+        c: installed[c] for c in ("massive", "manual")
+    }
+    capsys.readouterr()
+    assert run("declare", "--installed", "massive", "nope") == EXIT_ERROR
+    err = capsys.readouterr().err
+    assert "usage:" in err and "nope" in err
+    assert len(pending(landing, SOURCES.table_name)) == 1
+
+
+def test_declare_needs_one_door(env, run):
+    with pytest.raises(SystemExit):
+        run("declare", "--write")
+    with pytest.raises(SystemExit):
+        run("declare", "--installed", "massive", "--from-manifest", "{export}")
+
+
+def test_step_source_of_a_load_is_the_manifest_code(env):
+    import argparse
+
+    set_manifest(env, **BROKER)
+    ns = argparse.Namespace(dir=env["export"])
+    assert cli._step_source("load-history", ns) == "my_broker"
+    assert cli._step_source("load-history", argparse.Namespace(dir=env["root"] / "nope")) is None
+
+
+def test_corroborating_codes_follow_origin():
+    from market_data.adapters.massive import MassiveAdapter
+
+    infos = {
+        "my_broker": SourceInfo("my_broker", "synthetic", origin="file"),
+        "massive": pipeline.declarations()["massive"],
+    }
+    assert pipeline.corroborating_codes(infos) == {"my_broker"}
+
+    class Corroborates:
+        corroborates_delisting = True
+
+    adapters = {"massive": MassiveAdapter, "x": Corroborates}
+    assert pipeline.corroborating_codes(infos, adapters) == {"my_broker", "x"}
+    assert set(pipeline.shipped_adapter_classes()) == {"massive", "tiingo"}

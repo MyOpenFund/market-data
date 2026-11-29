@@ -629,7 +629,6 @@ def test_store_coverage_reference_mode(monkeypatch):
             None,
             index_code="IDX1",
             as_of=datetime(2020, 4, 10, 23, tzinfo=UTC),
-            allowed_restricted=(),
             membership_dates=mode,
         )
         rows = captured["intervals"].to_pylist()

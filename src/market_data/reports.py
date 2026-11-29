@@ -47,6 +47,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.compute as pc
 from open_data_store.contracts.standard.market import LINK_REASONS, MARKET_CONTRACTS
+from open_data_store.contracts.standard.sources import SOURCES
 from open_data_store.market.coverage import CoverageResult
 
 from market_data.adapters import file as _file
@@ -95,6 +96,8 @@ OTHER = "other"  # any key outside a known vocabulary
 _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _SOURCE = re.compile(r"[a-z][a-z0-9_]{0,31}")
 _CONTRACTS = tuple(c.name for c in MARKET_CONTRACTS)
+# a step's landing: the market contracts plus the declarations of their sources
+_WRITTEN = (*_CONTRACTS, SOURCES.name)
 _KEPT_OUT = tuple(sorted({*_massive.KEPT_OUT_REASONS, *_tiingo.KEPT_OUT_REASONS, OTHER}))
 _FILE_TABLES = (*_CONTRACTS, OTHER)
 _FILE_DROPS = (
@@ -253,7 +256,7 @@ _SECTIONS: dict[str, Check] = {
     ),
     "fetches": _PER_KIND_SOURCE,
     "failed_fetches": _PER_KIND_SOURCE,
-    "written": _tree(_in(_CONTRACTS)),
+    "written": _tree(_in(_WRITTEN)),
     "unusable_cash": _tree(_source_key, _in(_UNUSABLE_CASH)),
 }
 
@@ -284,7 +287,7 @@ class RunSummary:
       first ``DEFAULT_MAX_LISTED_SESSIONS``).
     - ``fetches``: kind -> source_code -> fetch-log rows recorded.
     - ``failed_fetches``: kind -> source_code -> unsuperseded failed fetches.
-    - ``written``: contract -> rows written.
+    - ``written``: contract -> rows written (a market contract, or ``sources``: declarations).
     - ``unusable_cash``: source_code -> reason (``quality.UNUSABLE_CASH_REASONS``) -> cash
       actions written that the total-return recipe would never apply (``quality.unusable_cash``
       of a history load's or a build's actions); any of them degrades the run.
@@ -647,7 +650,7 @@ def summarize(
         written=(
             None
             if written is None
-            else {_require(k, _CONTRACTS, "contract"): int(v) for k, v in sorted(written.items())}
+            else {_require(k, _WRITTEN, "contract"): int(v) for k, v in sorted(written.items())}
         ),
         unusable_cash=None if unusable_cash is None else _unusable_section(unusable_cash),
     )

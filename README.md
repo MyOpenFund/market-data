@@ -13,10 +13,9 @@ backtest universe for look-ahead and survivorship bias.
 - **Bring your own source.** The repo ships code: adapters, a source registry, the history-file
   loader. It ships no data. You use your own provider accounts and keys (environment variables,
   never logged, never in an error message).
-- **Never redistribute.** Prices are fetched for your own use. Provider sources are registered
-  `restricted`: open-data-store readers deny them by default, and a deployment must allow them
-  explicitly. Returning to you what was fetched with your own key (the `none` profile below) is
-  not redistribution; serving stored restricted data to someone else is.
+- **Your data, your terms.** Prices are fetched for your own use, with your own keys. Every
+  source carries descriptive licence flags (see Licences); nothing here enforces them, no row is
+  dropped, hidden or refused because of one. What you do with the data is your responsibility.
 - **Look-ahead-free.** Every fact carries the time it became known (`known_at`), from the exchange
   calendar (session close in UTC) or the fetch time of a correction. Dated rows from a private
   export are keyed by opaque tokens; their labels are published only as identifier observations
@@ -57,12 +56,12 @@ first session of the range with a price) from raw closes and corporate actions, 
 
 On a store (`profile="server"`), inputs may be tickers, CIKs, FIGIs or instrument ids
 (`mof:...`), resolved through the latest mapping; the answer is keyed by `instrument_id` only and
-read as known at `as_of` (only the requested instruments' series are read). Restricted sources
-are read only when listed in `allowed_restricted`. Where two sources hold one instrument (the
-history file, then a daily provider), pass `precedence=["private_history", "massive"]` (the first
-source with a row wins per session); `source=` keeps one source only. Errors are `ApiError` subclasses
-(`MissingKeyError`, `UnknownInstrumentError`, `AmbiguousInstrumentError`,
-`RestrictedSourceError`, `NoDataError`). See the docstring of `market_data.api`.
+read as known at `as_of` (only the requested instruments' series are read). Every source is
+read; where two sources hold one instrument, pass `precedence=["my_export", "massive"]` (the first
+source with a row wins per session; see "Your own data" for the default); `source=` keeps one
+source only. Errors are `ApiError` subclasses (`MissingKeyError`, `UnknownInstrumentError`,
+`AmbiguousInstrumentError`, `AmbiguousSourceError`, `NoDataError`). See the docstring of
+`market_data.api`.
 
 ## Environment variables
 
@@ -96,12 +95,14 @@ the commands that land batches. `--source` takes the adapters shipped here (`mas
 The order of a run, the publisher (open-data-store's `publish_pending`) landing the batches
 between the steps that read the store:
 
+0. `declare --from-manifest DIR --write` and `declare --installed CODE... --write`, publish
+   (a store's first `sources` batch must be approved; every landing also writes its own);
 1. `load-history --write` (once per export), `map --write --no-existing` (the first mapping),
    publish;
 2. `fetch --write` (symbols, prices, actions: as many as the plan allows), `map --write` (reads
    the published identifiers), publish, `build --source ... --write` (restricted to the
    published mapping), publish;
-3. `report --index CODE --write` (with `--precedence private_history massive` once a provider
+3. `report --index CODE --write` (with `--precedence my_export massive` once a provider
    overlaps the history: two sources for one instrument and session refuse a coverage without
    it).
 
@@ -145,7 +146,7 @@ market-data build --source massive --write
 
 Merge the newest piece of each step into `<run_id>-report.json` / `.md`, with the store's
 coverage of one index (`--as-of`, `--precedence`, `--snapshot-precedence`,
-`--allowed-restricted`, `--staleness-days`, `--max-missing-share`,
+`--staleness-days`, `--max-missing-share`,
 `--min-delisting-gap-sessions`; defaults are the store recipes'). Without `--index` the report is
 degraded (`coverage_not_run`):
 
@@ -219,22 +220,13 @@ What `--source` and `load-history` read:
 |---|---|---|
 | `massive` | Massive (formerly Polygon.io) daily US prices, dividends, splits, tickers; free Stocks Basic plan, 5 requests a minute, 2 years of history | `fetch` / `build --source massive` |
 | `tiingo` | Tiingo end-of-day prices with dividends and splits, per symbol; free plan (50 requests an hour, 1,000 a day, 500 symbols a month) | `fetch` / `build --source tiingo` |
-| history file | the format above (source code `private_history`) | `load-history` |
+| history file | the format above (source code: your manifest's `source_code`) | `load-history` |
 
 Quotas are respected, never worked around: requests are spaced, retries are bounded, and a limit
 may be set lower, never higher.
 
-Sources this package registers (licence, terms, access class) under the `open_data_store.sources`
-entry point:
-
-| Source code | What | Access |
-|---|---|---|
-| `massive` | the Massive adapter's rows | restricted |
-| `tiingo` | the Tiingo adapter's rows | restricted |
-| `private_history` | rows loaded from a history file | restricted |
-| `openfigi` | identifiers from OpenFIGI (a resolver, not a price source; `map --openfigi`) | open |
-| `sec` | issuer links (CIK) from the SEC ticker map | open |
-| `manual` | your reviewed manual mapping (`MOF_MARKET_MANUAL_MAPPING`) | restricted |
+Sources this package registers (licence, terms, flags) under the `open_data_store.sources`
+entry point: see Licences. A history file's source is declared by its own manifest, not here.
 
 ### Writing an adapter in your own package
 
@@ -268,18 +260,94 @@ my_package = "my_package.sources:sources"
 - Quota respected (rate limiter, backoff)
 - Licence declared in the source registry
 - No header or browser spoofing
-- Personal-use sources flagged `restricted`
+- Terms flags (`redistribution`, `public_display`, `ml_training`) filled in from the terms
 
 Anything else lives in your own package, under your responsibility.
 
-## Licences of sources
+## Your own data
 
-The provider sources (`massive`, `tiingo`) and a private export are for personal use with your
-own key or rights: registered `restricted`, with **no public display** and **no ML training**
-(`no_public_display`, `no_ml_training` in the registry). Never share their data with another
-person, never publish it, never train a model on it. Check each provider's current terms
-yourself before your first fetch. OpenFIGI identifiers and SEC EDGAR data are open (attribution:
-OpenFIGI, SEC EDGAR). The code in this repository is MIT licensed; the data you fetch is not.
+A history file (format above) is declared by its `manifest.json` (or `manifest.csv`). Besides
+the keys listed there, it names its source:
+
+| Key | Meaning |
+|---|---|
+| `source_code` | required: the code your rows carry (lowercase letters, digits, `_`) |
+| `licence` | required: a short text, e.g. the name of your agreement |
+| `terms_url` | optional: link to the terms |
+| `attribution` | optional: text to credit when you share |
+| `redistribution`, `public_display`, `ml_training` | optional flags: `true`/`yes`/`1`, `false`/`no`/`0`, or empty (not stated) |
+
+A minimal synthetic `manifest.json`:
+
+```json
+{
+  "export_time": "2026-11-01T00:00:00+00:00",
+  "adjustment": "none",
+  "dates_timezone": "exchange",
+  "dividends": "gross",
+  "source_description": "Synthetic example export",
+  "source_code": "my_export",
+  "licence": "My own research licence",
+  "terms_url": "https://example.com/terms",
+  "attribution": "",
+  "redistribution": "false",
+  "public_display": "false",
+  "ml_training": "no"
+}
+```
+
+Every landing writes a `sources` batch declaring the sources of its rows, and no row of a market
+contract lands without its source declared. To declare without loading anything:
+
+```
+market-data declare --from-manifest /private/exports/2026-11 --write
+market-data declare --installed massive tiingo --write
+```
+
+`--installed` takes codes that installed packages register (the `open_data_store.sources` entry
+point); both are dry runs without `--write`. On an existing store, approve the `sources`
+contract first, then run both before the next load.
+
+**Precedence.** No reader filters by source. Where several sources hold one instrument, the first
+source with a row wins per session: by default file sources (your history files) first, then the
+adapters in `MOF_MARKET_ADAPTERS` order, unlisted sources last. Two unlisted file sources on one
+instrument raise `AmbiguousSourceError`: pass `precedence=[...]` to `market_data.api.prices`
+or `--precedence` to the CLI steps that take it (the MCP server reads the same order from its
+`MOF_MARKET_PRECEDENCE` setting) to say which wins, or `source=` to keep one. A source's corporate
+actions count only on the sessions where its prices win.
+
+## Licences
+
+Every source declares three descriptive flags: `redistribution`, `public_display`,
+`ml_training` (`true`, `false`, or not stated). They are information for you and for
+open-data-store's licence report. They are **never enforced**: no code path drops, hides or
+refuses a row because of a flag, and a deployment serves what it holds. Checking each provider's
+current terms, and what you may do with the data (share, publish, train on it), is your
+responsibility. The code in this repository is MIT licensed; the data you fetch is not.
+
+Sources this package registers:
+
+| Source | Licence | Redistribution | Public display | ML training |
+|---|---|---|---|---|
+| `massive` | Massive terms of service, personal use | no | no | no |
+| `tiingo` | Tiingo terms of service, personal use | no | no | no |
+| `openfigi` | OpenFIGI terms of service (attribution: OpenFIGI) | yes | yes | not stated |
+| `sec` | SEC EDGAR public data (attribution: SEC EDGAR) | yes | yes | not stated |
+| `manual` | your reviewed manual mapping (origin `operator`) | not stated | not stated | not stated |
+
+## Upgrading (breaking changes)
+
+- `FileHistory` no longer takes a source code: the manifest names it (`source_code`).
+- Manifest keys `source_code` and `licence` are now required (see Your own data).
+- `build_mapping` and `link_issuers` have new signatures: the source codes come from the
+  declarations, not from a fixed constant.
+- `prices(..., allowed_restricted=...)` is removed, and so is `RestrictedSourceError`.
+- CLI `--allowed-restricted` is removed (`report`).
+- `HISTORY_SOURCE` is removed: no source name is special in library code.
+- A source's corporate actions follow the sessions where its prices win.
+- On an existing store: approve the `sources` contract, then run
+  `market-data declare --from-manifest DIR --write` and
+  `market-data declare --installed CODE... --write` before the next load.
 
 ## What never goes in this repository
 

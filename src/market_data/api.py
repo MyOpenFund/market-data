@@ -22,21 +22,25 @@ Profile ``none`` (default: the README "Try it")
     what the source knows today (actions and corrections included).
 
 Profile ``server``
-    Reads a store (``store``, else ``Store.open()`` from the environment) through the store
-    binding's strict licence gate (``load_market_inputs``' rule): restricted sources are
-    dropped unless listed in ``allowed_restricted``, unregistered ones always. The identifiers
-    are read first (latest); then only the requested instruments' series are read from
-    ``prices`` (and ``corporate_actions`` for a total return), as known at ``as_of``, through
-    natural-key filters: a call never reads the whole store. Inputs are tickers, CIKs (digits,
-    zero-padded to 10), FIGIs (``figi``, ``composite_figi``, ``share_class_figi``) or
-    instrument ids (``mof:...``), resolved through the latest mapping (spec §9.3: the
-    identifier rows the gate lets through, open today; a label closed since names nothing,
-    whatever ``as_of``). ``source`` filters to one source and must be allowed when
-    restricted; ``precedence`` orders several (the first with a row wins per instrument and
-    session, so a series spans the private history then a daily provider; each restricted one
-    must be allowed); with neither, two sources for one (instrument, session) raise (the
-    recipe's rule). Output is keyed by ``instrument_id`` only: an as-of answer carries no
-    label.
+    Reads a store (``store``, else ``Store.open()`` from the environment); no row is dropped
+    for its licence (the owner of the store answers for its use). The identifiers are read
+    first (latest); then only the requested instruments' series are read from ``prices`` (and
+    ``corporate_actions`` for a total return), as known at ``as_of``, through natural-key
+    filters: a call never reads the whole store. Inputs are tickers, CIKs (digits, zero-padded
+    to 10), FIGIs (``figi``, ``composite_figi``, ``share_class_figi``) or instrument ids
+    (``mof:...``), resolved through the latest mapping (spec §9.3: the identifier rows open
+    today; a label closed since names nothing, whatever ``as_of``). ``source`` reads that one
+    source only. Otherwise the first source with a row wins per instrument and session, in
+    ``effective_precedence`` order: the codes of ``precedence`` first, then the file sources
+    (``origin == "file"`` in the store's ``sources`` declarations: the long history), then the
+    adapters in ``MOF_MARKET_ADAPTERS`` order (the daily provider continuing it), then the rest
+    alphabetically (sources a ``precedence`` leaves out rank last, never ignored; codes with
+    rows but no declaration, from before declarations, are read too). Two file sources left
+    out of ``precedence`` for one requested instrument: ``AmbiguousSourceError``, never a
+    silent pick. The declarations are read from the store at call time (``describe_sources``).
+    For a total return, each source's actions count only on the sessions its prices win (the
+    first valid price at or after the ex-date): conventions differ across sources (spec G5).
+    Output is keyed by ``instrument_id`` only: an as-of answer carries no label.
 
 Output (sorted by instrument_id, session_date; ``start``..``end`` inclusive)
     ``adjust="raw"``: ``RAW_LIVE_SCHEMA`` / ``RAW_SERVER_SCHEMA`` (raw close, volume, currency,
@@ -47,27 +51,29 @@ Output (sorted by instrument_id, session_date; ``start``..``end`` inclusive)
 Errors (``ApiError``, a ``ValueError``): ``MissingKeyError`` (no key for the live source; the
 key itself is never shown), ``UnknownInstrumentError`` (inputs nothing names, listed as the
 caller wrote them, never a stored label), ``AmbiguousInstrumentError`` (an input naming several
-instruments), ``RestrictedSourceError`` (a restricted or unregistered source not allowed),
-``NoDataError`` (none: a symbol the source returned no row for over the range, either adapter;
-server: an input ``source=`` has no price for over the range), and a plain ``ApiError`` when two
-sources (or two series of one source) give one instrument different rows on one session
-(server, without ``source=``; only the caller's inputs are named). The server profile resolves
-only the requested instruments' series and returns only the requested instruments (a symbol
-reused by another instrument on other dates contributes its rows of the requested windows
-only); an unrelated instrument fails a request only through a series it shares with a requested
-one, and the message still names the caller's inputs only.
+instruments), ``UnknownSourceError`` (a ``source`` or ``precedence`` code neither declared nor
+holding a series of the requested instruments), ``AmbiguousSourceError`` (two file sources left
+unordered for one requested instrument; only codes are named), ``NoDataError`` (none: a symbol
+the source returned no row for over the range, either adapter; server: an input ``source=`` has
+no price for over the range), and a plain ``ApiError`` when two series of the winning source
+give one instrument different rows on one session (server; only the caller's inputs are named).
+The server profile resolves only the requested instruments' series and returns only the
+requested instruments (a symbol reused by another instrument on other dates contributes its
+rows of the requested windows only); an unrelated instrument fails a request only through a
+series it shares with a requested one, and the message still names the caller's inputs only.
 """
 
 from __future__ import annotations
 
+import bisect
+import math
 import os
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime
 from typing import Any, Literal
 
 import pyarrow as pa
 import pyarrow.compute as pc
-from open_data_store import sources as registry
 from open_data_store.contracts.base import Contract
 from open_data_store.contracts.standard.market import (
     CORPORATE_ACTIONS,
@@ -76,8 +82,9 @@ from open_data_store.contracts.standard.market import (
 )
 from open_data_store.market.asof import latest, sessions
 from open_data_store.market.returns import resolve_actions, resolve_prices, total_return
+from open_data_store.sources import SourceInfo, describe_sources
 
-from market_data.adapters.base import Adapter, Secret
+from market_data.adapters.base import Adapter, Secret, allowed_adapters
 from market_data.archive import MemoryArchive
 from market_data.build import build_actions, build_prices
 
@@ -92,11 +99,13 @@ __all__ = [
     "TOTAL_RETURN_LIVE_SCHEMA",
     "TOTAL_RETURN_SERVER_SCHEMA",
     "AmbiguousInstrumentError",
+    "AmbiguousSourceError",
     "ApiError",
     "MissingKeyError",
     "NoDataError",
-    "RestrictedSourceError",
     "UnknownInstrumentError",
+    "UnknownSourceError",
+    "effective_precedence",
     "prices",
 ]
 
@@ -136,8 +145,28 @@ class MissingKeyError(ApiError):
     """No key for the live source."""
 
 
-class RestrictedSourceError(ApiError):
-    """A restricted (or unregistered) source the caller did not allow."""
+class UnknownSourceError(ApiError):
+    """Source codes (``source=`` or ``precedence=``) nobody declares and no requested
+    instrument's series carries; ``codes`` lists them."""
+
+    def __init__(self, codes: Sequence[str]) -> None:
+        self.codes = tuple(codes)
+        super().__init__(
+            f"no such source in this base: {list(self.codes[:_MAX_LISTED])} (neither declared "
+            "nor holding a series of the requested instruments)"
+        )
+
+
+class AmbiguousSourceError(ApiError):
+    """Two or more file sources, none ordered by ``precedence``, hold series of one requested
+    instrument; ``codes`` lists them (codes only, never a series)."""
+
+    def __init__(self, codes: Iterable[str]) -> None:
+        self.codes = tuple(sorted(set(codes)))
+        super().__init__(
+            f"file sources {list(self.codes[:_MAX_LISTED])} both hold series of a requested "
+            "instrument: pass precedence= to order them (or source= to read one)"
+        )
 
 
 class UnknownInstrumentError(ApiError):
@@ -238,7 +267,6 @@ def prices(
     store: Any = None,
     api_key: str | Secret | None = None,
     as_of: datetime | None = None,
-    allowed_restricted: Collection[str] = frozenset(),
     mic: str = DEFAULT_MIC,
     adapter: Adapter | None = None,
     precedence: Sequence[str] | None = None,
@@ -249,13 +277,12 @@ def prices(
     ``as_of`` (tz-aware, default now): server, the store read as known then; none, the
     recipe's read of the in-memory rows and the date of the identity rows only: the data is
     fetched now, so actions and corrections the source knows today apply whatever ``as_of``
-    (only a store keeps earlier vintages). ``allowed_restricted``: restricted source codes the
-    server profile may read. ``mic``: the session calendar. ``adapter``: an adapter to use
-    instead of building the live one from ``source`` and the key (tests, a custom adapter);
-    the caller closes it. ``precedence`` (server): source codes in order, the first with a row
-    wins per (instrument, session), so one series spans a junction (the private history,
-    then a daily provider); sources it leaves out are ignored, each restricted one must be
-    allowed; ``source=`` still filters to one source."""
+    (only a store keeps earlier vintages). ``mic``: the session calendar. ``adapter``: an
+    adapter to use instead of building the live one from ``source`` and the key (tests, a
+    custom adapter); the caller closes it. ``precedence`` (server): source codes in order, the
+    first with a row wins per (instrument, session), so one series spans a junction (a history
+    file, then a daily provider); sources it leaves out rank after it in the default order
+    (``effective_precedence``); ``source=`` still reads one source only."""
     if adjust not in _ADJUST:
         raise ValueError(f"adjust must be one of {_ADJUST}, got {adjust!r}")
     if profile not in _PROFILES:
@@ -269,7 +296,7 @@ def prices(
         if order:
             raise ValueError("precedence applies to the server profile only (one live source)")
         return _live(labels, start, end, source, adjust, at, mic, api_key, adapter)
-    return _server(labels, start, end, source, adjust, at, mic, store, allowed_restricted, order)
+    return _server(labels, start, end, source, adjust, at, mic, store, order)
 
 
 def _precedence(precedence: Sequence[str] | None) -> tuple[str, ...]:
@@ -388,17 +415,25 @@ def _with_input(table: pa.Table, label: dict[str, str], schema: pa.Schema) -> pa
 # --- profile server ----------------------------------------------------------------------------
 
 
-def _check_source(source: str | None, allowed: frozenset[str]) -> None:
-    if source is None:
-        return
-    known = registry.discover_sources()
-    if source not in known:
-        raise RestrictedSourceError(f"source {source!r} is not in the source registry")
-    if source in registry.restricted_codes(known) and source not in allowed:
-        raise RestrictedSourceError(
-            f"source {source!r} is restricted: pass allowed_restricted={{{source!r}}} to read it "
-            "(personal use on your own store only)"
-        )
+def effective_precedence(
+    given: Sequence[str],
+    present: Mapping[str, SourceInfo | None],
+    adapters_order: Sequence[str],
+) -> tuple[str, ...]:
+    """Source order of a server read: ``given`` first, then the codes of ``present`` it leaves
+    out: the file sources (``origin == "file"``, alphabetically), then the adapters in
+    ``adapters_order`` (``MOF_MARKET_ADAPTERS`` order), then the rest alphabetically (other
+    adapters, operator sources, undeclared codes: ``None``)."""
+    order = list(dict.fromkeys(given))
+    rest = [c for c in present if c not in order]
+    order += sorted(c for c in rest if _is_file(present[c]))
+    order += [c for c in dict.fromkeys(adapters_order) if c in rest and c not in order]
+    order += sorted(c for c in rest if c not in order)
+    return tuple(order)
+
+
+def _is_file(info: SourceInfo | None) -> bool:
+    return info is not None and info.origin == "file"
 
 
 def _normalised(value: str) -> list[tuple[str, str]]:
@@ -450,17 +485,13 @@ def _resolve_inputs(labels: list[str], identifiers: pa.Table, on: date) -> dict[
     return out
 
 
-def _read_gated(
+def _read(
     store: Any,
     contract: Contract,
     at: datetime,
-    allowed: frozenset[str],
-    known: Mapping[str, Any],
     filters: dict[str, list[str]] | None = None,
 ) -> pa.Table:
-    """``contract``'s rows as known at ``at`` (only those ``filters`` select), through the
-    store binding's strict licence gate (``load_market_inputs``' rule): restricted sources
-    dropped unless allowed, unregistered ones always."""
+    """``contract``'s rows as known at ``at`` (only those ``filters`` select), every source."""
     from open_data_store.reader.api import UnknownDataset
 
     name = contract.table_name
@@ -471,13 +502,6 @@ def _read_gated(
     if not published:
         return contract.schema.empty_table()
     table = store.read_asof(name, at, filters=filters)
-    table = registry.filter_sources(
-        table,
-        allowed_restricted=allowed,
-        restricted=registry.restricted_codes(known),
-        strict=True,
-        registered=frozenset(known),
-    )
     return table.select(contract.schema.names).cast(contract.schema)
 
 
@@ -490,14 +514,8 @@ def _server(
     as_of: datetime,
     mic: str,
     store: Any,
-    allowed_restricted: Collection[str],
     order: tuple[str, ...] = (),
 ) -> pa.Table:
-    allowed = frozenset(allowed_restricted)
-    _check_source(source, allowed)
-    for code in order:
-        _check_source(code, allowed)
-    known = registry.discover_sources()
     own = store is None
     if own:
         from open_data_store.reader import Store
@@ -506,14 +524,21 @@ def _server(
     try:
         # the mapping first (read latest, spec 9.3), then only the requested series' facts
         now = datetime.now(UTC)
-        identifiers = _read_gated(store, INSTRUMENT_IDENTIFIERS, now, allowed, known)
+        identifiers = _read(store, INSTRUMENT_IDENTIFIERS, now)
         named = _resolve_inputs(labels, identifiers, now.date())
         series = _series_of(identifiers, set(named.values()))
         tokens = set().union(*series.values())
+        # the declarations as stored now (call time), plus the codes these series carry
+        present = describe_sources(store, present=sorted({_code(t) for t in tokens}))
+        unknown = [c for c in ((source,) if source else order) if c not in present]
+        if unknown:
+            raise UnknownSourceError(unknown)
         if source is not None:
-            tokens = {t for t in tokens if t.partition(":")[0] == source}
-        elif order:
-            tokens = {t for t in tokens if t.partition(":")[0] in order}
+            precedence: tuple[str, ...] = (source,)
+            tokens = {t for t in tokens if _code(t) == source}
+        else:
+            _check_files(series, present, order)
+            precedence = effective_precedence(order, present, allowed_adapters())
         filters = None
         if tokens:
             parts = [t.partition(":") for t in tokens]
@@ -521,14 +546,13 @@ def _server(
                 "source_code": sorted({p[0] for p in parts}),
                 "source_symbol": sorted({p[2] for p in parts}),
             }
-        prices_in = _facts(store, PRICES, as_of, allowed, known, filters, tokens)
+        prices_in = _facts(store, PRICES, as_of, filters, tokens)
         actions_in = None
         if adjust != "raw":
-            actions_in = _facts(store, CORPORATE_ACTIONS, as_of, allowed, known, filters, tokens)
+            actions_in = _facts(store, CORPORATE_ACTIONS, as_of, filters, tokens)
     finally:
         if own:
             store.close()
-    precedence = (source,) if source else order
     wanted = pa.array(sorted(set(named.values())), pa.string())
 
     def requested(table: pa.Table) -> pa.Table:
@@ -542,10 +566,18 @@ def _server(
         )
         if actions_in is None:
             return requested(rp), None
-        ra = resolve_actions(
-            _of_series(actions_in, tokens), identifiers, as_of=as_of, precedence=precedence
-        )
-        return requested(rp), requested(ra)
+        mine = _of_series(actions_in, tokens)
+        held = set(mine["source_code"].to_pylist())
+        # each source's actions resolved on their own, then kept on that source's sessions
+        ra = [
+            resolve_actions(mine, identifiers, as_of=as_of, precedence=(code,))
+            for code in precedence
+            if code in held
+        ]
+        if not ra:  # no action at all: the recipe's empty output gives the schema
+            ra = [resolve_actions(mine, identifiers, as_of=as_of, precedence=precedence)]
+        rp = requested(rp)
+        return rp, _on_own_sessions(requested(pa.concat_tables(ra)), rp)
 
     try:
         resolved, actions = resolved_for(set().union(*series.values()))
@@ -558,8 +590,8 @@ def _server(
             except ValueError:
                 clashing.append(label)
         raise ApiError(
-            f"several sources (or conflicting series) for {clashing[:_MAX_LISTED]} on one "
-            "session; pass source= to choose one, or precedence= to order them"
+            f"conflicting series of one source for {clashing[:_MAX_LISTED]} on one session; "
+            "pass source= to choose another source, or precedence= to order them"
         ) from None
     if source is not None:
         window = _in_range(resolved, "session_date", start, end)
@@ -568,7 +600,7 @@ def _server(
         if empty:
             raise NoDataError(
                 f"no {source} prices for {empty[:_MAX_LISTED]} between {start.isoformat()} "
-                f"and {end.isoformat()}: try another source, or none to take any allowed one",
+                f"and {end.isoformat()}: try another source, or none to take every one in order",
                 empty,
             )
     if adjust == "raw":
@@ -581,16 +613,58 @@ def _facts(
     store: Any,
     contract: Contract,
     as_of: datetime,
-    allowed: frozenset[str],
-    known: Mapping[str, Any],
     filters: dict[str, list[str]] | None,
     tokens: set[str],
 ) -> pa.Table:
     """The rows of ``tokens``' series as known at ``as_of`` (none read without a series)."""
     if not tokens:
         return contract.schema.empty_table()
-    table = _read_gated(store, contract, as_of, allowed, known, filters)
+    table = _read(store, contract, as_of, filters)
     return _of_series(table, tokens)
+
+
+def _on_own_sessions(actions: pa.Table, resolved: pa.Table) -> pa.Table:
+    """The ``actions`` whose source is that of the price row they are placed on (the first
+    valid price at or after the ex-date: ``total_return``'s placement); the others are dropped.
+    Sources differ in their corporate-action conventions (spec G5: ``factor_ex``, gross/net):
+    a source's actions never adjust another source's closes."""
+    sessions_of: dict[str, list[tuple[date, str]]] = {}
+    for r in resolved.select(["instrument_id", "session_date", "close", "source_code"]).to_pylist():
+        if r["close"] is not None and math.isfinite(r["close"]) and r["close"] > 0:
+            sessions_of.setdefault(r["instrument_id"], []).append(
+                (r["session_date"], r["source_code"])
+            )
+    for rows in sessions_of.values():
+        rows.sort()
+    keep = []
+    for r in actions.select(["instrument_id", "ex_date", "source_code"]).to_pylist():
+        rows = sessions_of.get(r["instrument_id"], [])
+        at = bisect.bisect_left(rows, (r["ex_date"], ""))
+        keep.append(at < len(rows) and rows[at][1] == r["source_code"])
+    out = actions.filter(pa.array(keep, pa.bool_()))
+    return out.sort_by(
+        [(c, "ascending") for c in ("instrument_id", "ex_date", "action_type", "action_seq")]
+    )
+
+
+def _code(token: str) -> str:
+    return token.partition(":")[0]
+
+
+def _check_files(
+    series: Mapping[str, set[str]],
+    present: Mapping[str, SourceInfo | None],
+    given: Sequence[str],
+) -> None:
+    """``AmbiguousSourceError`` when two or more file sources ``given`` leaves out hold series
+    of one requested instrument (no silent pick between two histories)."""
+    clash: set[str] = set()
+    for tokens in series.values():
+        files = {c for c in map(_code, tokens) if c not in given and _is_file(present.get(c))}
+        if len(files) > 1:
+            clash |= files
+    if clash:
+        raise AmbiguousSourceError(clash)
 
 
 def _series_of(identifiers: pa.Table, instruments: set[str]) -> dict[str, set[str]]:
