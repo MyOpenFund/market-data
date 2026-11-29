@@ -35,7 +35,7 @@ class FakeEntryPoint:
 class FakeAdapter:
     def __init__(self, code, api_key=None, info_code=None):
         self.source_code = code
-        self.info = SourceInfo(info_code or code, "test", "https://example.test", "", "open")
+        self.info = SourceInfo(info_code or code, "test", "https://example.test", "")
         self._api_key = Secret(api_key) if api_key else None
 
     def require_key(self):
@@ -56,7 +56,7 @@ def patch_entry_points(monkeypatch, eps):
         return eps
 
     monkeypatch.setattr(base, "entry_points", fake)
-    registry = {c: SourceInfo(c, "t", "u", "", "open") for c in ("alpha", "beta", "other")}
+    registry = {c: SourceInfo(c, "t", "u", "") for c in ("alpha", "beta", "other")}
     monkeypatch.setattr(base, "discover_sources", lambda: registry)
 
 
