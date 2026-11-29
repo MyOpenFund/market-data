@@ -1,6 +1,7 @@
 """End to end through the CLI on synthetic data: a history load, then a Massive night (a fake
 transport), the publisher between the steps, the store coverage; the same pass again writes no
-new row; a restated second load moves no window. Every name, FIGI and price here is made up.
+new row; a restated second load moves no window. The export declares itself (``source_code``
+``my_broker``): its declaration lands with its rows. Every name, FIGI and price here is made up.
 
 Dates are relative to today: Massive's free plan only serves recent sessions."""
 
@@ -16,6 +17,7 @@ import pyarrow.parquet as pq
 import pytest
 from open_data_store.config import StoreConfig
 from open_data_store.contracts.standard.market import INSTRUMENT_IDENTIFIERS, MARKET_CONTRACTS
+from open_data_store.contracts.standard.sources import SOURCES
 from open_data_store.market.asof import latest, sessions
 from open_data_store.market.coverage import delisting_exits
 from open_data_store.market.membership import membership_intervals
@@ -23,6 +25,7 @@ from open_data_store.market.returns import resolve_prices
 from open_data_store.market.store import load_market_inputs
 from open_data_store.publisher import approve_contract, publish_pending
 from open_data_store.reader import Store
+from open_data_store.sources import published_sources
 
 from market_data import cli, pipeline
 from market_data.adapters._quota import STATE_DIR_ENV
@@ -32,7 +35,8 @@ from market_data.quality import fetch_coverage
 
 SALT = "synthetic-e2e-salt-0123456789"
 KEY = "synthetic-massive-key-e2e"
-ALLOWED = frozenset({"private_history", "massive", "manual"})
+HISTORY = "my_broker"  # the export's own code: nothing special about it
+ALLOWED = frozenset({HISTORY, "massive", "manual"})
 # ticker -> (composite FIGI, CIK); BBB dies inside the history
 FIGI = {
     "AAA": ("BBG000SYNE01", "0000000901"),
@@ -76,6 +80,8 @@ def write_export(directory, cal: Calendar) -> None:
         "dates_timezone": "exchange",
         "dividends": "gross",
         "source_description": "synthetic end-to-end export",
+        "source_code": HISTORY,
+        "licence": "synthetic broker terms (fake data)",
     }
     (directory / "manifest.json").write_text(json.dumps(manifest))
     members = {f"{t} UN Equity": t for t in FIGI}
@@ -150,7 +156,7 @@ def world(tmp_path, monkeypatch):
     cal = Calendar()
     paths = {k: tmp_path / k for k in ("archive", "reports", "store", "export")}
     cfg = StoreConfig(data_root=paths["store"], catalog=str(tmp_path / "meta.ducklake"))
-    for c in MARKET_CONTRACTS:
+    for c in (*MARKET_CONTRACTS, SOURCES):
         approve_contract(cfg, c, "test")
     for name, value in (
         ("MOF_MARKET_ARCHIVE", paths["archive"]),
@@ -210,8 +216,8 @@ def map_build_publish(cfg) -> int:
 def report(reports) -> dict:
     """``report --index`` across the junction; the report it wrote."""
     code = run(
-        "report", "--write", "--index", "IDX1", "--precedence", "private_history", "massive",
-        "--snapshot-precedence", "private_history",
+        "report", "--write", "--index", "IDX1", "--precedence", HISTORY, "massive",
+        "--snapshot-precedence", HISTORY,
     )  # fmt: skip
     assert code in (EXIT_OK, EXIT_DEGRADED)
     return json.loads(sorted(reports.glob("*-report-report.json"))[-1].read_text())
@@ -237,6 +243,16 @@ def test_history_then_massive_twice_then_a_restated_load(world, capsys):
     assert publish(cfg) > 0
     nightly(cal)
     assert map_build_publish(cfg) > 0
+    # every code of the store is declared, by the step that landed its rows
+    with Store.open(cfg) as store:
+        declared = published_sources(store)
+        codes = {
+            c
+            for name in ("prices", "fetch_log", "instrument_identifiers")
+            for c in store.read_asof(name)["source_code"].to_pylist()
+        }
+    assert codes == {HISTORY, "massive"} and codes <= set(declared)
+    assert declared[HISTORY].origin == "file"
     first = report(paths["reports"])
     assert first["error"] is None and first["coverage"]["sessions"] > 0
     assert first["mapping"]["listed_not_priced"] == {"massive": {"listed_not_priced": 2}}
@@ -245,23 +261,21 @@ def test_history_then_massive_twice_then_a_restated_load(world, capsys):
     # one instrument per company across the junction, and the history's dead name corroborated
     windows = open_windows(cfg)
     by_value = {v: i for i, v, _, _ in windows}
-    assert by_value["massive:AAA"] in {i for i, v, _, _ in windows if v.startswith("private")}
+    assert by_value["massive:AAA"] in {i for i, v, _, _ in windows if v.startswith(HISTORY)}
     as_of = datetime.now(UTC)
     with Store.open(cfg) as store:
         coverage = pipeline.store_coverage(
             store, index_code="IDX1", as_of=as_of, allowed_restricted=ALLOWED,
-            precedence=("private_history", "massive"), snapshot_precedence=("private_history",),
+            precedence=(HISTORY, "massive"), snapshot_precedence=(HISTORY,),
         )  # fmt: skip
         m = load_market_inputs(store, as_of=as_of, allowed_restricted=ALLOWED)
     assert "delisted" in {r["reason"] for r in coverage.per_member.to_pylist()}
     iv = membership_intervals(m.snapshots, m.identifiers, index_code="IDX1", as_of=as_of)
-    rp = resolve_prices(
-        m.prices, m.identifiers, as_of=as_of, precedence=("private_history", "massive")
-    )
+    rp = resolve_prices(m.prices, m.identifiers, as_of=as_of, precedence=(HISTORY, "massive"))
     days = sessions("XNYS", cal.days[0], cal.days[-1])
     covered = fetch_coverage(
         m.fetch_log, m.identifiers, as_of=as_of, sessions=days,
-        corroborating_sources=pipeline.corroborating_codes(pipeline.shipped_adapter_classes()),
+        corroborating_sources=pipeline.corroborating_codes(declared),
     )  # fmt: skip
     exits = delisting_exits(iv, rp, days, fetch_coverage=covered)
     assert [r["exit_date"] for r in exits.to_pylist()] == [cal.bbb_last]

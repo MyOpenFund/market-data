@@ -874,6 +874,6 @@ def test_adapters_declare_whether_their_windows_corroborate_a_delisting():
         pass
 
     found = corroborating_codes(
-        {"h": FileHistory, "m": MassiveAdapter, "t": TiingoAdapter, "x": ThirdParty}
+        {}, {"h": FileHistory, "m": MassiveAdapter, "t": TiingoAdapter, "x": ThirdParty}
     )
     assert found == {"h"}
