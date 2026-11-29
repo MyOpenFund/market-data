@@ -23,6 +23,14 @@ Commands:
   first mapping (no published identifiers), so ids are never re-minted by accident.
 - ``build --source massive|tiingo [--identifiers PARQUET] [--all-symbols]``: limited to the
   source's mapped universe (``--all-symbols``: every archived symbol, an explicit choice).
+- ``index-reference --export DIR --public-changes FILE [FILE ...] [--horizon-years N]``: the
+  review calendar (``index_rules``) of the export's indices, from its first snapshot year to N
+  years past today (default ``index_calendar.DEFAULT_HORIZON_YEARS``), and the public dated
+  changes (CSV) confirmed against its snapshots (``index_public``), keyed on the tokens of
+  ``load-history`` (same ``MOF_MARKET_TOKEN_SALT``). The published calendar and changes are read
+  from the store when it is configured: moved events are retired, identical rows not written
+  again. The confirmation counts per index and year go to the run directory; the line carries
+  totals only. Run it after ``map``, before ``report``.
 - ``report [--index CODE [--as-of T] [--precedence ...] [--snapshot-precedence ...]
   [--staleness-days N] [--max-missing-share X]
   [--min-delisting-gap-sessions N]]``: the newest pieces merged into ``<run_id>-report.json`` /
@@ -57,7 +65,12 @@ from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from open_data_store.contracts.standard.market import INSTRUMENT_IDENTIFIERS
+from open_data_store.contracts.base import Contract
+from open_data_store.contracts.standard.market import (
+    INDEX_CALENDAR,
+    INDEX_CHANGES,
+    INSTRUMENT_IDENTIFIERS,
+)
 from open_data_store.market.coverage import (
     DEFAULT_MAX_MISSING_SHARE,
     DEFAULT_MIN_DELISTING_GAP_SESSIONS,
@@ -68,6 +81,8 @@ from open_data_store.sources import SourceInfo
 from market_data import pipeline
 from market_data.adapters.base import Adapter, allowed_adapters, load_adapters
 from market_data.archive import ARCHIVE_ENV, RawArchive
+from market_data.index_calendar import DEFAULT_HORIZON_YEARS
+from market_data.index_changes import PUBLIC_CHANGES_COLUMNS
 from market_data.reports import REPORTS_ENV, write_report
 from market_data.resolve.mapping import load_manual_mapping
 
@@ -126,33 +141,43 @@ def _write_needs(args: argparse.Namespace) -> tuple[Path, Path]:
         raise UsageError(str(exc)) from None
 
 
-def _store_identifiers() -> pa.Table:
-    """The published identifiers (every source: the mapper runs on the store host)."""
+def _store_latest(contract: Contract) -> pa.Table:
+    """The published rows of ``contract``, latest per natural key (none published: empty)."""
     from open_data_store.config import StoreConfig
     from open_data_store.reader import Store
     from open_data_store.reader.api import UnknownDataset
 
-    name = INSTRUMENT_IDENTIFIERS.table_name
+    name = contract.table_name
     with Store.open(StoreConfig.from_env()) as store:
         try:
             published = store.is_published(name)
         except UnknownDataset:
             published = False
         if not published:
-            return INSTRUMENT_IDENTIFIERS.schema.empty_table()
+            return contract.schema.empty_table()
         table = store.read_asof(name, datetime.now(UTC))
-    schema = INSTRUMENT_IDENTIFIERS.schema
-    return table.select(schema.names).cast(schema)
+    return table.select(contract.schema.names).cast(contract.schema)
+
+
+def _store_identifiers() -> pa.Table:
+    """The published identifiers (every source: the mapper runs on the store host)."""
+    return _store_latest(INSTRUMENT_IDENTIFIERS)
+
+
+def _store_configured() -> bool:
+    from open_data_store.config import ENV_CATALOG, ENV_DATA_ROOT
+
+    return bool(os.environ.get(ENV_DATA_ROOT) and os.environ.get(ENV_CATALOG))
 
 
 def _published_sources() -> dict[str, SourceInfo]:
     """The store's published declarations (``published_sources``); empty when no store is
     configured (every declaration then lands)."""
-    from open_data_store.config import ENV_CATALOG, ENV_DATA_ROOT, StoreConfig
+    from open_data_store.config import StoreConfig
     from open_data_store.reader import Store
     from open_data_store.sources import published_sources
 
-    if not (os.environ.get(ENV_DATA_ROOT) and os.environ.get(ENV_CATALOG)):
+    if not _store_configured():
         return {}
     with Store.open(StoreConfig.from_env()) as store:
         return published_sources(store)
@@ -375,6 +400,40 @@ def _build(args: argparse.Namespace, run_id: str, started: datetime) -> pipeline
         _close(adapter)
 
 
+def _index_reference(
+    args: argparse.Namespace, run_id: str, started: datetime
+) -> pipeline.StepResult:
+    from market_data.tokens import salt_from_env
+
+    if not args.export.is_dir():
+        raise UsageError("--export is not a directory")
+    missing = [p for p in args.public_changes if not p.is_file()]
+    if missing:  # the operator's own paths
+        raise UsageError(f"--public-changes: no such file(s) {[str(p) for p in missing]}")
+    if args.horizon_years < 0:
+        raise UsageError("--horizon-years must be >= 0")
+    landing = reports = None
+    if args.write:
+        landing, reports = _write_needs(args)
+    # the store's rows and declarations whenever it is configured (a dry run says what a write
+    # does); none configured: no previous calendar, nothing retired
+    stored = _store_configured()
+    return pipeline.index_reference(
+        args.export,
+        args.public_changes,
+        run_id=run_id,
+        started_at=started,
+        write=args.write,
+        landing=landing,
+        reports=reports,
+        salt=salt_from_env(),
+        horizon_years=args.horizon_years,
+        previous_calendar=_store_latest(INDEX_CALENDAR) if stored else None,
+        previous_changes=_store_latest(INDEX_CHANGES) if stored else None,
+        published=_published_sources(),
+    )
+
+
 def _coverage(args: argparse.Namespace):
     """The store's coverage of ``--index`` (None without ``--index``: ``coverage_not_run``)."""
     if args.index is None:
@@ -415,6 +474,7 @@ _BODIES: dict[str, Body] = {
     "fetch": _fetch,
     "map": _map,
     "build": _build,
+    "index-reference": _index_reference,
     "report": _report,
 }
 
@@ -549,6 +609,27 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--source", required=True, choices=PROVIDER_SOURCES)
     p.add_argument("--identifiers", type=Path)
     p.add_argument("--all-symbols", action="store_true")
+
+    p = sub.add_parser(
+        "index-reference",
+        parents=[common, landing],
+        help="publish the review calendar and the confirmed dated index changes",
+    )
+    p.add_argument("--export", type=Path, required=True, metavar="DIR", help="a history export")
+    p.add_argument(
+        "--public-changes",
+        type=Path,
+        nargs="+",
+        required=True,
+        metavar="FILE",
+        help="public dated changes (CSV: " + ", ".join(PUBLIC_CHANGES_COLUMNS) + ")",
+    )
+    p.add_argument(
+        "--horizon-years",
+        type=int,
+        default=DEFAULT_HORIZON_YEARS,
+        help=f"calendar years projected past today (default {DEFAULT_HORIZON_YEARS})",
+    )
 
     p = sub.add_parser("report", parents=[common], help="merge the newest pieces into a report")
     p.add_argument("--index", help="index code whose store coverage the report runs")

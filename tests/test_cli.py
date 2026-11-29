@@ -1290,3 +1290,167 @@ def test_corroborating_codes_follow_origin():
     adapters = {"massive": MassiveAdapter, "x": Corroborates}
     assert pipeline.corroborating_codes(infos, adapters) == {"my_broker", "x"}
     assert set(pipeline.shipped_adapter_classes()) == {"massive", "tiingo"}
+
+
+# --- index-reference ---------------------------------------------------------------------------
+
+# member -> (name, last ticker); every one invented
+INDEX_MEMBERS = {
+    "AAA UN Equity": ("Alpha Widgets Inc", "AAA"),
+    "BBB UN Equity": ("Beta Widgets Corp", "BBB"),
+    "CCC UN Equity": ("Gamma Widgets Inc", "CCC"),
+    "DDD UN Equity": ("Delta Widgets Holdings Inc", "DDD"),
+    "EEE UN Equity": ("Epsilon Widgets plc", "EEE"),
+}
+# (index, date) -> members: two ruled indices
+INDEX_SNAPSHOTS = {
+    ("SPX", "2024-01-31"): ("AAA UN Equity", "BBB UN Equity"),
+    ("SPX", "2024-02-29"): ("AAA UN Equity", "BBB UN Equity", "CCC UN Equity"),
+    ("SPX", "2024-03-28"): ("AAA UN Equity", "CCC UN Equity", "DDD UN Equity"),
+    ("NDX", "2024-01-31"): ("AAA UN Equity",),
+    ("NDX", "2024-02-29"): ("AAA UN Equity",),
+    ("NDX", "2024-03-28"): ("AAA UN Equity", "EEE UN Equity"),
+}
+# CCC by ticker; BBB dated on the review's Friday (moves to its effective date); DDD by name
+# only; ZZZ fits no transition (unconfirmed)
+PUBLIC_ROWS = (
+    ("SPX", "add", "CCC", "Gamma Widgets Inc", "2024-02-12"),
+    ("SPX", "remove", "BBB", "Beta Widgets Corp", "2024-03-15"),
+    ("SPX", "add", "", "Delta Widgets Holdings", "2024-03-18"),
+    ("NDX", "add", "ZZZ", "Zeta Widgets Inc", "2024-02-05"),
+)
+
+
+def index_export(directory: Path) -> Path:
+    import csv
+
+    directory.mkdir(parents=True)
+    manifest = json.loads((HISTORY / "manifest.json").read_text())
+    (directory / "manifest.json").write_text(json.dumps(manifest))
+    with (directory / "securities.csv").open("w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["member_id", "name", "last_ticker"])
+        for member, (name, ticker) in INDEX_MEMBERS.items():
+            w.writerow([member, name, ticker])
+    with (directory / "index_snapshots.csv").open("w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["date", "index", "member_id", "weight"])
+        for (index, day), members in INDEX_SNAPSHOTS.items():
+            for member in members:
+                w.writerow([day, index, member, ""])
+    return directory
+
+
+def public_file(path: Path) -> Path:
+    import csv
+
+    from market_data.index_changes import PUBLIC_CHANGES_COLUMNS
+
+    with path.open("w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(PUBLIC_CHANGES_COLUMNS)
+        for index, change, ticker, name, day in PUBLIC_ROWS:
+            w.writerow(
+                [index, change, ticker, name, day, "synthetic", "https://example.org/x", "w"]
+            )
+    return path
+
+
+@pytest.fixture
+def index_args(env):
+    export = index_export(env["root"] / "index_export")
+    public = public_file(env["root"] / "public_changes.csv")
+    return ("index-reference", "--export", str(export), "--public-changes", str(public))
+
+
+def counts_of(out: str) -> dict[str, str]:
+    line = next(x for x in out.splitlines() if x.startswith("index-reference:"))
+    return dict(p.split("=", 1) for p in line.split() if "=" in p)
+
+
+def no_label(text: str) -> None:
+    for member, (name, _) in INDEX_MEMBERS.items():
+        assert member not in text and name not in text
+    for row in PUBLIC_ROWS:
+        assert row[3] not in text
+
+
+def test_index_reference_dry_run_counts(env, run, index_args, capsys):
+    before = tree(env["root"])
+    assert run(*index_args) == EXIT_OK
+    assert tree(env["root"]) == before
+    captured = capsys.readouterr()
+    assert "index-reference: ok (dry run)" in captured.out
+    counts = counts_of(captured.out)
+    assert counts["indices"] == "2" and counts["unruled_indices"] == "0"
+    assert counts["public_rows"] == "4" and counts["confirmed"] == "3"
+    assert counts["public_unconfirmed"] == "1" and counts["changes"] == "3"
+    assert int(counts["calendar"]) > 0
+    no_label(captured.out + captured.err)
+
+
+def test_index_reference_write_publishes_two_batches(env, run, index_args, capsys):
+    from open_data_store.contracts.standard.market import INDEX_CALENDAR, INDEX_CHANGES
+
+    from market_data.tokens import token
+
+    assert run(*index_args, "--write") == EXIT_OK
+    no_label(capsys.readouterr().out)
+    landing = env["store"] / "landing"
+    (cal_batch,) = pending(landing, INDEX_CALENDAR.table_name)
+    (chg_batch,) = pending(landing, INDEX_CHANGES.table_name)
+    calendar = pq.read_table(cal_batch / "data.parquet")
+    changes = pq.read_table(chg_batch / "data.parquet")
+    assert set(calendar["source_code"].to_pylist()) == {"index_rules"}
+    assert set(calendar["index_code"].to_pylist()) == {"SPX", "NDX"}  # the export's, not SXXP
+    assert min(calendar["valid_date"].to_pylist()).year == 2024
+    assert set(changes["source_code"].to_pylist()) == {"index_public"}
+    assert set(changes["snapshot_source_code"].to_pylist()) == {"private_history"}
+    rows = sorted((r["change"], r["source_symbol"], r["valid_date"]) for r in changes.to_pylist())
+    tok = {m: token("private_history", m, SALT.encode()) for m in INDEX_MEMBERS}
+    assert rows == sorted(
+        [
+            ("add", tok["CCC UN Equity"], date(2024, 2, 12)),
+            ("remove", tok["BBB UN Equity"], date(2024, 3, 18)),
+            ("add", tok["DDD UN Equity"], date(2024, 3, 18)),
+        ]
+    )
+    (src_batch,) = pending(landing, SOURCES.table_name)
+    infos = infos_from_table(pq.read_table(src_batch / "data.parquet"))
+    assert set(infos) == {"index_rules", "index_public"}
+    assert {i.origin for i in infos.values()} == {"operator"}
+    (run_dir,) = (env["reports"] / "runs").iterdir()
+    counts = pq.read_table(run_dir / pipeline.INDEX_COUNTS_FILE)
+    assert set(counts["index_code"].to_pylist()) == {"SPX", "NDX"}
+    assert sum(counts["confirmed"].to_pylist()) == 3
+
+    assert publish_pending(env["cfg"]).exit_code == 0
+    with Store.open(env["cfg"]) as store:
+        m = load_market_inputs(store, as_of=datetime.now(UTC))
+        declared = published_sources(store)
+    assert m.calendar.num_rows == calendar.num_rows
+    assert m.changes.num_rows == 3
+    assert declared["index_public"].attribution.startswith("Wikipedia contributors")
+
+
+def test_rerun_is_idempotent(env, run, index_args, capsys):
+    from open_data_store.contracts.standard.market import INDEX_CALENDAR, INDEX_CHANGES
+
+    assert run(*index_args, "--write") == EXIT_OK
+    assert publish_pending(env["cfg"]).exit_code == 0
+    capsys.readouterr()
+    assert run(*index_args, "--write") == EXIT_OK
+    counts = counts_of(capsys.readouterr().out)
+    assert counts["calendar"] == "0" and counts["changes"] == "0"
+    landing = env["store"] / "landing"
+    for name in (INDEX_CALENDAR.table_name, INDEX_CHANGES.table_name, SOURCES.table_name):
+        assert pending(landing, name) == []
+
+
+def test_index_reference_refuses_missing_paths(env, run, index_args, capsys):
+    argv = list(index_args)
+    argv[argv.index("--public-changes") + 1] = str(env["root"] / "nope.csv")
+    assert run(*argv) == EXIT_ERROR
+    assert "usage:" in capsys.readouterr().err
+    assert run(*index_args, "--horizon-years", "-1") == EXIT_ERROR
+    assert not (env["reports"] / "runs").exists()

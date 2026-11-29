@@ -32,6 +32,16 @@ and writes nothing (a dry run):
     fetch would read as price coverage; every kind is still counted in the run summary. An
     adapter with a vendor-adjusted series (Tiingo) gets ``check_prices``' vendor-divergence
     check from its archived payloads (``vendor_adjusted``).
+``index_reference``
+    For the indices of a history export's snapshots that have a calendar rule
+    (``index_calendar.RULES``): an ``index_calendar`` batch (``CALENDAR_SOURCE``, events from
+    the first snapshot year to the load year + ``horizon_years``, retirements of published
+    events that moved), and an ``index_changes`` batch (``CHANGES_SOURCE``): the public dated
+    changes confirmed against the export's snapshot transitions, keyed on the export's tokens
+    (``snapshot_source_code`` = the export's ``source_code``). A row identical to the latest
+    published version of its key (every column but ``known_at``) is not written again: an
+    identical rerun writes nothing. The confirmation counts (per index and year) go to the run
+    directory (``INDEX_COUNTS_FILE``); the step's line carries totals only.
 ``report``
     The newest piece of each step merged into one ``RunSummary`` with the store's coverage of
     one index (``store_coverage``) when the caller computed it, written as
@@ -83,6 +93,8 @@ from open_data_store.contracts.base import Contract
 from open_data_store.contracts.standard.market import (
     CORPORATE_ACTIONS,
     FETCH_LOG,
+    INDEX_CALENDAR,
+    INDEX_CHANGES,
     INDEX_SNAPSHOTS,
     INSTRUMENT_IDENTIFIERS,
     PRICES,
@@ -117,13 +129,23 @@ from open_data_store.writer.batch import write_batch
 from market_data.adapters.base import FETCH_KINDS, WHOLE_MARKET_SYMBOL, Adapter, FetchResult
 from market_data.archive import MemoryArchive, RawArchive
 from market_data.build import ROW_STATUSES, build_actions, build_fetch_log, build_prices
+from market_data.index_calendar import DEFAULT_HORIZON_YEARS, RULES, calendar_table
+from market_data.index_changes import (
+    DEFAULT_NAME_THRESHOLD,
+    changes_table,
+    confirm_changes,
+    read_public_changes,
+)
 from market_data.quality import check_prices, fetch_coverage, unusable_cash
 from market_data.reports import REASONS, RunSummary, kept_out_counts, summarize, write_report
 from market_data.resolve import mapping as _mapping
 from market_data.resolve.openfigi import figi_results, us_ticker_job
 
 __all__ = [
+    "CALENDAR_SOURCE",
+    "CHANGES_SOURCE",
     "DEFAULT_MIC",
+    "INDEX_COUNTS_FILE",
     "PRODUCER",
     "STEPS",
     "STEP_SCOPES",
@@ -139,6 +161,7 @@ __all__ = [
     "declarations",
     "declare",
     "fetch",
+    "index_reference",
     "landing_root",
     "load_history",
     "map_identifiers",
@@ -163,7 +186,10 @@ SUMMARY_FILE = "summary.json"
 OBSERVATIONS_FILE = "observations.parquet"
 SPANS_FILE = "spans.parquet"
 DECLARATION_FILE = "sources.parquet"  # a history load's declaration, for ``map``
-STEPS = ("load-history", "declare", "fetch", "map", "build", "report")
+INDEX_COUNTS_FILE = "index_changes_counts.parquet"  # index-reference's private counts
+CALENDAR_SOURCE = "index_rules"  # the rule-derived review calendar's source code
+CHANGES_SOURCE = "index_public"  # the confirmed public changes' source code
+STEPS = ("load-history", "declare", "fetch", "map", "build", "index-reference", "report")
 # A fetch step that archived nothing of its kind (a step-level reason, not a report one).
 FETCHES_NOT_RECORDED = "fetches_not_recorded"
 # The reasons a step is judged on (``report``: all of them).
@@ -173,6 +199,7 @@ STEP_SCOPES: Mapping[str, tuple[str, ...]] = {
     "fetch": ("failed_fetches",),  # plus FETCHES_NOT_RECORDED for its own kind
     "map": ("mapping_not_recorded", "unresolved_identifiers", "ambiguous_identifiers"),
     "build": ("fetch_logs_not_recorded", "failed_fetches", "unusable_cash_actions"),
+    "index-reference": (),
     "report": REASONS,
 }
 _RUN_STAMP = "%Y%m%dT%H%M%S%fZ"
@@ -787,6 +814,127 @@ def map_identifiers(
         "openfigi_jobs": asked,
     }
     return StepResult("map", summary, write, None, counts, run)
+
+
+# --- index-reference ----------------------------------------------------------------------------
+
+
+def _news(table: pa.Table, previous: pa.Table | None, contract: Contract) -> pa.Table:
+    """The rows of ``table`` that differ from the latest published version of their natural key
+    (every column but ``known_at``; none published: every row): an identical rerun writes none."""
+    if previous is None or not previous.num_rows or not table.num_rows:
+        return table
+    schema = contract.schema
+    prior = latest(previous.select(schema.names).cast(schema), contract.natural_key)
+    key = contract.natural_key
+    compared = [c for c in schema.names if c != "known_at"]
+    published = {tuple(r[c] for c in key): r for r in prior.to_pylist()}
+
+    def new(row: Mapping[str, Any]) -> bool:
+        old = published.get(tuple(row[c] for c in key))
+        return old is None or any(old[c] != row[c] for c in compared)
+
+    return table.filter(pa.array([new(r) for r in table.to_pylist()], pa.bool_()))
+
+
+def index_reference(
+    export_dir: Path | str,
+    public_changes: Sequence[Path],
+    *,
+    run_id: str,
+    started_at: datetime,
+    write: bool,
+    landing: Path | None = None,
+    reports: Path | str | None = None,
+    salt: bytes,
+    horizon_years: int = DEFAULT_HORIZON_YEARS,
+    previous_calendar: pa.Table | None = None,
+    previous_changes: pa.Table | None = None,
+    load_time: datetime | None = None,
+    published: Mapping[str, SourceInfo] | None = None,
+    name_threshold: float = DEFAULT_NAME_THRESHOLD,
+) -> StepResult:
+    """The review calendar and the confirmed dated changes of a history export's indices (see
+    the module docstring). ``public_changes``: CSV files (``index_changes.read_public_changes``).
+    ``salt``: the export's token salt (``load-history``'s). ``previous_calendar`` /
+    ``previous_changes``: the published ``index_calendar`` / ``index_changes`` rows (none: every
+    row is new, and no event is retired). ``published``: the store's declarations."""
+    from market_data.adapters.file import FileHistory
+
+    if write and (landing is None or reports is None):
+        raise ValueError("index-reference --write needs a landing root and a reports directory")
+    if not public_changes:
+        raise ValueError("index-reference needs at least one public changes file")
+    if isinstance(horizon_years, bool) or not isinstance(horizon_years, int) or horizon_years < 0:
+        raise ValueError("horizon_years must be a non-negative int")
+    load = (load_time or datetime.now(UTC)).astimezone(UTC)
+    history = FileHistory(export_dir, salt=salt)
+    snapshots = history.labelled("index_snapshots")
+    if snapshots is None:
+        snapshots = pa.table(
+            {"index": pa.array([], pa.string()), "date": pa.array([], pa.date32()),
+             "member_id": pa.array([], pa.string())}
+        )  # fmt: skip
+    securities = history.labelled("securities")
+    assert securities is not None  # a required file
+    if "last_ticker" not in securities.column_names:
+        securities = securities.append_column(
+            "last_ticker", pa.nulls(securities.num_rows, pa.string())
+        )
+    found = set(pc.unique(snapshots["index"]).to_pylist())
+    ruled = sorted(found & set(RULES))
+    calendar = INDEX_CALENDAR.schema.empty_table()
+    if ruled:
+        first = pc.min(snapshots["date"]).as_py()
+        calendar = calendar_table(
+            source_code=CALENDAR_SOURCE,
+            start=date(first.year, 1, 1),
+            end_year=load.year + horizon_years,
+            load_time=load,
+            previous=previous_calendar,
+        )
+        calendar = calendar.filter(pc.is_in(calendar["index_code"], pa.array(ruled)))
+    calendar = _news(calendar, previous_calendar, INDEX_CALENDAR)
+
+    public = pa.concat_tables([read_public_changes(Path(p)) for p in public_changes])
+    confirmed = confirm_changes(
+        public, snapshots, securities, today=load.date(), name_threshold=name_threshold
+    )
+    changes = changes_table(
+        confirmed.confirmed,
+        source_code=CHANGES_SOURCE,
+        snapshot_source_code=history.source_code,
+        salt=salt,
+        load_time=load,
+    )
+    changes = _news(changes, previous_changes, INDEX_CHANGES)
+
+    written = None
+    run = None
+    if write:
+        assert landing is not None and reports is not None
+        run = _run_dir(reports, run_id)
+        pq.write_table(confirmed.counts, run / INDEX_COUNTS_FILE)
+        written = _write(
+            ((INDEX_CALENDAR, calendar), (INDEX_CHANGES, changes)),
+            landing=landing,
+            run_id=run_id,
+            declared=declarations(),
+            published=published or {},
+            known_at=load,
+        )
+    summary = summarize_safely(run_id, started_at=started_at, written=written)
+    totals = {c: sum(confirmed.counts[c].to_pylist()) for c in ("confirmed", "public_unconfirmed")}
+    counts = {
+        "indices": len(ruled),
+        "unruled_indices": len(found) - len(ruled),
+        "calendar": calendar.num_rows,
+        "changes": changes.num_rows,
+        "public_rows": public.num_rows,
+        **totals,
+        "transitions_unconfirmed": sum(confirmed.counts["transitions_unconfirmed"].to_pylist()),
+    }
+    return StepResult("index-reference", summary, write, None, counts, run)
 
 
 def mapped_symbols(identifiers: pa.Table, source_code: str) -> list[str]:

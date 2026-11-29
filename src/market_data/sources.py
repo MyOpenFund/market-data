@@ -56,4 +56,19 @@ def sources() -> list[SourceInfo]:
             redistribution=True,
             public_display=True,
         ),
+        # ``index-reference``: the rule-derived review calendar and the confirmed public changes
+        SourceInfo(
+            code="index_rules",
+            licence="public index methodology",
+            terms_url="",
+            attribution="",
+            origin="operator",
+        ),
+        SourceInfo(
+            code="index_public",
+            licence="CC BY-SA 4.0, Wikipedia contributors; index provider notices",
+            terms_url="https://creativecommons.org/licenses/by-sa/4.0/",
+            attribution="Wikipedia contributors; index provider notices",
+            origin="operator",
+        ),
     ]

@@ -298,3 +298,99 @@ def test_history_then_massive_twice_then_a_restated_load(world, capsys):
     assert open_windows(cfg) == windows
     assert run("report", "--index", "IDX1") == EXIT_ERROR  # two sources: --precedence needed
     assert "pass --precedence" in capsys.readouterr().err
+
+
+# --- the review calendar and dated changes through the store ------------------------------------
+
+# member -> (name, composite FIGI); every one invented. SPX: AAA throughout; BBB enters by a
+# dated public change (2020-02-10); CCC enters at the March 2020 review (effective 2020-03-23),
+# no public row: the calendar dates it.
+CAL_MEMBERS = {
+    "AAA UN Equity": ("Alpha Widgets Inc", "BBG000SYNC01"),
+    "BBB UN Equity": ("Beta Widgets Corp", "BBG000SYNC02"),
+    "CCC UN Equity": ("Gamma Widgets Inc", "BBG000SYNC03"),
+}
+CAL_SNAPSHOTS = {
+    date(2020, 1, 31): ("AAA UN Equity",),
+    date(2020, 2, 28): ("AAA UN Equity", "BBB UN Equity"),
+    date(2020, 3, 31): ("AAA UN Equity", "BBB UN Equity", "CCC UN Equity"),
+}
+
+
+@pytest.fixture
+def calendar_world(tmp_path, monkeypatch):
+    from market_data.index_changes import PUBLIC_CHANGES_COLUMNS
+
+    paths = {k: tmp_path / k for k in ("reports", "store", "export")}
+    cfg = StoreConfig(data_root=paths["store"], catalog=str(tmp_path / "meta.ducklake"))
+    for c in (*MARKET_CONTRACTS, SOURCES):
+        approve_contract(cfg, c, "test")
+    for name, value in (
+        ("MOF_MARKET_REPORTS", paths["reports"]),
+        ("OPEN_DATA_STORE_DATA_ROOT", paths["store"]),
+        ("OPEN_DATA_STORE_CATALOG", cfg.catalog),
+        ("MOF_MARKET_TOKEN_SALT", SALT),
+        ("MOF_MARKET_ADAPTERS", ""),
+    ):
+        monkeypatch.setenv(name, str(value))
+    for var in ("MOF_MARKET_ARCHIVE", "MOF_MARKET_MANUAL_MAPPING"):
+        monkeypatch.delenv(var, raising=False)
+    export = paths["export"]
+    export.mkdir()
+    manifest = {
+        "export_time": "2020-04-02T18:00:00+00:00",
+        "adjustment": "none",
+        "dates_timezone": "exchange",
+        "dividends": "gross",
+        "source_description": "synthetic calendar export",
+        "source_code": HISTORY,
+        "licence": "synthetic broker terms (fake data)",
+    }
+    (export / "manifest.json").write_text(json.dumps(manifest))
+    with (export / "securities.csv").open("w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["member_id", "name", "composite_figi", "exchange_code", "last_ticker"])
+        for member, (name, figi) in CAL_MEMBERS.items():
+            w.writerow([member, name, figi, "UN", member.split()[0]])
+    with (export / "index_snapshots.csv").open("w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["date", "index", "member_id", "weight"])
+        for day, members in CAL_SNAPSHOTS.items():
+            for member in members:
+                w.writerow([day.isoformat(), "SPX", member, ""])
+    public = tmp_path / "public_changes.csv"
+    with public.open("w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(PUBLIC_CHANGES_COLUMNS)
+        w.writerow(["SPX", "add", "BBB", "Beta Widgets Corp", "2020-02-10", "", "", "w"])
+    return paths, cfg, public
+
+
+def test_end_to_end_calendar_membership(calendar_world):
+    paths, cfg, public = calendar_world
+    assert run("load-history", "--dir", str(paths["export"]), "--write") == EXIT_OK
+    assert run("map", "--write", "--no-existing") in (EXIT_OK, EXIT_DEGRADED)
+    argv = ("index-reference", "--export", str(paths["export"]), "--public-changes", str(public))
+    assert run(*argv, "--write") == EXIT_OK
+    assert publish(cfg) > 0
+
+    as_of = datetime.now(UTC)
+    with Store.open(cfg) as store:
+        m = load_market_inputs(store, as_of=as_of)
+    assert m.calendar.num_rows and m.changes.num_rows == 1
+
+    def starts(**shift) -> list[date]:
+        iv = membership_intervals(
+            m.snapshots, m.identifiers, index_code="SPX", as_of=as_of, **shift
+        )
+        return sorted(iv["valid_from"].to_pylist())
+
+    strict = starts()
+    assert strict == [date(2020, 1, 31), date(2020, 2, 28), date(2020, 3, 31)]
+    shifted = starts(calendar=m.calendar, changes=m.changes)
+    # BBB at its confirmed change, CCC at the review's effective date
+    assert shifted == [date(2020, 1, 31), date(2020, 2, 10), date(2020, 3, 23)]
+
+    # the same inputs again: nothing new
+    assert run(*argv, "--write") == EXIT_OK
+    assert publish(cfg) == 0
