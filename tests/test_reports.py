@@ -4,13 +4,21 @@ from datetime import UTC, date, datetime
 
 import pyarrow as pa
 import pytest
-from open_data_store.contracts.standard.market import FETCH_LOG, INSTRUMENT_IDENTIFIERS
+from open_data_store.contracts.standard.market import (
+    FETCH_LOG,
+    INDEX_CALENDAR,
+    INDEX_SNAPSHOTS,
+    INSTRUMENT_IDENTIFIERS,
+    PRICES,
+)
 from open_data_store.market.coverage import (
     COVERAGE_PER_MEMBER_SCHEMA,
     COVERAGE_PER_SESSION_SCHEMA,
     CoverageResult,
 )
+from open_data_store.market.store import MarketInputs
 
+from market_data import pipeline
 from market_data.adapters.base import FetchResult
 from market_data.adapters.file import Ignored, LoadReport
 from market_data.build import BuildResult
@@ -516,3 +524,121 @@ def test_unusable_cash_actions_degrade():
     assert clean(kept_out=kept).reasons == ("unusable_cash_actions",)
     assert clean(unusable_cash={SRC: {}}).outcome == "ok"
     assert clean(unusable_cash={SRC: {"something_new": 1}}).unusable_cash == {SRC: {OTHER: 1}}
+
+
+# --- store_coverage: membership dates ------------------------------------------------------------
+
+
+def test_store_coverage_reference_mode(monkeypatch):
+    known = datetime(2020, 4, 1, tzinfo=UTC)
+    members = {
+        date(2020, 2, 28): ("AAA", "BBB"),
+        date(2020, 3, 31): ("AAA", "CCC"),
+    }
+    snapshots = pa.Table.from_pylist(
+        [
+            dict(
+                index_code="IDX1",
+                source_symbol=sym,
+                snapshot_size=2,
+                weight=None,
+                is_member=True,
+                known_at_basis="snapshot_date",
+                valid_date=day,
+                known_at=known,
+                known_at_kind="published",
+                source_code="srcx",
+                source_doc_id=None,
+            )
+            for day, syms in members.items()
+            for sym in syms
+        ],
+        schema=INDEX_SNAPSHOTS.schema,
+    )
+    ids = {"AAA": "mof:" + "1" * 32, "BBB": "mof:" + "2" * 32, "CCC": "mof:" + "3" * 32}
+    identifiers = pa.Table.from_pylist(
+        [
+            dict(
+                instrument_id=i,
+                id_scheme="source_symbol",
+                id_value=f"srcx:{sym}",
+                valid_to=None,
+                link_reason=None,
+                known_at_basis="load_time",
+                valid_date=date(1990, 1, 1),
+                known_at=datetime(2020, 1, 1, tzinfo=UTC),
+                known_at_kind="published",
+                source_code="mapper",
+                source_doc_id=None,
+            )
+            for sym, i in ids.items()
+        ],
+        schema=INSTRUMENT_IDENTIFIERS.schema,
+    )
+    calendar = pa.Table.from_pylist(
+        [
+            dict(
+                index_code="IDX1",
+                event_type="review",
+                last_old_session=date(2020, 3, 20),
+                announce_date=None,
+                status="rule",
+                reference=None,
+                is_active=True,
+                known_at_basis="load_time",
+                valid_date=date(2020, 3, 23),
+                known_at=known,
+                known_at_kind="published",
+                source_code="calsrc",
+                source_doc_id=None,
+            )
+        ],
+        schema=INDEX_CALENDAR.schema,
+    )
+    inputs = MarketInputs(
+        prices=PRICES.schema.empty_table(),
+        actions=pa.table({}),
+        snapshots=snapshots,
+        identifiers=identifiers,
+        fetch_log=FETCH_LOG.schema.empty_table(),
+        calendar=calendar,
+    )
+    captured: dict[str, pa.Table] = {}
+
+    def fake_coverage(intervals, *args, unresolved, **kw):
+        captured["intervals"] = intervals
+        return CoverageResult(
+            COVERAGE_PER_MEMBER_SCHEMA.empty_table(),
+            COVERAGE_PER_SESSION_SCHEMA.empty_table(),
+            passed=True,
+        )
+
+    monkeypatch.setattr(pipeline, "load_market_inputs", lambda *a, **k: inputs)
+    monkeypatch.setattr(pipeline, "coverage", fake_coverage)
+    real_unresolved = pipeline.unresolved_members
+    reached: list[pa.Table | None] = []
+
+    def spy_unresolved(*args, **kw):
+        reached.append(kw.get("calendar"))
+        return real_unresolved(*args, **kw)
+
+    monkeypatch.setattr(pipeline, "unresolved_members", spy_unresolved)
+
+    def entry(mode: str) -> date:
+        pipeline.store_coverage(
+            None,
+            index_code="IDX1",
+            as_of=datetime(2020, 4, 10, 23, tzinfo=UTC),
+            allowed_restricted=(),
+            membership_dates=mode,
+        )
+        rows = captured["intervals"].to_pylist()
+        return next(r["valid_from"] for r in rows if r["instrument_id"] == ids["CCC"])
+
+    # the entry counts from the review's effective date, not from the snapshot that shows it
+    assert entry("snapshot") == date(2020, 3, 31)
+    assert reached == [None]
+    assert entry("reference") == date(2020, 3, 23)
+    assert reached[1] is calendar  # the calendar reaches unresolved_members too
+    with pytest.raises(ValueError, match="membership_dates"):
+        entry("other")

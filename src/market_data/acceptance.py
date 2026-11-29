@@ -27,6 +27,14 @@ comparison on fewer than ``min_sessions`` common sessions does not pass.
       company's weight is split equally across its member lines), every member bought at its
       total-return level of that date. Membership is the intervals' as of that date: nothing
       later is looked at.
+    - ``rebalance="calendar"`` (``calendar``: the parent index's ``INDEX_CALENDAR`` rows; the
+      index code is the intervals' ``index_code``): the rebalance dates are the first session,
+      then the ``last_old_session`` of each active ``review`` and ``rebalance`` row of that index
+      that falls on a session. A rebalance on such a date t buys the post-review composition,
+      the members of session t + 1, at the levels of t (the close before the change takes
+      effect); the first session buys its own members, unless it is itself an event date (then
+      those of session 2). An event on the last session has no next
+      session: that rebalance is skipped. Every other rule below is unchanged.
     - Between rebalances, holdings drift with each one's total-return level (buy and hold). A
       member added between rebalances waits for the next rebalance.
     - A holding that leaves the index between rebalances (the first session not covered by its
@@ -132,6 +140,7 @@ __all__ = [
 
 DAYS_PER_YEAR = 365.25
 QUARTER_MONTHS = (1, 4, 7, 10)
+CALENDAR_EVENTS = ("review", "rebalance")
 INDEX_SCHEMA = pa.schema([("session_date", pa.date32()), ("level", pa.float64())])
 REBALANCES_SCHEMA = pa.schema(
     [
@@ -144,12 +153,12 @@ REBALANCES_SCHEMA = pa.schema(
         ("max_carry_sessions", pa.int64()),
     ]
 )
-REBALANCES = ("monthly", "quarterly")
+REBALANCES = ("monthly", "quarterly", "calendar")
 EXIT_PROCEEDS = ("cash", "pro_rata")
 ON_MISSING = ("skip", "raise")
 MAX_LISTED = 5
 
-Rebalance = Literal["monthly", "quarterly"]
+Rebalance = Literal["monthly", "quarterly", "calendar"]
 ExitProceeds = Literal["cash", "pro_rata"]
 OnMissing = Literal["skip", "raise"]
 
@@ -243,12 +252,45 @@ def _months(rebalance: Rebalance, rebalance_months: Sequence[int] | None) -> tup
     return tuple(sorted(months))
 
 
+def _calendar_events(calendar: pa.Table, index_code: str) -> set[date]:
+    """The ``last_old_session`` of each active review and rebalance row of ``index_code``."""
+    _require_columns(
+        calendar, "calendar", ["index_code", "event_type", "last_old_session", "is_active"]
+    )
+    _require_date(calendar, "last_old_session", "calendar")
+    cols = calendar.select(["index_code", "event_type", "last_old_session", "is_active"])
+    out: set[date] = set()
+    for code, kind, last_old, active in zip(
+        *(cols.column(n).to_pylist() for n in cols.column_names), strict=True
+    ):
+        if code == index_code and kind in CALENDAR_EVENTS and active and last_old is not None:
+            out.add(last_old)
+    return out
+
+
 def rebalance_dates(
-    sessions: pa.Table, rebalance: Rebalance, *, rebalance_months: Sequence[int] | None = None
+    sessions: pa.Table,
+    rebalance: Rebalance,
+    *,
+    rebalance_months: Sequence[int] | None = None,
+    calendar: pa.Table | None = None,
+    index_code: str | None = None,
 ) -> list[date]:
     """The rebalance dates of ``sessions``: its first session, then the first session of each
     month (``"monthly"``) or of each period starting in one of ``rebalance_months``
-    (``"quarterly"``, default ``QUARTER_MONTHS``)."""
+    (``"quarterly"``, default ``QUARTER_MONTHS``), or the ``last_old_session`` of each active
+    review and rebalance row of ``index_code`` in ``calendar`` that falls on a session
+    (``"calendar"``; ``calendar`` and ``index_code`` are required there, refused otherwise)."""
+    if rebalance == "calendar":
+        if calendar is None or index_code is None:
+            raise ValueError("rebalance='calendar' needs calendar and index_code")
+        if rebalance_months is not None:
+            raise ValueError("rebalance_months applies to rebalance='quarterly' only")
+        days = _session_dates(sessions)
+        events = _calendar_events(calendar, index_code)
+        return [d for i, d in enumerate(days) if i == 0 or d in events]
+    if calendar is not None or index_code is not None:
+        raise ValueError("calendar and index_code apply to rebalance='calendar' only")
     months = _months(rebalance, rebalance_months)
     out: list[date] = []
     seen: set[tuple[int, int]] = set()
@@ -398,13 +440,35 @@ def equal_weight_index(
     annual_fee: float = 0.0,
     max_stale_sessions: int | None = None,
     rebalance_months: Sequence[int] | None = None,
+    calendar: pa.Table | None = None,
 ) -> IndexResult:
     """Equal-weight index level per session of ``sessions``, based 1.0 on the first session, and
     what each rebalance could not buy. See the module docstring for the rules."""
     _check_options(exit_proceeds, on_missing, annual_fee, max_stale_sessions)
     instruments = _check_intervals(intervals)
     days = _session_dates(sessions)
-    rebalances = set(rebalance_dates(sessions, rebalance, rebalance_months=rebalance_months))
+    events: set[date] = set()
+    if rebalance == "calendar":
+        if calendar is None:
+            raise ValueError("rebalance='calendar' needs calendar")
+        codes = (
+            set(intervals.column("index_code").drop_null().to_pylist())
+            if "index_code" in intervals.column_names
+            else set()
+        )
+        if len(codes) != 1:
+            raise ValueError("rebalance='calendar' needs intervals of one index_code")
+        (code,) = codes
+        if rebalance_months is not None:
+            raise ValueError("rebalance_months applies to rebalance='quarterly' only")
+        events = _calendar_events(calendar, code)
+        rebalances = set(rebalance_dates(sessions, rebalance, calendar=calendar, index_code=code))
+    else:
+        rebalances = set(
+            rebalance_dates(
+                sessions, rebalance, rebalance_months=rebalance_months, calendar=calendar
+            )
+        )
     company = _companies(instruments, company_groups)
     levels, source = _level_matrix(tr, instruments, days)
     member = _membership_matrix(intervals, instruments, days)
@@ -421,15 +485,19 @@ def equal_weight_index(
             shares *= factor
             cash *= factor
         value = cash + float(np.sum(shares[held] * level[held]))
-        if day in rebalances:
+        # a calendar event on session t buys the post-review members, those of session t + 1;
+        # with no next session there is nothing to buy: the rebalance is skipped
+        bought_row = t + 1 if day in events else t
+        if day in rebalances and bought_row < len(days):
+            wanted = member[bought_row]
             known = ~np.isnan(level)
             age = t - source[t]
             if max_stale_sessions is None:
                 stale = np.zeros(len(instruments), dtype=bool)
             else:
-                stale = member[t] & known & (age > max_stale_sessions)
-            buyable = member[t] & known & ~stale
-            skipped = member[t] & ~buyable
+                stale = wanted & known & (age > max_stale_sessions)
+            buyable = wanted & known & ~stale
+            skipped = wanted & ~buyable
             if skipped.any() and on_missing == "raise":
                 listed = [instruments[j] for j in np.flatnonzero(skipped)[:MAX_LISTED]]
                 raise ValueError(
@@ -441,7 +509,7 @@ def equal_weight_index(
             log.append(
                 (
                     day,
-                    int(member[t].sum()),
+                    int(wanted.sum()),
                     int(buyable.sum()),
                     int(skipped.sum()),
                     int(stale.sum()),
