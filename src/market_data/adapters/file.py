@@ -849,9 +849,12 @@ def _read_manifest(
     problems = []
     ignored.manifest_keys = sorted(set(raw) - {*_MANIFEST_REQUIRED, *_MANIFEST_OPTIONAL})
     values: dict[str, str] = {}
+    native: dict[str, bool] = {}  # manifest.json's own booleans for the licence flags
     for key in (*_MANIFEST_REQUIRED, *_MANIFEST_OPTIONAL):
         v = raw.get(key)
-        if v is not None and not isinstance(v, str):
+        if key in _FLAGS and isinstance(v, bool):
+            native[key] = v
+        elif v is not None and not isinstance(v, str):
             problems.append(f"{path.name}: {key} must be text")
         elif v is not None and v.strip():
             values[key] = v.strip()
@@ -893,7 +896,7 @@ def _read_manifest(
     flags: dict[str, bool | None] = {}
     for key in _FLAGS:
         try:
-            flags[key] = parse_flag(values.get(key))
+            flags[key] = parse_flag(native.get(key, values.get(key)))
         except ValueError:
             problems.append(
                 f"{path.name}: {key} must be {_FLAG_WORDS} (or empty), not {values[key]!r}"
