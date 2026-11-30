@@ -7,7 +7,15 @@ def _by_code():
 
 def test_shipped_declarations():
     declared = _by_code()
-    assert set(declared) == {"massive", "tiingo", "openfigi", "sec", "manual"}
+    assert set(declared) == {
+        "massive",
+        "tiingo",
+        "openfigi",
+        "sec",
+        "manual",
+        "index_rules",
+        "index_public",
+    }
     for code in ("massive", "tiingo"):
         s = declared[code]
         assert (s.redistribution, s.public_display, s.ml_training) == (False, False, False)
@@ -24,3 +32,12 @@ def test_shipped_declarations():
 
 def test_no_private_history_declared():
     assert "private_history" not in _by_code()
+
+
+def test_index_reference_declarations():
+    declared = _by_code()
+    rules, public = declared["index_rules"], declared["index_public"]
+    assert rules.licence == "public index methodology"
+    assert public.licence == "CC BY-SA 4.0, Wikipedia contributors; index provider notices"
+    assert "Wikipedia contributors" in public.attribution
+    assert rules.origin == public.origin == "operator"

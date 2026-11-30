@@ -1239,6 +1239,13 @@ class FileHistory:
         assert declaration is not None
         return declaration
 
+    def labelled(self, name: str) -> pa.Table | None:
+        """The export's table ``name`` (``securities``, ``index_snapshots``...) as read and
+        checked, labels included: private, never published or logged. None when the export has
+        no such file. Loads the export; raises ``HistoryFileError`` if invalid."""
+        self._load()
+        return self._raw.get(name)
+
     @property
     def source_code(self) -> str:
         """The code every row of this export carries (the manifest's ``source_code``)."""

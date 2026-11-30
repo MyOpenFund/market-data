@@ -98,6 +98,202 @@ def test_rebalance_dates_refuse_an_unknown_frequency():
         rebalance_dates(_sessions("2024-01-02"), "weekly")  # type: ignore[arg-type]
 
 
+CAL_KNOWN_AT = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+def _calendar(*last_old: str, index_code: str = "synthetic", kind: str = "review") -> pa.Table:
+    n = len(last_old)
+    return pa.table(
+        {
+            "index_code": pa.array([index_code] * n, pa.string()),
+            "event_type": pa.array([kind] * n, pa.string()),
+            "last_old_session": pa.array([D(d) for d in last_old], pa.date32()),
+            "is_active": pa.array([True] * n, pa.bool_()),
+            "valid_date": pa.array([D(d) + timedelta(days=3) for d in last_old], pa.date32()),
+            "source_code": pa.array(["rules"] * n, pa.string()),
+            "known_at": pa.array([CAL_KNOWN_AT] * n, pa.timestamp("us", tz="UTC")),
+        }
+    )
+
+
+def test_calendar_rebalance_dates():
+    march = calendar_sessions("XNYS", D("2020-03-02"), D("2020-03-31"))
+    got = rebalance_dates(
+        march, "calendar", calendar=_calendar("2020-03-20"), index_code="synthetic"
+    )
+    assert got == [D("2020-03-02"), D("2020-03-20")]
+    other = _calendar("2020-03-20", index_code="other")
+    with pytest.raises(ValueError, match="no active review or rebalance event of 'synthetic'"):
+        rebalance_dates(march, "calendar", calendar=other, index_code="synthetic")
+    outside = _calendar("2020-04-17")  # active, of the index, but after the last session
+    with pytest.raises(ValueError, match="no active"):
+        rebalance_dates(march, "calendar", calendar=outside, index_code="synthetic")
+
+
+def test_calendar_mode_requires_calendar():
+    days = _sessions("2020-03-02", "2020-03-03")
+    with pytest.raises(ValueError, match="calendar"):
+        rebalance_dates(days, "calendar")
+    with pytest.raises(ValueError, match="calendar"):
+        rebalance_dates(days, "calendar", calendar=_calendar("2020-03-02"))
+    with pytest.raises(ValueError, match="calendar"):
+        rebalance_dates(days, "monthly", calendar=_calendar("2020-03-02"), index_code="synthetic")
+    with pytest.raises(ValueError, match="calendar"):
+        equal_weight_index(BOTH, DRIFT_TR, DRIFT_SESSIONS, rebalance="calendar")
+
+
+CAL_DAYS = ("2020-03-18", "2020-03-19", "2020-03-20", "2020-03-23", "2020-03-24")
+CAL_SESSIONS = _sessions(*CAL_DAYS)
+CAL_TR = _tr(
+    {
+        "mof:a": dict(zip(CAL_DAYS, [1.0, 1.0, 1.0, 2.0, 2.0], strict=True)),
+        "mof:leaver": dict(zip(CAL_DAYS, [1.0, 1.0, 1.0, 5.0, 5.0], strict=True)),
+        "mof:joiner": dict(zip(CAL_DAYS, [1.0, 1.0, 1.0, 1.0, 3.0], strict=True)),
+    }
+)
+CAL_INTERVALS = _intervals(
+    [
+        ("mof:a", "2020-01-01", None),
+        ("mof:leaver", "2020-01-01", "2020-03-23"),
+        ("mof:joiner", "2020-03-23", None),
+    ]
+)
+
+
+def test_calendar_rebalance_buys_post_review_members():
+    index = equal_weight_index(
+        CAL_INTERVALS,
+        CAL_TR,
+        CAL_SESSIONS,
+        rebalance="calendar",
+        calendar=_calendar("2020-03-20"),
+    )
+    assert index.rebalances.column("rebalance_date").to_pylist() == [
+        D("2020-03-18"),
+        D("2020-03-20"),
+    ]
+    assert index.rebalances.column("members").to_pylist() == [2, 2]
+    # the joiner is bought at the close of the 20th, the leaver is not: a and the joiner hold
+    # half each; on the 23rd a doubles (1.5), on the 24th the joiner triples (2.5)
+    assert list(_levels(index).values()) == pytest.approx([1.0, 1.0, 1.0, 1.5, 2.5])
+
+
+def _cal_index(calendar: pa.Table, **kw) -> IndexResult:
+    return equal_weight_index(
+        CAL_INTERVALS, CAL_TR, CAL_SESSIONS, rebalance="calendar", calendar=calendar, **kw
+    )
+
+
+def test_first_session_event_buys_post_review_members():
+    # the first session is an event date: it buys the members of session 2, not its own
+    tr = _tr(
+        {
+            "mof:a": {"2020-03-20": 1.0, "2020-03-23": 2.0},
+            "mof:leaver": {"2020-03-20": 1.0, "2020-03-23": 5.0},
+            "mof:joiner": {"2020-03-20": 1.0, "2020-03-23": 3.0},
+        }
+    )
+    two = _sessions("2020-03-20", "2020-03-23")
+    index = equal_weight_index(
+        CAL_INTERVALS, tr, two, rebalance="calendar", calendar=_calendar("2020-03-20")
+    )
+    assert index.rebalances.column("members").to_pylist() == [2]
+    assert list(_levels(index).values()) == pytest.approx([1.0, 2.5])  # a and joiner, half each
+
+
+def test_single_session_event_table_is_skipped():
+    index = equal_weight_index(
+        CAL_INTERVALS,
+        CAL_TR,
+        _sessions("2020-03-20"),
+        rebalance="calendar",
+        calendar=_calendar("2020-03-20"),
+    )
+    assert list(_levels(index).values()) == [1.0]
+    assert index.rebalances.num_rows == 0
+    assert index.skipped == 0
+
+
+def test_equal_weight_calendar_mode_refuses_rebalance_months():
+    with pytest.raises(ValueError, match="rebalance_months"):
+        _cal_index(_calendar("2020-03-20"), rebalance_months=[1, 4])
+
+
+def test_inactive_calendar_row_is_ignored_and_rebalance_row_is_used():
+    inactive = _calendar("2020-03-20", "2020-03-21")  # the Saturday row keeps an active event
+    inactive = inactive.set_column(3, "is_active", pa.array([False, True], pa.bool_()))
+    assert _cal_index(inactive).rebalances.column("rebalance_date").to_pylist() == [D("2020-03-18")]
+    with pytest.raises(ValueError, match="no active"):
+        _cal_index(inactive.slice(0, 1))
+    kind = _calendar("2020-03-20", kind="rebalance")
+    assert _cal_index(kind).rebalances.column("rebalance_date").to_pylist() == [
+        D("2020-03-18"),
+        D("2020-03-20"),
+    ]
+
+
+def test_retired_calendar_date_never_rebalances():
+    published = _calendar("2020-03-20", "2020-03-21")
+    retired = published.slice(0, 1).set_column(3, "is_active", pa.array([False], pa.bool_()))
+    retired = retired.set_column(
+        retired.schema.get_field_index("known_at"),
+        "known_at",
+        pa.array([datetime(2026, 2, 1, tzinfo=UTC)], pa.timestamp("us", tz="UTC")),
+    )
+    vintages = pa.concat_tables([published, retired])
+    assert _cal_index(vintages).rebalances.column("rebalance_date").to_pylist() == [D("2020-03-18")]
+    # the earlier vintage alone still rebalances on the 20th
+    assert _cal_index(published).rebalances.column("rebalance_date").to_pylist() == [
+        D("2020-03-18"),
+        D("2020-03-20"),
+    ]
+
+
+def test_calendar_without_latest_read_columns_refused():
+    with pytest.raises(ValueError, match="known_at"):
+        _cal_index(_calendar("2020-03-20").drop_columns(["known_at"]))
+
+
+def test_survivors_only_delta_forwards_the_calendar():
+    result = survivors_only_delta(
+        CAL_INTERVALS,
+        CAL_TR,
+        CAL_SESSIONS,
+        as_of=D("2020-03-24"),
+        rebalance="calendar",
+        calendar=_calendar("2020-03-20"),
+    )
+    assert result.full.rebalances.column("rebalance_date").to_pylist() == [
+        D("2020-03-18"),
+        D("2020-03-20"),
+    ]
+    assert result.survivors.rebalances.column("rebalance_date").to_pylist() == [
+        D("2020-03-18"),
+        D("2020-03-20"),
+    ]
+    assert list(_levels(result.full).values()) == pytest.approx([1.0, 1.0, 1.0, 1.5, 2.5])
+    with pytest.raises(ValueError, match="calendar"):
+        survivors_only_delta(
+            CAL_INTERVALS, CAL_TR, CAL_SESSIONS, as_of=D("2020-03-24"), rebalance="calendar"
+        )
+
+
+def test_event_date_that_is_not_a_session_gives_no_rebalance():
+    saturday = _calendar("2020-03-21")
+    assert _cal_index(saturday).rebalances.column("rebalance_date").to_pylist() == [D("2020-03-18")]
+
+
+def test_last_event_without_next_session_is_skipped():
+    index = equal_weight_index(
+        CAL_INTERVALS,
+        CAL_TR,
+        CAL_SESSIONS,
+        rebalance="calendar",
+        calendar=_calendar("2020-03-24"),
+    )
+    assert index.rebalances.column("rebalance_date").to_pylist() == [D("2020-03-18")]
+
+
 # --- equal-weight index -------------------------------------------------------------------------
 
 DRIFT_SESSIONS = _sessions(
