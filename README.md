@@ -23,14 +23,13 @@ backtest universe for look-ahead and survivorship bias.
 
 ## Install
 
-Not on PyPI yet. Install from the repository (Python 3.11 or later):
+From PyPI (Python 3.11 or later):
 
 ```
-pip install "myopenfund-market-data @ git+https://github.com/MyOpenFund/market-data"
+pip install myopenfund-market-data
 ```
 
-This pulls `myopenfund-open-data-store[writer,recipes]`, pinned to a commit until its 0.2.0 is on
-PyPI.
+This pulls `myopenfund-open-data-store[writer,recipes]` 0.4.x.
 
 ## Try it: prices in a notebook (`none` profile)
 
