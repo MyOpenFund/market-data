@@ -18,7 +18,9 @@ Commands:
   already published (no reload). Without ``--write`` it lists what it would land.
 - ``fetch --source massive|tiingo [--kind K] [--date D | --from D --to D] [--symbols ...]``.
 - ``map [--observations PARQUET ...] [--spans PARQUET ...] [--existing PARQUET | --no-existing]
-  [--openfigi]``: defaults to the newest history load's observations and spans, plus the
+  [--openfigi] [--listings]``: ``--listings`` asks OpenFIGI, once per instrument without one, the
+  exchange of its composite FIGI and adds its exchange-qualified ticker (``resolve.listings``).
+  Defaults to the newest history load's observations and spans, plus the
   archived symbols and prices of every allowed adapter; ``--no-existing`` is required for a
   first mapping (no published identifiers), so ids are never re-minted by accident.
 - ``build --source massive|tiingo [--identifiers PARQUET] [--all-symbols]``: limited to the
@@ -351,7 +353,7 @@ def _map(args: argparse.Namespace, run_id: str, started: datetime) -> pipeline.S
             finally:
                 _close(adapter)
     client = None
-    if args.openfigi:
+    if args.openfigi or args.listings:
         from market_data.resolve.openfigi import OpenFigiClient
 
         client = OpenFigiClient.from_env()
@@ -365,7 +367,8 @@ def _map(args: argparse.Namespace, run_id: str, started: datetime) -> pipeline.S
             spans=spans,
             existing=existing,
             manual=load_manual_mapping(),
-            figi_client=client,
+            figi_client=client if args.openfigi else None,
+            listings_client=client if args.listings else None,
             run_id=run_id,
             started_at=started,
             write=args.write,
@@ -612,6 +615,11 @@ def _parser() -> argparse.ArgumentParser:
     group.add_argument("--existing", type=Path)
     group.add_argument("--no-existing", action="store_true")
     p.add_argument("--openfigi", action="store_true")
+    p.add_argument(
+        "--listings",
+        action="store_true",
+        help="exchange-qualified tickers from OpenFIGI (one job per new instrument)",
+    )
 
     p = sub.add_parser("build", parents=[common, landing], help="build batches from the archive")
     p.add_argument("--source", required=True, choices=PROVIDER_SOURCES)
