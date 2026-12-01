@@ -92,9 +92,12 @@ Rules
       would erase the dated end a later run's cap reads). Labels left out
       (``composite_not_mapped``, ``outside_windows``, ``several_windows``,
       ``answer_not_applied``) are counted in ``MappingResult.labels_left_out``; labels of an
-      unmapped series are not (the series is reported). A manually mapped series gets none
-      of its observed labels (``manual_override``): the review overrides what the source
-      says. An observation without a date takes its instrument's window start.
+      unmapped series are not (the series is reported). A manually mapped series gets its
+      observed labels only on the instrument its own observed composite names, when the review
+      maps the series to that instrument (a reviewed venue cut of one company: the labels go
+      to that instrument's windows, by the rules above); otherwise none
+      (``manual_override``): the review overrides what the source says. An observation
+      without a date takes its instrument's window start.
     - OpenFIGI-derived rows (``composite_figi``, ``figi``, ``share_class_figi``, ``ticker``)
       are dated at the load date and open-ended (present-time answers: never a span start or
       an exit date), always under ``openfigi`` (what OpenFIGI said, whatever the series'
@@ -1206,6 +1209,10 @@ def build_mapping(
         for r in prior
         if r["id_scheme"] == "composite_figi" and _is_open(r)
     }
+    observed_composites: dict[Series, set[str]] = defaultdict(set)
+    for r in obs:
+        if r["id_scheme"] == "composite_figi":
+            observed_composites[(r["source_code"], r["source_symbol"])].add(r["id_value"])
     for r in obs:
         s = (r["source_code"], r["source_symbol"])
         windows = windows_of.get(s)
@@ -1217,10 +1224,17 @@ def build_mapping(
             left_out[(s, LABEL_ANSWER_NOT_APPLIED)] += 1
             continue
         if s in manual_series:
-            # the reviewed mapping overrides what the source says: its labels may describe
-            # another instrument, so none is attached
-            left_out[(s, LABEL_MANUAL_OVERRIDE)] += 1
-            continue
+            # the reviewed mapping overrides what the source says. Its labels describe the
+            # instrument the source's own composite names: attached there only when the review
+            # maps the series to that instrument (a venue cut of one company); a source that
+            # names another company (the review corrects it) gets none
+            agreed = {ids.by_composite.get(v) for v in observed_composites[s]} & {
+                w.instrument_id for w in windows
+            }
+            if len(agreed) != 1:
+                left_out[(s, LABEL_MANUAL_OVERRIDE)] += 1
+                continue
+            windows = [w for w in windows if w.instrument_id in agreed]
         span_rule = s[0] in export_dated
         w, why = _place_label(r, windows, ids, span_rule)
         if w is None:

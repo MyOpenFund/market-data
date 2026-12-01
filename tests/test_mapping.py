@@ -1016,6 +1016,56 @@ def test_manual_override_drops_the_series_observed_labels():
     ]  # fmt: skip
 
 
+def test_manual_series_keeps_its_labels_when_its_composite_agrees():
+    # a reviewed venue cut: the series is CX over two manual windows; the file observes CX too,
+    # so its labels describe the reviewed instrument and are attached to it
+    obs = observations(
+        ob("private_history", "t_x", "composite_figi", CX, END),
+        ob("private_history", "t_x", "share_class_figi", "BBG001SHRX01", END),
+        ob("private_history", "t_x", "ticker", "XXX", END),
+    )
+    sp = spans(("private_history", "t_x", date(2005, 1, 3), END))
+    man = manual_table(
+        {"source_code": "private_history", "source_symbol": "t_x", "composite_figi": CX,
+         "valid_date": date(2005, 1, 3), "valid_to": date(2012, 6, 1)},
+        {"source_code": "private_history", "source_symbol": "t_x", "composite_figi": CX,
+         "valid_date": date(2012, 6, 1)},
+    )  # fmt: skip
+    result = build(obs, spans=sp, manual=man)
+    x = instrument_of(result.identifiers, CX)
+    tickers = rows_of(result.identifiers, id_scheme="ticker")
+    assert [(r["instrument_id"], r["id_value"], r["source_code"]) for r in tickers] == [
+        (x, "XXX", "private_history")
+    ]
+    assert {r["id_scheme"] for r in rows_of(result.identifiers, instrument_id=x)} >= {
+        "ticker",
+        "share_class_figi",
+        "composite_figi",
+        "source_symbol",
+    }
+    assert result.labels_left_out.num_rows == 0
+
+
+def test_manual_split_series_labels_go_to_the_instrument_its_composite_names():
+    # the review cuts the series between two instruments; the file's composite names the second:
+    # every label goes there, none on the first
+    obs = observations(
+        ob("private_history", "t_x", "composite_figi", CY, END),
+        ob("private_history", "t_x", "ticker", "YYY", END),
+    )
+    sp = spans(("private_history", "t_x", date(2005, 1, 3), END))
+    man = manual_table(
+        {"source_code": "private_history", "source_symbol": "t_x", "composite_figi": CX,
+         "valid_date": date(2005, 1, 3), "valid_to": date(2012, 6, 1)},
+        {"source_code": "private_history", "source_symbol": "t_x", "composite_figi": CY,
+         "valid_date": date(2012, 6, 1)},
+    )  # fmt: skip
+    result = build(obs, spans=sp, manual=man)
+    x, y = instrument_of(result.identifiers, CX), instrument_of(result.identifiers, CY)
+    assert [r["instrument_id"] for r in rows_of(result.identifiers, id_scheme="ticker")] == [y]
+    assert not rows_of(result.identifiers, id_scheme="ticker", instrument_id=x)
+
+
 def test_cik_link_under_sec_for_a_file_only_instrument():
     obs, sp, sec = issuer_inputs()
     ids = build(obs, spans=sp).identifiers
