@@ -963,3 +963,85 @@ def test_actions_from_any_applies_every_source_action(tmp_path):
             api.prices(["AAA"], START, END, actions_from="all", **kw)
     assert tr["tr_index"].to_pylist() == pytest.approx([1.0, 1.01, 1.02, 1.04, 1.06])
     assert tr["flags"].to_pylist() == [None] * 5
+
+
+# --- chantier 4: instrument lookup (ISIN, qualified tickers, range dates, candidates) ----------
+
+
+def _lookup_store(tmp_path, ids):
+    days = SESS["session_date"].to_pylist()
+    prices = [_price("AAA", d, 100.0 + i) for i, d in enumerate(days)]
+    prices += [_price("BBB", d, 200.0 + i) for i, d in enumerate(days)]
+    base = [
+        _ident(I1, "source_symbol", "tiingo:AAA", "tiingo"),
+        _ident(I2, "source_symbol", "tiingo:BBB", "tiingo"),
+    ]
+    return junction_store(tmp_path, prices, base + ids)
+
+
+def _instruments(table):
+    return set(table["instrument_id"].to_pylist())
+
+
+def test_isin_input_resolves(tmp_path):
+    with _lookup_store(tmp_path, [_ident(I1, "isin", "XS0000000AA1", "my_broker")]) as store:
+        out = api.prices(["xs0000000aa1"], START, END, profile="server", store=store, as_of=AS_OF)
+    assert _instruments(out) == {I1}
+
+
+def test_qualified_ticker_input_resolves_exactly(tmp_path):
+    ids = [
+        _ident(I1, "ticker", "RRR", "my_broker"),
+        _ident(I1, "ticker", "RRR LN", "openfigi"),
+        _ident(I2, "ticker", "RRR", "my_broker"),
+        _ident(I2, "ticker", "RRR US", "openfigi"),
+    ]
+    with _lookup_store(tmp_path, ids) as store:
+        kw = dict(profile="server", store=store, as_of=AS_OF)
+        assert _instruments(api.prices(["rrr ln"], START, END, **kw)) == {I1}
+        assert _instruments(api.prices(["RRR US"], START, END, **kw)) == {I2}
+        with pytest.raises(UnknownInstrumentError):
+            api.prices(["RRR XX"], START, END, **kw)
+
+
+def test_dead_ticker_resolves_inside_its_life(tmp_path):
+    ids = [_ident(I1, "ticker", "OLD", "my_broker", valid_to=date(2025, 7, 1))]
+    with _lookup_store(tmp_path, ids) as store:
+        kw = dict(profile="server", store=store, as_of=AS_OF)
+        assert _instruments(api.prices(["OLD"], START, END, **kw)) == {I1}
+        with pytest.raises(UnknownInstrumentError):
+            api.prices(["OLD"], date(2025, 8, 4), date(2025, 8, 8), **kw)
+
+
+def test_recycled_ticker_names_the_holder_of_the_requested_range(tmp_path):
+    ids = [
+        _ident(I1, "ticker", "RRR", "my_broker", valid_to=date(2025, 7, 1)),
+        _ident(I2, "ticker", "RRR", "my_broker", valid=date(2025, 7, 1)),
+    ]
+    with _lookup_store(tmp_path, ids) as store:
+        kw = dict(profile="server", store=store, as_of=AS_OF)
+        assert _instruments(api.prices(["RRR"], START, END, **kw)) == {I1}  # June 2025: the old one
+        # a range ending after the reuse: its end decides, the new holder
+        assert _instruments(api.prices(["RRR"], START, date(2025, 8, 8), **kw)) == {I2}
+
+
+def test_ambiguous_lists_candidates(tmp_path):
+    ids = [
+        _ident(I1, "ticker", "SAME", "my_broker"), _ident(I1, "ticker", "SAME LN", "openfigi"),
+        _ident(I1, "export_name", "First Co", "my_broker"),
+        _ident(I1, "isin", "GB0000000001", "my_broker"),
+        _ident(I2, "ticker", "SAME", "my_broker"), _ident(I2, "ticker", "SAME US", "openfigi"),
+        _ident(I2, "export_name", "Second Co", "my_broker"),
+    ]  # fmt: skip
+    with _lookup_store(tmp_path, ids) as store:
+        with pytest.raises(api.AmbiguousInstrumentError) as info:
+            api.prices(["SAME"], START, END, profile="server", store=store, as_of=AS_OF)
+    exc = info.value
+    assert exc.inputs == ("SAME",)
+    cands = {c.instrument_id: c for c in exc.candidates["SAME"]}
+    assert set(cands) == {I1, I2}
+    assert cands[I1].tickers == ("SAME LN",) and cands[I1].name == "First Co"
+    assert cands[I1].isin == "GB0000000001" and cands[I2].isin is None
+    assert cands[I1].first == date(2000, 1, 1) and cands[I1].last is None
+    text = str(exc)
+    assert "SAME LN" in text and "Second Co" in text and "qualified ticker" in text

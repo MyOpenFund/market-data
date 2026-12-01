@@ -75,6 +75,7 @@ import bisect
 import math
 import os
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any, Literal
 
@@ -120,7 +121,7 @@ DEFAULT_LIVE_SOURCE = "tiingo"
 DEFAULT_MIC = "XNYS"
 LIVE_PREFIX = "live:"
 # Identifier schemes an input may name in the server profile (instrument ids are taken as is).
-LABEL_SCHEMES = ("ticker", "cik", "figi", "composite_figi", "share_class_figi")
+LABEL_SCHEMES = ("ticker", "isin", "cik", "figi", "composite_figi", "share_class_figi")
 _CIK_WIDTH = 10
 _ADJUST = ("raw", "total_return")
 _PROFILES = ("none", "server")
@@ -130,6 +131,7 @@ _ACTIONS_FROM = ("winning_source", "any")
 ACTION_OF_OTHER_SOURCE_DROPPED = "action_of_other_source_dropped"
 _IDENTITY_FROM = date(1900, 1, 1)  # the in-memory identity mapping covers every row
 _MAX_LISTED = 20  # inputs quoted in an error message
+MAX_CANDIDATES = 10  # candidates listed per ambiguous input (the error message and ``candidates``)
 
 _RAW = [
     pa.field("session_date", pa.date32()),
@@ -197,14 +199,51 @@ class NoDataError(ApiError):
         super().__init__(message)
 
 
-class AmbiguousInstrumentError(ApiError):
-    """Inputs that name several instruments; ``inputs`` lists them."""
+@dataclass(frozen=True)
+class Candidate:
+    """One instrument an ambiguous input names: what tells it apart (from the store's latest
+    identifier rows) and its life (first and last mapping dates; ``last`` None while trading)."""
 
-    def __init__(self, inputs: Sequence[str]) -> None:
+    instrument_id: str
+    tickers: tuple[str, ...]  # exchange-qualified ("ABC LN"); empty when none is known
+    name: str | None
+    isin: str | None
+    composite_figi: str | None
+    first: date | None
+    last: date | None
+
+    def describe(self) -> str:
+        parts = [", ".join(self.tickers) or self.instrument_id]
+        extra = (
+            self.name,
+            self.isin and f"ISIN {self.isin}",
+            self.composite_figi and f"FIGI {self.composite_figi}",
+        )
+        parts += [p for p in extra if p]
+        life = f"{self.first or '?'} to {self.last or 'today'}"
+        return f"{' | '.join(parts)} ({life})"
+
+
+class AmbiguousInstrumentError(ApiError):
+    """Inputs that name several instruments; ``inputs`` lists them, ``candidates`` maps each to
+    the instruments it names (at most ``MAX_CANDIDATES``): never a silent pick."""
+
+    def __init__(
+        self,
+        inputs: Sequence[str],
+        candidates: Mapping[str, Sequence[Candidate]] | None = None,
+    ) -> None:
         self.inputs = tuple(inputs)
+        self.candidates = {k: tuple(v)[:MAX_CANDIDATES] for k, v in (candidates or {}).items()}
+        lines = [
+            f"{i}: " + "; ".join(c.describe() for c in self.candidates.get(i, ()))
+            for i in self.inputs[:_MAX_LISTED]
+            if self.candidates.get(i)
+        ]
+        detail = ("\n" + "\n".join(lines)) if lines else f": {list(self.inputs[:_MAX_LISTED])}"
         super().__init__(
-            f"{len(self.inputs)} input(s) name several instruments; pass an instrument id or a "
-            f"FIGI: {list(self.inputs[:_MAX_LISTED])}"
+            f"{len(self.inputs)} input(s) name several instruments; pass a qualified ticker "
+            f'("ABC LN"), an ISIN, a FIGI or an instrument id{detail}'
         )
 
 
@@ -466,24 +505,37 @@ def _normalised(value: str) -> list[tuple[str, str]]:
     return [(s, upper) for s in LABEL_SCHEMES if s != "cik"]
 
 
-def _resolve_inputs(labels: list[str], identifiers: pa.Table, on: date) -> dict[str, str]:
-    """input -> instrument_id, through the identifier rows open on ``on``."""
-    known: dict[tuple[str, str], set[str]] = {}
+def _resolve_inputs(
+    labels: list[str], identifiers: pa.Table, on: date | Sequence[date]
+) -> dict[str, str]:
+    """input -> instrument_id, through the identifier rows open on the dates ``on``, tried in
+    order: an input is decided at the first date where a row names it (one instrument: resolved;
+    several: ``AmbiguousInstrumentError`` with its candidates). None at any date: unknown."""
+    dates = [on] if isinstance(on, date) else list(on)
+    rows: list[dict[str, Any]] = []
     instruments: set[str] = set()
     if identifiers.num_rows:
-        rows = latest(identifiers, INSTRUMENT_IDENTIFIERS.natural_key).select(
-            ["instrument_id", "id_scheme", "id_value", "valid_date", "valid_to"]
+        rows = (
+            latest(identifiers, INSTRUMENT_IDENTIFIERS.natural_key)
+            .select(["instrument_id", "id_scheme", "id_value", "valid_date", "valid_to"])
+            .to_pylist()
         )
-        for r in rows.to_pylist():
-            instruments.add(r["instrument_id"])
-            if r["id_scheme"] not in LABEL_SCHEMES:
-                continue
-            if r["valid_date"] > on or (r["valid_to"] is not None and r["valid_to"] <= on):
+        instruments = {r["instrument_id"] for r in rows}
+    labelled = [r for r in rows if r["id_scheme"] in LABEL_SCHEMES]
+
+    def known_on(day: date) -> dict[tuple[str, str], set[str]]:
+        known: dict[tuple[str, str], set[str]] = {}
+        for r in labelled:
+            if r["valid_date"] > day or (r["valid_to"] is not None and r["valid_to"] <= day):
                 continue
             value = r["id_value"].upper() if r["id_scheme"] != "cik" else r["id_value"]
             known.setdefault((r["id_scheme"], value), set()).add(r["instrument_id"])
+        return known
+
+    by_date = [known_on(d) for d in dict.fromkeys(dates)]
     out: dict[str, str] = {}
-    unknown, ambiguous = [], []
+    unknown: list[str] = []
+    ambiguous: dict[str, set[str]] = {}
     for label in labels:
         if label.startswith("mof:"):
             if label in instruments:
@@ -491,19 +543,58 @@ def _resolve_inputs(labels: list[str], identifiers: pa.Table, on: date) -> dict[
             else:
                 unknown.append(label)
             continue
-        found = set().union(*(known.get(k, set()) for k in _normalised(label)))
-        if len(found) == 1:
-            out[label] = found.pop()
-        elif found:
-            ambiguous.append(label)
+        for known in by_date:
+            found = set().union(*(known.get(k, set()) for k in _normalised(label)))
+            if len(found) == 1:
+                out[label] = found.pop()
+                break
+            if found:
+                ambiguous[label] = found
+                break
         else:
             unknown.append(label)
     if ambiguous:
-        raise AmbiguousInstrumentError(ambiguous)
-    if unknown:
-        raise UnknownInstrumentError(
-            unknown, f"no identifier readable here names them on {on.isoformat()}"
+        raise AmbiguousInstrumentError(
+            list(ambiguous), {k: _candidates(rows, v) for k, v in ambiguous.items()}
         )
+    if unknown:
+        when = ", ".join(d.isoformat() for d in dict.fromkeys(dates))
+        raise UnknownInstrumentError(unknown, f"no identifier readable here names them on {when}")
+    return out
+
+
+def _candidates(rows: list[dict[str, Any]], instruments: set[str]) -> list[Candidate]:
+    """What tells each instrument apart, from the latest identifier rows (open ones preferred)."""
+
+    def pick(inst: str, scheme: str, test=lambda v: True) -> list[str]:
+        mine = [
+            r
+            for r in rows
+            if r["instrument_id"] == inst
+            and r["id_scheme"] == scheme
+            and test(r["id_value"])
+            and (r["valid_to"] is None or r["valid_to"] > r["valid_date"])
+        ]
+        mine.sort(key=lambda r: (r["valid_to"] is not None, -r["valid_date"].toordinal()))
+        return list(dict.fromkeys(r["id_value"] for r in mine))
+
+    out = []
+    for inst in sorted(instruments):
+        spans = [r for r in rows if r["instrument_id"] == inst and r["id_scheme"] == "source_symbol"
+                 and (r["valid_to"] is None or r["valid_to"] > r["valid_date"])]  # fmt: skip
+        ends = [r["valid_to"] for r in spans]
+        name, isin, composite = (
+            pick(inst, s)[:1] for s in ("export_name", "isin", "composite_figi")
+        )
+        out.append(Candidate(
+            instrument_id=inst,
+            tickers=tuple(pick(inst, "ticker", lambda v: " " in v.strip())),
+            name=name[0] if name else None,
+            isin=isin[0] if isin else None,
+            composite_figi=composite[0] if composite else None,
+            first=min((r["valid_date"] for r in spans), default=None),
+            last=None if not spans or None in ends else max(ends),
+        ))  # fmt: skip
     return out
 
 
@@ -548,7 +639,9 @@ def _server(
         # the mapping first (read latest, spec 9.3), then only the requested series' facts
         now = datetime.now(UTC)
         identifiers = _read(store, INSTRUMENT_IDENTIFIERS, now)
-        named = _resolve_inputs(labels, identifiers, now.date())
+        # the requested range first (who held the label then: a reused ticker names its holder of
+        # that time), then today (a live listing whose labels start at its export date)
+        named = _resolve_inputs(labels, identifiers, (end, start, now.date()))
         series = _series_of(identifiers, set(named.values()))
         tokens = set().union(*series.values())
         # the declarations as stored now (call time), plus the codes these series carry
