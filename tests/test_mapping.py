@@ -1985,3 +1985,70 @@ def test_rerun_emits_nothing():
     first = build(obs, spans=sp)
     again = build(obs, spans=sp, existing=first.identifiers, load_time=LATER)
     assert again.identifiers.num_rows == 0
+
+
+def test_live_export_listing_ending_just_before_the_export_stays_open():
+    # review C1: the export's last kept session is a few days before its date (a holiday, a bar
+    # closing after the export): the listing is live, its labels stay open from the export date
+    obs = observations(
+        ob("private_history", "t_eu", "composite_figi", CX, END),
+        ob("private_history", "t_eu", "ticker", "EEE", END),
+    )
+    sp = spans(("private_history", "t_eu", date(2005, 1, 3), END - timedelta(days=4)))
+    (ticker,) = rows_of(build(obs, spans=sp).identifiers, id_scheme="ticker")
+    assert (ticker["valid_date"], ticker["valid_to"]) == (END, None)
+    # the tolerance is a parameter: with none, the same listing counts as delisted
+    (strict,) = rows_of(build(obs, spans=sp, delisted_after_days=0).identifiers, id_scheme="ticker")
+    assert strict["valid_to"] == END - timedelta(days=3)
+
+
+def test_life_counts_published_windows_of_series_outside_the_run():
+    # review I1: an adapter keeps the instrument live; a later run over the export alone must not
+    # re-date (nor close) the export's labels
+    obs = observations(
+        ob("private_history", "t_x", "composite_figi", CX, END),
+        ob("private_history", "t_x", "ticker", "XXX", END),
+        ob("massive", "XXX", "composite_figi", CX),
+    )
+    sp = spans(
+        ("private_history", "t_x", date(2005, 1, 3), date(2024, 4, 19)),
+        ("massive", "XXX", date(2022, 5, 2), END),
+    )
+    first = build(obs, spans=sp)
+    (t1,) = rows_of(first.identifiers, id_scheme="ticker", source_code="private_history")
+    assert (t1["valid_date"], t1["valid_to"]) == (END, None)
+    only = observations(*[r for r in obs.to_pylist() if r["source_code"] == "private_history"])
+    export_only = spans(("private_history", "t_x", date(2005, 1, 3), date(2024, 4, 19)))
+    again = build(only, spans=export_only, existing=first.identifiers, load_time=LATER)
+    assert not rows_of(again.identifiers, id_scheme="ticker")
+
+
+def test_qualified_ticker_follows_its_instrument_into_death():
+    # review I2: an openfigi qualified ticker published open is dated to the instrument's life too
+    obs, sp = _dead_inputs()
+    first = build(obs, spans=sp).identifiers.to_pylist()
+    inst = next(r["instrument_id"] for r in first if r["id_scheme"] == "ticker")
+    before = [
+        {**r, "valid_date": END, "valid_to": None}
+        if r["source_code"] == "private_history" and r["id_scheme"] != "source_symbol"
+        else r
+        for r in first
+    ]
+    qualified = {
+        **before[0],
+        "instrument_id": inst,
+        "id_scheme": "ticker",
+        "id_value": "DDD US",
+        "source_code": "openfigi",
+        "valid_date": END,
+        "valid_to": None,
+        "link_reason": None,
+    }
+    schema = build(obs, spans=sp).identifiers.schema
+    existing = pa.Table.from_pylist([*before, qualified], schema=schema)
+    again = build(obs, spans=sp, existing=existing, load_time=LATER).identifiers
+    rows = sorted(rows_of(again, id_value="DDD US"), key=lambda r: r["valid_date"])
+    assert [(r["valid_date"], r["valid_to"], r["source_code"]) for r in rows] == [
+        (date(2005, 1, 3), date(2015, 5, 30), "openfigi"),
+        (END, END, "openfigi"),
+    ]

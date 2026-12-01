@@ -501,7 +501,7 @@ def _normalised(value: str) -> list[tuple[str, str]]:
     """(scheme, value) pairs an input may stand for."""
     if value.isdigit():
         return [("cik", value.zfill(_CIK_WIDTH))]
-    upper = value.upper()
+    upper = " ".join(value.upper().split())  # "  sap  gy " -> "SAP GY" (stored with one space)
     return [(s, upper) for s in LABEL_SCHEMES if s != "cik"]
 
 

@@ -87,3 +87,17 @@ def test_closed_composite_and_empty_windows_are_skipped():
     )
     # an empty (closed) window names nothing; a dated composite of a dead listing still does
     assert listings.composite_jobs(ids) == [("mof:b", FB)]
+
+
+def test_qualified_row_starts_with_the_oldest_row_of_its_plain_ticker():
+    # review M1: an adapter's ticker since 2005 and the export's from its date: the qualified row
+    # covers the whole span the plain ticker is known
+    ids = table(
+        ident("mof:a", "composite_figi", FA),
+        ident("mof:a", "ticker", "XXX", source="massive", start=date(2005, 1, 3)),
+        ident("mof:a", "ticker", "XXX"),
+    )
+    result = listings.qualified_tickers([("mof:a", FA)], [answer("XXX", "US", FA)], ids,
+                                        load_time=LOAD)  # fmt: skip
+    (row,) = result.rows.to_pylist()
+    assert (row["valid_date"], row["valid_to"]) == (date(2005, 1, 3), None)

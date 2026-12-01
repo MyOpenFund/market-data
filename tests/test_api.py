@@ -999,6 +999,7 @@ def test_qualified_ticker_input_resolves_exactly(tmp_path):
     with _lookup_store(tmp_path, ids) as store:
         kw = dict(profile="server", store=store, as_of=AS_OF)
         assert _instruments(api.prices(["rrr ln"], START, END, **kw)) == {I1}
+        assert _instruments(api.prices([" rrr   LN "], START, END, **kw)) == {I1}  # review M3
         assert _instruments(api.prices(["RRR US"], START, END, **kw)) == {I2}
         with pytest.raises(UnknownInstrumentError):
             api.prices(["RRR XX"], START, END, **kw)

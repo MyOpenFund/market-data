@@ -79,13 +79,21 @@ def composite_jobs(identifiers: pa.Table) -> list[tuple[str, str]]:
 
 
 def _plain_ticker(rows: list[dict[str, Any]], inst: str) -> dict[str, Any] | None:
+    """The instrument's latest plain ticker (by start), its span widened to every row of the same
+    value (an adapter's since 2005 and the export's from its date: since 2005)."""
     plain = [
         r for r in rows
         if r["instrument_id"] == inst
         and r["id_scheme"] == "ticker"
         and not _qualified(r["id_value"])
     ]  # fmt: skip
-    return max(plain, key=lambda r: r["valid_date"]) if plain else None
+    if not plain:
+        return None
+    top = max(plain, key=lambda r: r["valid_date"])
+    same = [r for r in plain if r["id_value"].strip().upper() == top["id_value"].strip().upper()]
+    ends = [r["valid_to"] for r in same]
+    return {**top, "valid_date": min(r["valid_date"] for r in same),
+            "valid_to": None if None in ends else max(ends)}  # fmt: skip
 
 
 def qualified_tickers(
