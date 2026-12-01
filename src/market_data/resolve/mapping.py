@@ -92,9 +92,18 @@ Rules
       would erase the dated end a later run's cap reads). Labels left out
       (``composite_not_mapped``, ``outside_windows``, ``several_windows``,
       ``answer_not_applied``) are counted in ``MappingResult.labels_left_out``; labels of an
-      unmapped series are not (the series is reported). A manually mapped series gets none
-      of its observed labels (``manual_override``): the review overrides what the source
-      says. An observation without a date takes its instrument's window start.
+      unmapped series are not (the series is reported). A manually mapped series gets its
+      observed labels only on the instrument its own observed composite names, when the review
+      maps the series to that instrument (a reviewed venue cut of one company: the labels go
+      to that instrument's windows, by the rules above); otherwise none
+      (``manual_override``): the review overrides what the source says. An observation
+      without a date takes its instrument's window start. An export-dated label dated on or after
+      its instrument's last quote by at least ``delisted_after_days`` (every window of the
+      instrument closed, this run's and the published windows of series it does not cover) is dated
+      to the instrument's life (first window start, last window end), and so is an OpenFIGI
+      qualified ticker published open on it: the export names a delisted
+      listing as it last was, never open-ended next to a later reuse of its ticker; the published
+      open row of the same label under another date is closed (an empty window).
     - OpenFIGI-derived rows (``composite_figi``, ``figi``, ``share_class_figi``, ``ticker``)
       are dated at the load date and open-ended (present-time answers: never a span start or
       an exit date), always under ``openfigi`` (what OpenFIGI said, whatever the series'
@@ -253,6 +262,10 @@ MAX_OPENFIGI_AGE_DAYS = 30
 # An instrument whose last mapped date is this many days before ``as_of`` still counts as
 # current for the issuer link (a weekend, a holiday week, a late fetch).
 CURRENT_MAX_STALENESS_DAYS = 7
+#: an export-dated label counts its instrument delisted only when the instrument's last quote is at
+#: least this many days before the label's (export) date: an export's last kept session may fall a
+#: few days before its date (a holiday, a bar closing after the export was written)
+DELISTED_AFTER_DAYS = 10
 
 # Identifier observations as adapters produce them, with their source.
 OBSERVATION_INPUT_SCHEMA = pa.schema(
@@ -902,6 +915,7 @@ def build_mapping(
     manual: pa.Table | None = None,
     sources: Mapping[str, SourceInfo | None],
     max_openfigi_age_days: int = MAX_OPENFIGI_AGE_DAYS,
+    delisted_after_days: int = DELISTED_AFTER_DAYS,
 ) -> MappingResult:
     """``INSTRUMENT_IDENTIFIERS`` rows (identifier observations and ``source_symbol`` mapping
     rows) plus the unresolved and ambiguous series and the labels left out. See the module
@@ -1206,6 +1220,37 @@ def build_mapping(
         for r in prior
         if r["id_scheme"] == "composite_figi" and _is_open(r)
     }
+    # each instrument's life over every series mapped to it: this run's windows, and the published
+    # windows of series this run does not cover (an adapter's, kept as published): (first start,
+    # last end), the end None while a window is open. A delisted instrument's export labels are
+    # dated to it.
+    life: dict[str, tuple[date, date | None]] = {}
+
+    def lived(inst: str, w_start: date, w_end: date | None) -> None:
+        start, end = life.get(inst, (w_start, w_end))
+        end = None if end is None or w_end is None else max(end, w_end)
+        life[inst] = (min(start, w_start), end)
+
+    for ws in windows_of.values():
+        for w in ws:
+            lived(w.instrument_id, w.start, w.end)
+    for r in prior:
+        if r["id_scheme"] != SYMBOL_SCHEME or not _is_open(r):
+            continue
+        src, _, sym = r["id_value"].partition(":")
+        if (src, sym) not in scope:
+            lived(r["instrument_id"], r["valid_date"], r["valid_to"])
+    tolerance = timedelta(days=delisted_after_days)
+
+    def delisted(inst: str, on: date) -> bool:
+        last = life[inst][1]
+        return last is not None and on >= last + tolerance
+
+    redated: list[dict[str, Any]] = []
+    observed_composites: dict[Series, set[str]] = defaultdict(set)
+    for r in obs:
+        if r["id_scheme"] == "composite_figi":
+            observed_composites[(r["source_code"], r["source_symbol"])].add(r["id_value"])
     for r in obs:
         s = (r["source_code"], r["source_symbol"])
         windows = windows_of.get(s)
@@ -1217,10 +1262,17 @@ def build_mapping(
             left_out[(s, LABEL_ANSWER_NOT_APPLIED)] += 1
             continue
         if s in manual_series:
-            # the reviewed mapping overrides what the source says: its labels may describe
-            # another instrument, so none is attached
-            left_out[(s, LABEL_MANUAL_OVERRIDE)] += 1
-            continue
+            # the reviewed mapping overrides what the source says. Its labels describe the
+            # instrument the source's own composite names: attached there only when the review
+            # maps the series to that instrument (a venue cut of one company); a source that
+            # names another company (the review corrects it) gets none
+            agreed = {ids.by_composite.get(v) for v in observed_composites[s]} & {
+                w.instrument_id for w in windows
+            }
+            if len(agreed) != 1:
+                left_out[(s, LABEL_MANUAL_OVERRIDE)] += 1
+                continue
+            windows = [w for w in windows if w.instrument_id in agreed]
         span_rule = s[0] in export_dated
         w, why = _place_label(r, windows, ids, span_rule)
         if w is None:
@@ -1236,10 +1288,40 @@ def build_mapping(
             # an undated (present-time) composite never rewrites a published label: re-emitted
             # open-ended it would erase the dated end the next run's window cap reads
             continue
-        labels.append(
-            _row(w.instrument_id, r["id_scheme"], r["id_value"], r["valid_date"] or w.start,
-                 r["valid_to"], r["source_code"], load)
-        )  # fmt: skip
+        start, end = r["valid_date"] or w.start, r["valid_to"]
+        first, last = life[w.instrument_id]
+        if span_rule and end is None and delisted(w.instrument_id, start):
+            # an export label dated after the instrument's last quote: the export names the dead
+            # listing as it last was; it holds over its life, never open next to a reuse
+            start, end = first, last
+        row = _row(w.instrument_id, r["id_scheme"], r["id_value"], start, end, r["source_code"],
+                   load)  # fmt: skip
+        labels.append(row)
+        if (start, end) != (r["valid_date"] or w.start, r["valid_to"]):
+            redated.append(row)
+    # an OpenFIGI qualified ticker published open on a now delisted instrument follows its export
+    # labels into the instrument's life
+    dead = {r["instrument_id"] for r in redated}
+    for r in prior:
+        inst = r["instrument_id"]
+        if (inst in dead and r["source_code"] == OPENFIGI_SOURCE and r["id_scheme"] == "ticker"
+                and " " in r["id_value"].strip() and r["valid_to"] is None
+                and delisted(inst, r["valid_date"])):  # fmt: skip
+            first, last = life[inst]
+            row = _row(inst, "ticker", r["id_value"], first, last, OPENFIGI_SOURCE, load)
+            labels.append(row)
+            redated.append(row)
+    # a re-dated label closes the published open row of the same label under another date (an
+    # empty window), so the dead listing's label is never left open next to the dated one
+    redated_keys = {(_label(r), r["source_code"]) for r in redated}
+    dated_starts = {(_label(r), r["source_code"]): r["valid_date"] for r in redated}
+    for r in prior:
+        key = (_label(r), r["source_code"])
+        if key in redated_keys and _is_open(r) and r["valid_date"] != dated_starts[key]:
+            labels.append(
+                _row(r["instrument_id"], r["id_scheme"], r["id_value"], r["valid_date"],
+                     r["valid_date"], r["source_code"], load, r.get("link_reason"))
+            )  # fmt: skip
     # the published labels still open at the load date (where a derived row starts), whatever
     # their source (an earlier rule put OpenFIGI-derived labels under the series' own source):
     # instrument, scheme, value -> their natural keys. A label that ended before never holds
@@ -1375,8 +1457,12 @@ def link_issuers(
     for r in rows:
         if r["id_scheme"] != "ticker" or r["instrument_id"] not in current:
             continue
-        if r["valid_to"] is not None and r["valid_to"] <= as_of:
-            continue  # closed before as_of
+        if r["valid_to"] is not None and (
+            r["valid_to"] <= floor or r["valid_to"] <= r["valid_date"]
+        ):
+            # closed before the staleness floor (a delisted instrument's labels end at its last
+            # quote, like its window: the same tolerance applies), or an empty (closed) window
+            continue
         inst, value = r["instrument_id"], _norm_ticker(r["id_value"])
         start, values = latest_ticker.get(inst, (date.min, set()))
         if r["valid_date"] > start:

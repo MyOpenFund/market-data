@@ -53,8 +53,13 @@ With `adjust="total_return"`, the store's recipes build a total-return index (ba
 first session of the range with a price) from raw closes and corporate actions, with the recipe's
 `flags`. Vendor-adjusted prices are never used.
 
-On a store (`profile="server"`), inputs may be tickers, CIKs, FIGIs or instrument ids
-(`mof:...`), resolved through the latest mapping; the answer is keyed by `instrument_id` only and
+On a store (`profile="server"`), inputs may be tickers (plain, or qualified by their exchange:
+`"SAP GY"`), ISINs, CIKs, FIGIs or instrument ids (`mof:...`), resolved through the latest mapping
+on the requested range's end, then its start, then today: a reused ticker names whoever held it
+then, a delisted company is found by its ticker over its life. A label naming several instruments
+raises `AmbiguousInstrumentError`, whose `candidates` (and message) list each one's qualified
+tickers, name, ISIN, composite FIGI and life, so the caller can ask which one; never a silent
+pick. The answer is keyed by `instrument_id` only and
 read as known at `as_of` (only the requested instruments' series are read). Every source is
 read; where two sources hold one instrument, pass `precedence=["my_export", "massive"]` (the first
 source with a row wins per session; see "Your own data" for the default); `source=` keeps one
@@ -68,7 +73,7 @@ source only. Errors are `ApiError` subclasses (`MissingKeyError`, `UnknownInstru
 |---|---|---|
 | `TIINGO_API_KEY` | Tiingo adapter, `prices()` | Your Tiingo key. Required for Tiingo. |
 | `MASSIVE_API_KEY` | Massive adapter, `prices(source="massive")` | Your Massive key. Required for Massive. |
-| `OPENFIGI_API_KEY` | `map --openfigi` | Optional. Without it the resolver stays within OpenFIGI's keyless quota (25 requests a minute, 10 jobs per request); with it, 250 and 100. |
+| `OPENFIGI_API_KEY` | `map --openfigi`, `map --listings` | Optional. Without it the resolver stays within OpenFIGI's keyless quota (25 requests a minute, 10 jobs per request); with it, 250 and 100. |
 | `MOF_MARKET_ADAPTERS` | CLI | Comma-separated source codes of the adapters allowed (e.g. `massive,tiingo`). Unset: none. Others are never imported. |
 | `MOF_MARKET_ARCHIVE` | CLI | Root of the raw archive (default for `--archive`). No default; must not be inside a git checkout. |
 | `MOF_MARKET_REPORTS` | CLI | Private directory for run records and reports (default for `--reports`). Required by every `--write` and by `report`. Must not be inside a git checkout. |
@@ -131,11 +136,19 @@ market-data fetch --source massive --kind prices --date 2026-11-20 --write
 
 Map provider symbols to instruments (defaults: the newest history load's observations and spans,
 plus the archived symbols and prices of every allowed adapter, and the identifiers already
-published; `--no-existing` is required for a first mapping, `--openfigi` asks OpenFIGI):
+published; `--no-existing` is required for a first mapping, `--openfigi` asks OpenFIGI;
+`--listings` asks OpenFIGI the exchange of each instrument without one, by its composite FIGI, and
+adds its exchange-qualified ticker: once per instrument, a re-run asks nothing more):
 
 ```
 market-data map --openfigi --write
+market-data map --listings --write
 ```
+
+A history file's labels (ticker, ISIN, name...) of a delisted listing are dated to its life (first
+to last quote), never open next to a later reuse of its ticker. A series mapped by the reviewed
+manual file keeps the labels its own composite FIGI gives when the review maps it to that
+instrument (a venue cut of one company); otherwise none.
 
 Build `prices`, `corporate_actions` and `fetch_log` batches from the archive of one source,
 restricted to its mapped universe (`--identifiers PARQUET` instead of the store's;

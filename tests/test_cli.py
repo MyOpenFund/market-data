@@ -1065,6 +1065,28 @@ def test_map_openfigi_without_a_key_says_how_to_get_one(env, run, monkeypatch, c
     assert openfigi.KEY_HELP in capsys.readouterr().err
 
 
+def test_map_listings_dry_run_prints_counts_only(env, run, monkeypatch, capsys):
+    # chantier 4: one OpenFIGI job per instrument with a composite FIGI; counts only on the line
+    from market_data.resolve import openfigi
+
+    monkeypatch.delenv("OPENFIGI_API_KEY", raising=False)
+    asked: list[dict] = []
+
+    def fake_map(self, jobs):
+        asked.extend(jobs)
+        return [{"data": [{"ticker": "QQQZ", "exchCode": "ZZ", "compositeFIGI": j["idValue"]}]}
+                for j in jobs]  # fmt: skip
+
+    monkeypatch.setattr(openfigi.OpenFigiClient, "map", fake_map)
+    assert run(*HISTORY_ARGS, "--write") in (EXIT_OK, EXIT_DEGRADED)
+    capsys.readouterr()
+    assert run("map", "--no-existing", "--listings") in (EXIT_OK, EXIT_DEGRADED)
+    out = capsys.readouterr().out
+    assert asked and all(j["idType"] == "ID_BB_GLOBAL" for j in asked)
+    assert "listings_jobs=" in out and "listings_mismatched=" in out
+    assert "QQQZ" not in out and "private_history:" not in out
+
+
 # --- declarations (Chantier 2, Spec §5.2 and §5.4) ----------------------------------------------
 
 BROKER = {"source_code": "my_broker", "licence": "my broker's terms, personal use"}

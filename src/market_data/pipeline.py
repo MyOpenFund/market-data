@@ -88,7 +88,7 @@ import json
 import math
 import os
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -146,6 +146,7 @@ from market_data.index_changes import (
 )
 from market_data.quality import check_prices, fetch_coverage, unusable_cash
 from market_data.reports import REASONS, RunSummary, kept_out_counts, summarize, write_report
+from market_data.resolve import listings as _listings
 from market_data.resolve import mapping as _mapping
 from market_data.resolve.openfigi import figi_results, us_ticker_job
 
@@ -779,6 +780,7 @@ def map_identifiers(
     write: bool,
     manual: pa.Table | None = None,
     figi_client: Any = None,
+    listings_client: Any = None,
     landing: Path | None = None,
     reports: Path | str | None = None,
     load_time: datetime | None = None,
@@ -829,6 +831,30 @@ def map_identifiers(
         manual=manual,
         sources=sources,
     )
+    listed = {"listings_jobs": 0, "listings_rows": 0, "listings_mismatched": 0,
+              "listings_unanswered": 0}  # fmt: skip
+    if listings_client is not None:
+        # exchange-qualified tickers: over the published rows and this run's (spec chantier 4)
+        both = [t for t in (existing, result.identifiers) if t is not None and t.num_rows]
+        combined = (
+            pa.concat_tables([t.select(result.identifiers.schema.names).cast(
+                result.identifiers.schema) for t in both])
+            if both else result.identifiers
+        )  # fmt: skip
+        pairs = _listings.composite_jobs(combined)
+        answers = (
+            listings_client.map([_listings.composite_job(f) for _, f in pairs]) if pairs else []
+        )
+        found = _listings.qualified_tickers(
+            pairs, answers, combined, load_time=load_time or datetime.now(UTC)
+        )
+        result = replace(result, identifiers=pa.concat_tables([result.identifiers, found.rows]))
+        listed = {
+            "listings_jobs": len(pairs),
+            "listings_rows": found.rows.num_rows,
+            "listings_mismatched": found.mismatched,
+            "listings_unanswered": found.unanswered,
+        }
     written = None
     run = None
     if write:
@@ -852,6 +878,7 @@ def map_identifiers(
         "changed": result.changed.num_rows,
         "listed_not_priced": result.listed_not_priced.num_rows,
         "openfigi_jobs": asked,
+        **listed,
     }
     return StepResult("map", summary, write, None, counts, run)
 

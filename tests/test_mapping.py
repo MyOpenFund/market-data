@@ -110,6 +110,13 @@ def rows_of(table: pa.Table, **match) -> list[dict]:
     return [r for r in table.to_pylist() if all(r[k] == v for k, v in match.items())]
 
 
+def mapping_rows_of(ids: pa.Table, instrument_id: str) -> tuple:
+    """(first start, last end) of an instrument's mapping windows (end None when one is open)."""
+    rows = rows_of(ids, id_scheme="source_symbol", instrument_id=instrument_id)
+    ends = [r["valid_to"] for r in rows]
+    return min(r["valid_date"] for r in rows), (None if None in ends else max(ends))
+
+
 def mapping_rows(result, value: str) -> list[dict]:
     rows = rows_of(result.identifiers, id_scheme="source_symbol", id_value=value)
     return sorted(rows, key=lambda r: r["valid_date"])
@@ -674,10 +681,15 @@ def test_end_to_end_file_adapter_resolves_in_the_store(tmp_path):
     # labels stay under the export's source; a mapping row's id_value is a token, not a label
     labels = rows_of(ids, id_scheme="export_member_id")
     assert {r["source_code"] for r in labels} == {"private_history"}
-    # every mapped member keeps its labels, the dead one included (labels dated at the export)
+    # every mapped member keeps its labels, the dead one included: dated to its life (chantier 4),
+    # never open-ended from the export date next to a reuse of its ticker
     assert {r["instrument_id"] for r in labels} == set(by_member.values())
     bbb_ticker = rows_of(ids, instrument_id=by_member["BBB"], id_scheme="ticker")
-    assert [(r["id_value"], r["valid_date"]) for r in bbb_ticker] == [("BBBQ", date(2020, 4, 2))]
+    bbb_life = mapping_rows_of(ids, by_member["BBB"])
+    assert [(r["id_value"], r["valid_date"], r["valid_to"]) for r in bbb_ticker] == [
+        ("BBBQ", bbb_life[0], bbb_life[1])
+    ]
+    assert bbb_life[1] is not None
     symbols = pc.equal(ids["id_scheme"], "source_symbol")
     assert all(
         v.startswith("private_history:t_") for v in ids.filter(symbols)["id_value"].to_pylist()
@@ -1014,6 +1026,56 @@ def test_manual_override_drops_the_series_observed_labels():
         {"source_code": "private_history", "source_symbol": "t_x", "reason": "manual_override",
          "rows": 3}
     ]  # fmt: skip
+
+
+def test_manual_series_keeps_its_labels_when_its_composite_agrees():
+    # a reviewed venue cut: the series is CX over two manual windows; the file observes CX too,
+    # so its labels describe the reviewed instrument and are attached to it
+    obs = observations(
+        ob("private_history", "t_x", "composite_figi", CX, END),
+        ob("private_history", "t_x", "share_class_figi", "BBG001SHRX01", END),
+        ob("private_history", "t_x", "ticker", "XXX", END),
+    )
+    sp = spans(("private_history", "t_x", date(2005, 1, 3), END))
+    man = manual_table(
+        {"source_code": "private_history", "source_symbol": "t_x", "composite_figi": CX,
+         "valid_date": date(2005, 1, 3), "valid_to": date(2012, 6, 1)},
+        {"source_code": "private_history", "source_symbol": "t_x", "composite_figi": CX,
+         "valid_date": date(2012, 6, 1)},
+    )  # fmt: skip
+    result = build(obs, spans=sp, manual=man)
+    x = instrument_of(result.identifiers, CX)
+    tickers = rows_of(result.identifiers, id_scheme="ticker")
+    assert [(r["instrument_id"], r["id_value"], r["source_code"]) for r in tickers] == [
+        (x, "XXX", "private_history")
+    ]
+    assert {r["id_scheme"] for r in rows_of(result.identifiers, instrument_id=x)} >= {
+        "ticker",
+        "share_class_figi",
+        "composite_figi",
+        "source_symbol",
+    }
+    assert result.labels_left_out.num_rows == 0
+
+
+def test_manual_split_series_labels_go_to_the_instrument_its_composite_names():
+    # the review cuts the series between two instruments; the file's composite names the second:
+    # every label goes there, none on the first
+    obs = observations(
+        ob("private_history", "t_x", "composite_figi", CY, END),
+        ob("private_history", "t_x", "ticker", "YYY", END),
+    )
+    sp = spans(("private_history", "t_x", date(2005, 1, 3), END))
+    man = manual_table(
+        {"source_code": "private_history", "source_symbol": "t_x", "composite_figi": CX,
+         "valid_date": date(2005, 1, 3), "valid_to": date(2012, 6, 1)},
+        {"source_code": "private_history", "source_symbol": "t_x", "composite_figi": CY,
+         "valid_date": date(2012, 6, 1)},
+    )  # fmt: skip
+    result = build(obs, spans=sp, manual=man)
+    x, y = instrument_of(result.identifiers, CX), instrument_of(result.identifiers, CY)
+    assert [r["instrument_id"] for r in rows_of(result.identifiers, id_scheme="ticker")] == [y]
+    assert not rows_of(result.identifiers, id_scheme="ticker", instrument_id=x)
 
 
 def test_cik_link_under_sec_for_a_file_only_instrument():
@@ -1847,3 +1909,146 @@ def test_ended_label_never_holds_back_a_present_time_row():
     )}  # fmt: skip
     assert ciks == {(x, "0000000005", SEC_SOURCE)}
     assert_one_instrument_per_label(linked)
+
+
+# --- chantier 4: a delisted instrument's export labels span its life ---------------------------
+
+
+def _dead_inputs():
+    obs = observations(
+        ob("private_history", "t_dead", "composite_figi", CX, END),
+        ob("private_history", "t_dead", "ticker", "DDD", END),
+    )
+    sp = spans(("private_history", "t_dead", date(2005, 1, 3), date(2015, 5, 29)))
+    return obs, sp
+
+
+def test_delisted_export_label_spans_the_instrument_life():
+    obs, sp = _dead_inputs()
+    result = build(obs, spans=sp)
+    (ticker,) = rows_of(result.identifiers, id_scheme="ticker")
+    assert (ticker["valid_date"], ticker["valid_to"]) == (date(2005, 1, 3), date(2015, 5, 30))
+    (composite,) = rows_of(result.identifiers, id_scheme="composite_figi")
+    assert (composite["valid_date"], composite["valid_to"]) == (date(2005, 1, 3), date(2015, 5, 30))
+
+
+def test_live_export_label_unchanged():
+    obs = observations(
+        ob("private_history", "t_live", "composite_figi", CX, END),
+        ob("private_history", "t_live", "ticker", "LLL", END),
+    )
+    sp = spans(("private_history", "t_live", date(2005, 1, 3), END))
+    (ticker,) = rows_of(build(obs, spans=sp).identifiers, id_scheme="ticker")
+    assert (ticker["valid_date"], ticker["valid_to"]) == (END, None)
+
+
+def test_published_open_label_of_a_delisted_instrument_is_closed():
+    obs, sp = _dead_inputs()
+    first = build(obs, spans=sp).identifiers.to_pylist()
+    # what a store mapped before the fix holds: the export label open-ended from the export date
+    before = [
+        {**r, "valid_date": END, "valid_to": None}
+        if r["source_code"] == "private_history" and r["id_scheme"] != "source_symbol"
+        else r
+        for r in first
+    ]
+    existing = pa.Table.from_pylist(before, schema=build(obs, spans=sp).identifiers.schema)
+    again = build(obs, spans=sp, existing=existing, load_time=LATER).identifiers
+    tickers = sorted(rows_of(again, id_scheme="ticker"), key=lambda r: r["valid_date"])
+    assert [(r["valid_date"], r["valid_to"]) for r in tickers] == [
+        (date(2005, 1, 3), date(2015, 5, 30)),  # the dated label
+        (END, END),  # the open one, closed (an empty window)
+    ]
+
+
+def test_recycled_export_ticker_dated_per_instrument():
+    obs = observations(
+        ob("private_history", "t_a", "composite_figi", CX, END),
+        ob("private_history", "t_a", "ticker", "RRR", END),
+        ob("private_history", "t_b", "composite_figi", CY, END),
+        ob("private_history", "t_b", "ticker", "RRR", END),
+    )
+    sp = spans(
+        ("private_history", "t_a", date(2005, 1, 3), date(2015, 5, 29)),
+        ("private_history", "t_b", date(2016, 1, 4), END),
+    )
+    ids = build(obs, spans=sp).identifiers
+    a, b = instrument_of(ids, CX), instrument_of(ids, CY)
+    (ta,) = rows_of(ids, id_scheme="ticker", instrument_id=a)
+    (tb,) = rows_of(ids, id_scheme="ticker", instrument_id=b)
+    assert (ta["valid_date"], ta["valid_to"]) == (date(2005, 1, 3), date(2015, 5, 30))
+    assert (tb["valid_date"], tb["valid_to"]) == (END, None)
+
+
+def test_rerun_emits_nothing():
+    obs, sp = _dead_inputs()
+    first = build(obs, spans=sp)
+    again = build(obs, spans=sp, existing=first.identifiers, load_time=LATER)
+    assert again.identifiers.num_rows == 0
+
+
+def test_live_export_listing_ending_just_before_the_export_stays_open():
+    # review C1: the export's last kept session is a few days before its date (a holiday, a bar
+    # closing after the export): the listing is live, its labels stay open from the export date
+    obs = observations(
+        ob("private_history", "t_eu", "composite_figi", CX, END),
+        ob("private_history", "t_eu", "ticker", "EEE", END),
+    )
+    sp = spans(("private_history", "t_eu", date(2005, 1, 3), END - timedelta(days=4)))
+    (ticker,) = rows_of(build(obs, spans=sp).identifiers, id_scheme="ticker")
+    assert (ticker["valid_date"], ticker["valid_to"]) == (END, None)
+    # the tolerance is a parameter: with none, the same listing counts as delisted
+    (strict,) = rows_of(build(obs, spans=sp, delisted_after_days=0).identifiers, id_scheme="ticker")
+    assert strict["valid_to"] == END - timedelta(days=3)
+
+
+def test_life_counts_published_windows_of_series_outside_the_run():
+    # review I1: an adapter keeps the instrument live; a later run over the export alone must not
+    # re-date (nor close) the export's labels
+    obs = observations(
+        ob("private_history", "t_x", "composite_figi", CX, END),
+        ob("private_history", "t_x", "ticker", "XXX", END),
+        ob("massive", "XXX", "composite_figi", CX),
+    )
+    sp = spans(
+        ("private_history", "t_x", date(2005, 1, 3), date(2024, 4, 19)),
+        ("massive", "XXX", date(2022, 5, 2), END),
+    )
+    first = build(obs, spans=sp)
+    (t1,) = rows_of(first.identifiers, id_scheme="ticker", source_code="private_history")
+    assert (t1["valid_date"], t1["valid_to"]) == (END, None)
+    only = observations(*[r for r in obs.to_pylist() if r["source_code"] == "private_history"])
+    export_only = spans(("private_history", "t_x", date(2005, 1, 3), date(2024, 4, 19)))
+    again = build(only, spans=export_only, existing=first.identifiers, load_time=LATER)
+    assert not rows_of(again.identifiers, id_scheme="ticker")
+
+
+def test_qualified_ticker_follows_its_instrument_into_death():
+    # review I2: an openfigi qualified ticker published open is dated to the instrument's life too
+    obs, sp = _dead_inputs()
+    first = build(obs, spans=sp).identifiers.to_pylist()
+    inst = next(r["instrument_id"] for r in first if r["id_scheme"] == "ticker")
+    before = [
+        {**r, "valid_date": END, "valid_to": None}
+        if r["source_code"] == "private_history" and r["id_scheme"] != "source_symbol"
+        else r
+        for r in first
+    ]
+    qualified = {
+        **before[0],
+        "instrument_id": inst,
+        "id_scheme": "ticker",
+        "id_value": "DDD US",
+        "source_code": "openfigi",
+        "valid_date": END,
+        "valid_to": None,
+        "link_reason": None,
+    }
+    schema = build(obs, spans=sp).identifiers.schema
+    existing = pa.Table.from_pylist([*before, qualified], schema=schema)
+    again = build(obs, spans=sp, existing=existing, load_time=LATER).identifiers
+    rows = sorted(rows_of(again, id_value="DDD US"), key=lambda r: r["valid_date"])
+    assert [(r["valid_date"], r["valid_to"], r["source_code"]) for r in rows] == [
+        (date(2005, 1, 3), date(2015, 5, 30), "openfigi"),
+        (END, END, "openfigi"),
+    ]
