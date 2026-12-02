@@ -7,17 +7,14 @@ private topic) is never logged, returned or put in an exception.
 
 from __future__ import annotations
 
-import re
-
 import httpx
 
+from market_data.daily.tokenguard import contains_token
 from market_data.daily.verdict import CELL_CLASSES, Verdict
-from market_data.tokens import TOKEN_PREFIX
 
 __all__ = ["ntfy_message", "send_ntfy"]
 
 TIMEOUT_S = 10.0
-_PRIVATE = re.compile(rf"^{re.escape(TOKEN_PREFIX)}[0-9a-f]{{8,}}$")
 
 
 def ntfy_message(
@@ -27,8 +24,12 @@ def ntfy_message(
     title = f"market-data: {outcome}"
     if outcome == "error":
         return title, f"error: {error_type or 'unknown'}", "urgent"
-    if outcome != "degraded" or verdict is None:
+    if outcome == "ok":
         return title, "ok", "min"
+    if outcome != "degraded":
+        return "market-data: unknown", "unexpected outcome", "urgent"
+    if verdict is None:
+        return title, "degraded", "high"
     counts = [
         f"{c} {verdict.counts[c]}" for c in CELL_CLASSES if c != "ok" and verdict.counts.get(c)
     ]
@@ -41,7 +42,7 @@ def ntfy_message(
         lines.append("sessions: " + ", ".join(s.isoformat() for s in sessions))
     seen: set[str] = set()
     names: list[str] = []
-    for _, t in sorted((s, t) for s, t in cells if s is not None and t and not _PRIVATE.match(t)):
+    for _, t in sorted((s, t) for s, t in cells if s is not None and t and not contains_token(t)):
         if t not in seen:
             seen.add(t)
             names.append(t)
@@ -50,6 +51,8 @@ def ntfy_message(
         lines.append(", ".join(shown))
     if len(names) > len(shown):
         lines.append(f"and {len(names) - len(shown)} more")
+    if verdict.reasons:
+        lines.append("reasons: " + ", ".join(verdict.reasons))
     return title, "\n".join(lines), "high"
 
 

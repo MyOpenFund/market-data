@@ -108,3 +108,47 @@ def test_type_errors_name_key_only(tmp_path: Path, key: str, bad: Any) -> None:
     with pytest.raises(ValueError, match=key) as e:
         write_daily_report(tmp_path, "r", d)
     assert "Jan 5" not in str(e.value)
+
+
+@pytest.mark.parametrize(
+    "embedded",
+    ["missing t_0123456789abcdef0123", "a,t_0123456789abcdef0123,b", "x:t_0123456789abcdef0123zz"],
+)
+def test_embedded_token_refused(tmp_path: Path, embedded: str) -> None:
+    d = _data()
+    d["reasons"] = [embedded]
+    with pytest.raises(ValueError) as e:
+        write_daily_report(tmp_path, "r", d)
+    assert "t_0123" not in str(e.value)
+
+
+def test_token_shaped_key_redacted(tmp_path: Path) -> None:
+    d = _data()
+    d[TOKEN] = 1
+    with pytest.raises(ValueError) as e:
+        write_daily_report(tmp_path, "r", d)
+    assert "t_0123" not in str(e.value)
+
+
+@pytest.mark.parametrize(
+    "ntfy", ["https://ntfy.invalid/topic", "failed:/nas/x", "sent ", "failed:", "failed:a b"]
+)
+def test_ntfy_field_strict(tmp_path: Path, ntfy: str) -> None:
+    d = _data()
+    d["ntfy"] = ntfy
+    with pytest.raises(ValueError, match="ntfy"):
+        write_daily_report(tmp_path, "r", d)
+
+
+@pytest.mark.parametrize("err", ["/nas/private/x", "boom: failed", "", "a b", "https://x"])
+def test_error_field_identifier_only(tmp_path: Path, err: str) -> None:
+    d = _data()
+    d["error"] = err
+    with pytest.raises(ValueError, match="error"):
+        write_daily_report(tmp_path, "r", d)
+
+
+@pytest.mark.parametrize("rid", ["", "a/b", "..", "a..b", "x y", "r\n"])
+def test_run_id_validated(tmp_path: Path, rid: str) -> None:
+    with pytest.raises(ValueError, match="run_id"):
+        write_daily_report(tmp_path, rid, _data())

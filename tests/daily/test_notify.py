@@ -101,3 +101,36 @@ def test_send_ntfy_http_error() -> None:
 def test_no_url_off() -> None:
     assert send_ntfy(None, "t", "b", "min") == "off"
     assert send_ntfy("", "t", "b", "min") == "off"
+
+
+def test_fail_closed_priorities() -> None:
+    assert ntfy_message("degraded", None, None, 5) == ("market-data: degraded", "degraded", "high")
+    for bad in ("weird", "", "OK"):
+        title, body, prio = ntfy_message(bad, None, None, 5)
+        assert prio == "urgent"
+        assert not bad or bad not in title + body
+
+
+def test_degraded_reasons_and_embedded_token_dropped() -> None:
+    rows = [
+        ("a", date(2026, 1, 5), "missing", "x,t_0123456789abcdef0123"),
+        ("b", date(2026, 1, 5), "missing", "ok1"),
+    ]
+    _, body, _ = ntfy_message("degraded", _verdict(rows), None, 5)
+    assert "t_0123" not in body and "ok1" in body
+    assert body.splitlines()[-1] == "reasons: missing"
+
+
+def test_owned_client_uses_10s_timeout(monkeypatch) -> None:
+    import market_data.daily.notify as mod
+
+    seen: dict[str, object] = {}
+    real = httpx.Client
+
+    def factory(**kw: object) -> httpx.Client:
+        seen.update(kw)
+        return real(transport=httpx.MockTransport(lambda r: httpx.Response(204)))
+
+    monkeypatch.setattr(mod.httpx, "Client", factory)
+    assert send_ntfy(URL, "t", "b", "min") == "sent"
+    assert seen["timeout"] == 10.0

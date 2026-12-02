@@ -16,12 +16,13 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from market_data.tokens import TOKEN_PREFIX
+from market_data.daily.tokenguard import contains_token
 
 __all__ = ["write_daily_report"]
 
 MD_MAX_GAPS = 50
-_PRIVATE = re.compile(rf"^{re.escape(TOKEN_PREFIX)}[0-9a-f]{{8,}}$")
+_RUN_ID = re.compile(r"[0-9A-Za-z_.-]+")
+_NTFY = re.compile(r"sent|off|failed:[A-Za-z_][A-Za-z0-9_]*")
 _OUTCOMES = ("ok", "degraded", "error")
 _GAP_KEYS = ("instrument_id", "session", "cls", "ticker")
 
@@ -71,14 +72,14 @@ _CHECKS: dict[str, Any] = {
     "to_recheck": _is_int,
     "foreign_pending": _is_int,
     "publish": _int_map,
-    "ntfy": lambda v: isinstance(v, str) and (v in ("sent", "off") or v.startswith("failed:")),
-    "error": lambda v: v is None or isinstance(v, str),
+    "ntfy": lambda v: isinstance(v, str) and _NTFY.fullmatch(v) is not None,
+    "error": lambda v: v is None or (isinstance(v, str) and v.isidentifier()),
 }
 
 
 def _has_token(v: Any) -> bool:
     if isinstance(v, str):
-        return bool(_PRIVATE.match(v))
+        return contains_token(v)
     if isinstance(v, Mapping):
         return any(_has_token(k) or _has_token(x) for k, x in v.items())
     if isinstance(v, (list, tuple)):
@@ -88,10 +89,10 @@ def _has_token(v: Any) -> bool:
 
 def _validate(data: Mapping[str, Any]) -> None:
     for key in data:
+        if not isinstance(key, str) or contains_token(key):
+            raise ValueError("report: unknown key (redacted)")
         if key not in _CHECKS:
-            raise ValueError(
-                f"report: unknown key {key!r}" if isinstance(key, str) else "report: unknown key"
-            )
+            raise ValueError(f"report: unknown key {key!r}")
     for key, check in _CHECKS.items():
         if key not in data:
             raise ValueError(f"report: missing key {key!r}")
@@ -137,6 +138,8 @@ def _markdown(run_id: str, d: Mapping[str, Any]) -> str:
 
 def write_daily_report(reports: Path, run_id: str, data: Mapping[str, Any]) -> tuple[Path, Path]:
     """Validate ``data`` then write ``daily-<run_id>-report.json`` and ``.md`` (atomic)."""
+    if not _RUN_ID.fullmatch(run_id) or ".." in run_id:
+        raise ValueError("report: invalid run_id")
     _validate(data)
     reports.mkdir(parents=True, exist_ok=True)
     js = reports / f"daily-{run_id}-report.json"
