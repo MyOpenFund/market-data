@@ -571,3 +571,100 @@ def test_failing_clock_is_an_error_report(daily_world):
     result = w.run(deps=w.deps(now=broken))
     assert (result.outcome, result.exit_code) == ("error", 2)
     assert _report(w)["error"] == "RuntimeError"
+
+
+# --- fix round 2: OpenFIGI through the run, manual mapping through the deps -----------------------
+
+
+def test_openfigi_through_the_run_never_starves(daily_world, fake_figi):
+    w = daily_world
+    extra = [f"X{i:02d}" for i in range(1, 7)]
+    w.massive.extra = extra  # priced, in no tickers list: only OpenFIGI maps them
+    w.massive.no_figi = {"DDD"}  # a member listed without its composite FIGI
+    w.catch_up(w.cal.due[-6], figi=fake_figi(refuse={"DDD"}))  # X01..X06 mapped, DDD not
+    ids = w.read("instrument_identifiers")
+    mapped = {v for v in ids["id_value"].to_pylist() if v.startswith("massive:X")}
+    assert mapped == {f"massive:{t}" for t in extra}
+    asked: list[str] = []
+    for night in w.cal.due[-5:-2]:
+        client = fake_figi(refuse={"DDD"})  # DDD stays unmapped: the groups stay stable
+        deps = w.deps(openfigi=lambda c=client: c)
+        result = w.run(deps=deps, openfigi_max_jobs=3, publication_delay=w.cal.delay_until(night))
+        assert result.outcome != "error", result.line
+        sent = [t for call in client.sent for t in call]
+        assert len(sent) == 3 and _report(w)["calls"]["openfigi_jobs"] == 3
+        assert sent[0] == "DDD"  # the member's unmapped ticker comes first, every night
+        asked += sent[1:]
+    # 6 mapped tickers needing extension, 2 slots a night: three nights ask each once
+    assert sorted(asked) == extra
+
+
+def test_manual_mapping_through_the_deps(daily_world):
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+    path = w.paths["reports"].parent / "manual.csv"
+    with path.open("w", newline="") as fh:
+        out = csv.writer(fh)
+        out.writerow(
+            ["source_code", "source_symbol", "instrument_id", "composite_figi", "valid_date",
+             "valid_to", "link_reason"]
+        )  # fmt: skip
+        out.writerow(
+            ["massive", "AAAOLD", w.instrument_of("AAA"), "", w.cal.history[0].isoformat(),
+             w.cal.history[-4].isoformat(), "manual"]
+        )  # fmt: skip
+    assert _manual_rows(w) == []
+    assert w.run(deps=w.deps(manual_mapping=path)).exit_code == 0
+    assert [r["id_value"] for r in _manual_rows(w)] == ["massive:AAAOLD"]
+
+
+def test_symbols_due_when_one_list_is_old(daily_world):
+    import json as _json
+
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+    old = (datetime.now(UTC) - timedelta(days=10)).isoformat()
+    for sidecar in w.paths["archive"].rglob("symbols/*.json"):
+        if b'"active": "false"' in sidecar.with_suffix(".bin").read_bytes():
+            meta = _json.loads(sidecar.read_text())
+            sidecar.write_text(_json.dumps({**meta, "fetched_at": old}))
+    assert w.run().exit_code == 0  # the active list is fresh, the inactive one 10 days old
+    assert len(_symbol_requests(w)) == 2
+
+
+def test_dry_run_failing_close_is_an_error(daily_world):
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+
+    def make():
+        adapter = w.massive.make()
+
+        def boom():
+            raise OSError("close failed")
+
+        adapter.close = boom
+        return adapter
+
+    result = w.run(write=False, deps=w.deps(massive=make))
+    assert (result.outcome, result.exit_code) == ("error", 2)
+    assert "OSError" in result.line and w.reports() == []
+
+
+def test_bare_error_report_keeps_counts(daily_world, monkeypatch):
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+    real = run_module.validate_daily_report
+    calls = []
+
+    def first_fails(data):
+        calls.append(1)
+        if len(calls) == 1:
+            raise ValueError("report: invalid value for key 'gaps'")
+        real(data)
+
+    monkeypatch.setattr(run_module, "validate_daily_report", first_fails)
+    assert w.run().exit_code == 2
+    report = _report(w)
+    assert report["sessions_done"] == [w.cal.due[-1].isoformat()]
+    assert report["publish"]["batches"] > 0 and report["steps"]
+    assert report["gaps"] == [] and report["counts"] == {}

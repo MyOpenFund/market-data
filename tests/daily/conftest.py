@@ -2,6 +2,7 @@
 
 - ``make_prices``: a ``prices``-schema table from ``(source_code, valid_date)`` pairs.
 - ``no_network``: any real HTTP transport raises (fake transports only).
+- ``fake_figi``: a fake OpenFIGI client class (``FakeFigi``) recording the tickers it is sent.
 - ``daily_world``: a file-catalogue store with the market contracts and ``sources`` approved, a
   synthetic history export under source ``my_export`` (index ``IDX1``, members AAA, BBB, CCC and
   DDD, the newest snapshot about three weeks back), loaded, mapped and published through the CLI;
@@ -71,6 +72,12 @@ def make_prices() -> Callable[[Iterable[tuple[str, date]]], pa.Table]:
 
 
 @pytest.fixture
+def fake_figi() -> type:
+    """The fake OpenFIGI client class (``FakeFigi``)."""
+    return FakeFigi
+
+
+@pytest.fixture
 def no_network(monkeypatch):
     """Every real HTTP transport raises: a test may only reach fake (Mock) transports."""
 
@@ -82,7 +89,7 @@ def no_network(monkeypatch):
 
 def close(symbol: str, day: date) -> float:
     n = day.toordinal()
-    return round(BASE[symbol] * (1.0 + 0.03 * math.sin((n + len(symbol)) / 5.0)), 2)
+    return round(BASE.get(symbol, 10.0) * (1.0 + 0.03 * math.sin((n + len(symbol)) / 5.0)), 2)
 
 
 class Calendar:
@@ -151,12 +158,16 @@ def write_export(directory: Path, cal: Calendar) -> None:
 
 class FakeMassive:
     """Massive answers for every ticker of ``FIGI``; ``empty_days`` answer empty, ``absent``
-    leaves a ticker out of the grouped answers from a date on. ``requests``: every path asked."""
+    leaves a ticker out of the grouped answers from a date on; ``extra`` tickers are priced but
+    in no tickers list, ``no_figi`` tickers are listed without a composite FIGI (both reach
+    OpenFIGI). ``requests``: every path asked."""
 
     def __init__(self) -> None:
         self.requests: list[str] = []
         self.empty_days: set[date] = set()
         self.absent: dict[str, date] = {}
+        self.extra: list[str] = []
+        self.no_figi: set[str] = set()
         self._tick = iter(range(10**9))
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -167,7 +178,7 @@ class FakeMassive:
             day = date.fromisoformat(path.rsplit("/", 1)[1])
             stamp = int(datetime(day.year, day.month, day.day, 21, tzinfo=UTC).timestamp() * 1000)
             names = [] if day in self.empty_days else [
-                t for t in FIGI if t not in self.absent or day < self.absent[t]
+                t for t in [*FIGI, *self.extra] if t not in self.absent or day < self.absent[t]
             ]  # fmt: skip
             rows = [
                 {"T": t, "o": close(t, day), "h": close(t, day), "l": close(t, day),
@@ -179,7 +190,8 @@ class FakeMassive:
         if path.endswith("/reference/tickers"):
             if request.url.params["active"] == "true":
                 rows = [
-                    {"ticker": t, "market": "stocks", "active": True, "composite_figi": f}
+                    {"ticker": t, "market": "stocks", "active": True}
+                    | ({} if t in self.no_figi else {"composite_figi": f})
                     for t, f in FIGI.items()
                 ]
             else:
@@ -202,6 +214,45 @@ class FakeMassive:
 
     def grouped(self) -> list[str]:
         return [p for p in self.requests if "/aggs/grouped/" in p]
+
+
+class FakeFigi:
+    """An OpenFIGI client: a composite FIGI for every ticker (``FIGI``'s, else one from the
+    ticker's last two characters), "no identifier found" for ``refuse``. ``sent``: the tickers
+    of each ``map`` call."""
+
+    keyed = True
+
+    def __init__(self, refuse: set[str] = frozenset()) -> None:
+        self.refuse = set(refuse)
+        self.sent: list[list[str]] = []
+
+    @staticmethod
+    def figi(ticker: str) -> str:
+        return FIGI.get(ticker) or f"BBG000SYNX{ticker[-2:]}"  # extra tickers: X01, X02...
+
+    def map(self, jobs):
+        self.sent.append([j["idValue"] for j in jobs])
+        return [
+            {"warning": "No identifier found."}
+            if j["idValue"] in self.refuse
+            else {
+                "data": [
+                    {
+                        "figi": self.figi(j["idValue"]),
+                        "compositeFIGI": self.figi(j["idValue"]),
+                        "ticker": j["idValue"],
+                        "exchCode": "US",
+                        "securityType": "Common Stock",
+                        "marketSector": "Equity",
+                    }
+                ]
+            }  # fmt: skip
+            for j in jobs
+        ]
+
+    def close(self) -> None:
+        pass
 
 
 class FakeTiingo:
@@ -298,9 +349,10 @@ class DailyWorld:
 
         return run_daily(self.config(**overrides), deps or self.deps(), write=write)
 
-    def catch_up(self, end: date, start: date | None = None) -> None:
+    def catch_up(self, end: date, start: date | None = None, figi: FakeFigi | None = None) -> None:
         """The Massive catch-up (spec §6.1) from ``start`` (default: four sessions before the
-        history's end) to ``end``, through the CLI, then published."""
+        history's end) to ``end``, through the CLI, then published; ``figi``: the map asks this
+        fake OpenFIGI client (``map --openfigi``)."""
         start = start or self.cal.history[-4]
         for kind, extra in (
             ("symbols", ()),
@@ -310,7 +362,17 @@ class DailyWorld:
             assert (
                 cli.main(["fetch", "--write", "--source", "massive", "--kind", kind, *extra]) == 0
             )
-        assert cli.main(["map", "--write"]) in (0, 1)
+        if figi is None:
+            assert cli.main(["map", "--write"]) in (0, 1)
+        else:
+            from market_data.resolve import openfigi
+
+            original = openfigi.OpenFigiClient
+            openfigi.OpenFigiClient = type("Fake", (), {"from_env": staticmethod(lambda: figi)})
+            try:
+                assert cli.main(["map", "--write", "--openfigi"]) in (0, 1)
+            finally:
+                openfigi.OpenFigiClient = original
         publish(self.cfg)
         assert cli.main(["build", "--write", "--source", "massive"]) in (0, 1)
         publish(self.cfg)

@@ -6,6 +6,7 @@ from a literal here.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -85,11 +86,14 @@ class StoreView:
 
 def read_window(config: DailyConfig, as_of: datetime, mic: str = DEFAULT_MIC) -> tuple[date, date]:
     """The dates every price and action read of the run covers: from the session
-    ``max_catchup_sessions + gap_retry_sessions + 2`` sessions back to today. Every session the
+    ``max_catchup_sessions + gap_retry_sessions + 2`` sessions, plus the sessions the
+    publication delay can hold back, back to today. Every session the
     run can check (to do, retried, and the one before them for the first move) lies inside;
     no priced session inside means more than the catch-up bound to do."""
     today = as_of.astimezone(UTC).date()
-    count = config.max_catchup_sessions + config.gap_retry_sessions + 2
+    # sessions closed but still held back by the publication delay sit after the last due one
+    held = math.ceil(config.publication_delay.total_seconds() / 86400) + 1
+    count = config.max_catchup_sessions + config.gap_retry_sessions + 2 + held
     return sessions_before(today + timedelta(days=1), count, floor=None, mic=mic)[0], today
 
 
@@ -488,18 +492,60 @@ def market_pending(landing: Path) -> int:
     return count
 
 
+def spelling(ticker: str) -> str:
+    """A ticker compared across spellings: upper-case, ``.`` ``/`` and ``-`` taken as one
+    (``BRK.B``, ``BRK/B`` and ``brk-b`` are the same class share)."""
+    return ticker.upper().replace(".", "-").replace("/", "-")
+
+
+_INDEX_EPOCH = date(2020, 1, 1)
+
+
+def session_index(day: date, mic: str = DEFAULT_MIC) -> int:
+    """The number of ``mic`` sessions from 2020-01-01 to ``day`` included: consecutive sessions
+    give consecutive numbers (the night ordinal of the OpenFIGI rotation)."""
+    return _sessions(mic, _INDEX_EPOCH, day).num_rows
+
+
+def needing_extension(identifiers: pa.Table, code: str, fetched: Sequence[date]) -> set[str]:
+    """The daily source's mapped tickers whose published windows leave one of ``fetched`` (the
+    sessions fetched this run) uncovered: an OpenFIGI answer is what extends them."""
+    rows = mapping_rows(identifiers, code).to_pylist()
+    windows: dict[str, list[tuple[date, date | None]]] = {}
+    for r in rows:
+        windows.setdefault(r["id_value"].partition(":")[2], []).append(
+            (r["valid_date"], r["valid_to"])
+        )
+    return {
+        ticker
+        for ticker, spans in windows.items()
+        if any(not any(a <= d and (b is None or d < b) for a, b in spans) for d in fetched)
+    }
+
+
+def _rotate(items: list[int], step: int) -> list[int]:
+    if not items:
+        return items
+    k = step % len(items)
+    return items[k:] + items[:k]
+
+
 class CappedFigi:
     """An OpenFIGI client asking at most ``max_jobs`` jobs a run (spec §6.2.6), in this order:
 
     1. the plain tickers of the verdict's current members that have no daily-source mapping
        (a member's gap is what the night must close first);
-    2. the tickers that already have a published daily-source mapping (a present-time answer
-       is what extends their window to tonight's sessions);
-    3. the rest, rotated by ``offset`` (the night's ordinal): each night starts further along
-       the list, so no ticker waits forever behind the same first ones.
+    2. the mapped tickers whose published window does not cover the sessions fetched this run
+       (``needing_extension``: a present-time answer is what extends them);
+    3. every other ticker.
 
-    Jobs not sent read as "no identifier found" (``NOT_ASKED``): the series stays unresolved
-    this night, as without OpenFIGI. ``asked`` counts the jobs sent."""
+    Tickers are compared by ``spelling`` (a class share stays in its group whatever its
+    punctuation). Inside each group the jobs are rotated by ``night`` (the run's session
+    ordinal, ``session_index``) times the slots that group gets this run, so consecutive nights
+    ask consecutive slices: a group of N jobs given s slots is covered in about N / s nights,
+    never starved behind the same leading jobs. A later group only gets the slots the earlier
+    ones leave. Jobs not sent read as "no identifier found" (``NOT_ASKED``): the series stays
+    unresolved this night, as without OpenFIGI. ``asked`` counts the jobs sent."""
 
     NOT_ASKED = {"warning": "not asked this run (per-run cap)"}
 
@@ -509,24 +555,26 @@ class CappedFigi:
         max_jobs: int,
         *,
         members_unmapped: set[str],
-        mapped: set[str],
-        offset: int,
+        needing: set[str],
+        night: int,
     ) -> None:
-        self._client, self._max = client, max_jobs
-        self._first, self._mapped, self._offset = members_unmapped, mapped, offset
+        self._client, self._max, self._night = client, max_jobs, night
+        self._first = {spelling(t) for t in members_unmapped}
+        self._needing = {spelling(t) for t in needing}
         self.asked = 0
 
     def order(self, jobs: Sequence[Mapping[str, Any]]) -> list[int]:
-        """Job positions in asking order."""
+        """Job positions in asking order (see the class docstring)."""
         groups: tuple[list[int], list[int], list[int]] = ([], [], [])
         for i, job in enumerate(jobs):
-            ticker = job.get("idValue")
-            groups[0 if ticker in self._first else 1 if ticker in self._mapped else 2].append(i)
-        rest = groups[2]
-        if rest:
-            k = self._offset % len(rest)
-            rest = rest[k:] + rest[:k]
-        return [*groups[0], *groups[1], *rest]
+            ticker = spelling(str(job.get("idValue", "")))
+            groups[0 if ticker in self._first else 1 if ticker in self._needing else 2].append(i)
+        slots = max(0, self._max - self.asked)
+        out: list[int] = []
+        for group in groups:
+            out += _rotate(group, self._night * slots)
+            slots = max(0, slots - len(group))
+        return out
 
     def map(self, jobs: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         chosen = self.order(jobs)[: max(0, self._max - self.asked)]

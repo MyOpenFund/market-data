@@ -88,14 +88,18 @@ def check(
                 closer()
     except Exception as exc:  # noqa: BLE001 - the type only
         problems.append(f"daily-source adapter: unavailable ({type(exc).__name__})")
+    view = None
     try:
         now = deps.now()
-        view = _steps.read_store(
-            deps.store_config, now, _steps.read_window(config, now), config.verdict_indices
-        )
-    except Exception as exc:  # noqa: BLE001 - the type only: a message may hold the catalogue
-        problems.append(f"catalogue: unreachable ({type(exc).__name__})")
+        window = _steps.read_window(config, now)
+    except Exception as exc:  # noqa: BLE001 - the type only
+        problems.append(f"clock: unusable ({type(exc).__name__})")
     else:
+        try:
+            view = _steps.read_store(deps.store_config, now, window, config.verdict_indices)
+        except Exception as exc:  # noqa: BLE001 - the type only: a message may hold the catalogue
+            problems.append(f"catalogue: unreachable ({type(exc).__name__})")
+    if view is not None:
         if view.fingerprints.differs:
             notes.append(
                 "contract fingerprints differ from the approved ones (the publisher decides): "

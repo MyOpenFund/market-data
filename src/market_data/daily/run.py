@@ -7,9 +7,9 @@
    before any write) and the explicit precedences (``derive_precedence``).
 2. Leftover market batches of an interrupted run are published first (a dump before).
 3. Sessions to do (from the store's prices), the members as known now, and the checked sessions:
-   those plus the last ``gap_retry_sessions`` sessions before them, never before the store's
-   first priced session (none to do: the last ones up to the newest priced session, at least
-   one).
+   those plus the last ``gap_retry_sessions`` sessions before them, never before the first
+   session priced inside the read window (none to do: the last ones up to the newest priced
+   session, at least one).
 4. The verdict on what is stored; the daily source: one grouped call per session to do, plus
    each retried session that holds a ``session_not_published`` member cell (non-ok, no
    daily-source price at all); its actions over ``[first fetched session - lookback, today +
@@ -411,7 +411,7 @@ class _Night:
             self._evidence = None  # new lists: new delisting and aliveness proofs
             fetched = True
         if fetched:
-            self.map(view, ctx)
+            self.map(view, ctx, plan.fetch)
             self.publish()
             view = self.view()
         if plan.fetch:
@@ -471,7 +471,7 @@ class _Night:
         self.publish()
         return self.evaluate(ctx, plan.checked)
 
-    def map(self, view: StoreView, ctx: Context) -> None:
+    def map(self, view: StoreView, ctx: Context, fetched: list[date]) -> None:
         code, archive = self.daily.source_code, self.deps.archive
         observations = pipeline.archive_observations(archive, self.daily)
         spans = (
@@ -485,13 +485,14 @@ class _Night:
                 for v in _steps.mapping_rows(view.identifiers, code)["id_value"].to_pylist()
             }
             today = self.now.astimezone(UTC).date()
+            members = _steps.member_tickers(view, self.members(view, ctx), today)
+            spelled = {_steps.spelling(t) for t in mapped}
             capped = _steps.CappedFigi(
                 client,
                 self.config.openfigi_max_jobs,
-                members_unmapped=_steps.member_tickers(view, self.members(view, ctx), today)
-                - mapped,
-                mapped=mapped,
-                offset=today.toordinal(),
+                members_unmapped={t for t in members if _steps.spelling(t) not in spelled},
+                needing=_steps.needing_extension(view.identifiers, code, fetched),
+                night=_steps.session_index(max(fetched) if fetched else today),
             )
         try:
             self.rec.step(
@@ -572,6 +573,7 @@ def run_daily(config: DailyConfig, deps: DailyDeps, *, write: bool) -> DailyResu
     ev: _steps.Evaluation | None = None
     error: BaseException | None = None
     night: _Night | None = None
+    dry: DailyResult | None = None
     run_id = pipeline.new_run_id("daily", datetime.now(UTC))
     try:
         now = deps.now()
@@ -586,10 +588,11 @@ def run_daily(config: DailyConfig, deps: DailyDeps, *, write: bool) -> DailyResu
             line = f"daily: {outcome} (dry run) {plan_line}" + (
                 f" reasons={reasons}" if reasons else ""
             )
-            return DailyResult(outcome, EXIT[outcome], (), line)
-        ev = night.write()
-        if night.dump is not None:
-            prune_dumps(deps.backups, config.dump_retention_days, now)
+            dry = DailyResult(outcome, EXIT[outcome], (), line)
+        else:
+            ev = night.write()
+            if night.dump is not None:
+                prune_dumps(deps.backups, config.dump_retention_days, now)
     except Exception as exc:  # noqa: BLE001 - doctrine: every failure ends in an error report
         error = exc
     finally:
@@ -598,8 +601,13 @@ def run_daily(config: DailyConfig, deps: DailyDeps, *, write: bool) -> DailyResu
                 night.close()
             except Exception as exc:  # noqa: BLE001 - a failed close is a run error too
                 error = error or exc
-    if error is not None and not write:
-        return DailyResult("error", EXIT["error"], (), f"daily: error (dry run) {_message(error)}")
+    if not write:  # a failing close is an error too: never lost behind a dry run's result
+        if error is not None:
+            return DailyResult(
+                "error", EXIT["error"], (), f"daily: error (dry run) {_message(error)}"
+            )
+        assert dry is not None
+        return dry
     return _finish(config, deps, rec, run_id, ev, error)
 
 
@@ -628,6 +636,23 @@ def _report_data(
     }
 
 
+def _bare_report(rec: _Record, error_type: str) -> dict[str, Any]:
+    """The error report of a run whose report data did not validate: the run's step lines,
+    publish counts and sessions done when they validate on their own, nothing else."""
+    kept = _Record(
+        steps=list(rec.steps),
+        publish=dict(rec.publish),
+        sessions_done=list(rec.sessions_done),
+        calls=dict(rec.calls),
+    )
+    data = _report_data(kept, None, "error", error_type)
+    try:
+        validate_daily_report(data)
+    except ValueError:
+        data = _report_data(_Record(), None, "error", error_type)
+    return data
+
+
 def _finish(
     config: DailyConfig,
     deps: DailyDeps,
@@ -645,7 +670,7 @@ def _finish(
         validate_daily_report(data)
     except ValueError as exc:  # never sent nor written as is: a bare error report instead
         error, outcome, ev, verdict = exc, "error", None, None
-        data = _report_data(_Record(), None, outcome, type(exc).__name__)
+        data = _bare_report(rec, type(exc).__name__)
     error_type = None if error is None else type(error).__name__
     title, body, priority = ntfy_message(outcome, verdict, error_type, config.ntfy_max_names)
     data["ntfy"] = send_ntfy(config.ntfy_url, title, body, priority, client=deps.http)
