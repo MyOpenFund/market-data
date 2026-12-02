@@ -520,7 +520,9 @@ this repository: the workflow's own token may not create a tag once `main` chang
 `.github/workflows/` (an automated GitHub Actions bump, for instance). Without the secret, or when it cannot read
 the repository, the run stops before publishing; there is no fallback to the workflow's token. A
 tag pushed with that token starts the workflow again; the release writes a mark in the tag
-annotation and that second run skips every job. The PyPI upload skips files already there, so
-after a partial failure re-run the failed job or run the workflow again.
+annotation and that second run skips every job. The PyPI upload skips files already there: if
+PyPI got the package but the tag is missing, re-run the failed job or run the workflow again; if
+the tag exists but the Release is missing, re-run only the failed `github-release` job (a new run
+stops at the existing tag).
 
 MIT licensed.

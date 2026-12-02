@@ -46,6 +46,8 @@ def _step(job: str, name: str) -> dict:
 def _tools() -> None:
     for tool in ("bash", "jq", "git"):
         if shutil.which(tool) is None:
+            if os.environ.get("CI"):  # never pass vacuously in CI
+                pytest.fail(f"needs {tool}")
             pytest.skip(f"needs {tool}")
 
 
@@ -122,7 +124,7 @@ def test_the_mark_is_one_workflow_value_used_by_the_tag_and_the_check():
         in tag_run["run"]
     )
     check = _step("trigger", "Skip a tag created by a release run")["run"]
-    assert 'grep -qF "$TAG_MARK"' in check
+    assert '*"$TAG_MARK"*)' in check
 
 
 def test_every_job_but_the_check_waits_for_it_and_a_skipped_build_skips_them_all():
@@ -225,7 +227,8 @@ def test_the_check_fails_closed_when_the_tag_cannot_be_read(tmp_path):
     result, values = _run_trigger(tmp_path, "push")
     assert result.returncode == 1
     assert values == {}
-    assert "HTTP 404" in result.stdout
+    assert "HTTP 404" in result.stdout + result.stderr
+    assert "cannot check the origin" in result.stdout
 
 
 def test_the_check_fails_closed_when_the_annotation_cannot_be_read(tmp_path):
@@ -233,6 +236,42 @@ def test_the_check_fails_closed_when_the_annotation_cannot_be_read(tmp_path):
     result, values = _run_trigger(tmp_path, "push", ref, None)
     assert result.returncode == 1
     assert values == {}
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "<html>Service unavailable</html>",
+        "",
+        "{}",
+        json.dumps({"ref": "refs/tags/v9.9.9"}),
+        json.dumps({"object": {"type": None, "sha": "a" * 40}}),
+        json.dumps({"object": {"type": "tree", "sha": "a" * 40}}),
+        json.dumps({"object": {"type": "tag"}}),
+    ],
+)
+def test_the_check_fails_closed_on_an_unexpected_tag_lookup(tmp_path, ref):
+    result, values = _run_trigger(tmp_path, "push", ref, json.dumps({"message": "v9.9.9"}))
+    assert result.returncode == 1, result.stdout
+    assert values == {}
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    ["not json", "{}", json.dumps({"message": None}), json.dumps({"message": 3})],
+)
+def test_the_check_fails_closed_on_an_unexpected_annotation(tmp_path, annotation):
+    ref, _ = _annotated("")
+    result, values = _run_trigger(tmp_path, "push", ref, annotation)
+    assert result.returncode == 1, result.stdout
+    assert values == {}
+
+
+def test_an_empty_hand_annotation_releases(tmp_path):
+    ref, annotation = _annotated("")
+    result, values = _run_trigger(tmp_path, "push", ref, annotation)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert values == {"release": "true"}
 
 
 def _git(*args: str, cwd: Path, env: dict) -> str:
@@ -301,7 +340,11 @@ def test_the_tag_the_release_job_pushes_stops_the_run_it_starts(tmp_path):
 # ---- the token checks, run ---------------------------------------------------
 
 
-def _run_token_step(tmp_path: Path, job: str, name: str, token: str, gh_status: int = 0):
+def _run_token_step(
+    tmp_path: Path, job: str, name: str, token: str, gh_status: int = 0, probe: str = "HTTP 422"
+):
+    """Stub `gh`: the repository read exits `gh_status`; the write probe answers `probe`
+    (an error text, or "created" for an accepted POST)."""
     _tools()
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
@@ -311,6 +354,13 @@ def _run_token_step(tmp_path: Path, job: str, name: str, token: str, gh_status: 
         f'[ "$GH_TOKEN" = "{token}" ] || {{ echo "wrong token" >&2; exit 3; }}\n'
         f"[ {gh_status} -eq 0 ] || "
         f"{{ echo 'gh: Bad credentials (HTTP 401)' >&2; exit {gh_status}; }}\n"
+        'if [ "$2" = "-X" ] && [ "$3" = POST ]; then\n'
+        '  case "$4" in */git/refs) ;; *) echo "unexpected: $*" >&2; exit 2 ;; esac\n'
+        '  case "$*" in *sha=0000000000000000000000000000000000000000*) ;; '
+        '*) echo "probe with a real sha: $*" >&2; exit 2 ;; esac\n'
+        f'  [ "{probe}" = created ] && {{ echo "{{}}"; exit 0; }}\n'
+        f'  echo "gh: probe refused ({probe})" >&2; exit 1\n'
+        "fi\n"
         'echo \'{"full_name": "MyOpenFund/example"}\'\n',
         encoding="utf-8",
     )
@@ -341,6 +391,25 @@ def test_a_token_that_cannot_read_the_repository_stops_the_build(tmp_path):
 def test_a_working_token_passes_the_build_check(tmp_path):
     result = _run_token_step(tmp_path, "build", "Check the release token", "dummy-token")
     assert result.returncode == 0, result.stdout + result.stderr
+    assert "may write its refs" in result.stdout
+
+
+@pytest.mark.parametrize("probe", ["HTTP 403", "HTTP 404", "HTTP 401"])
+def test_a_token_that_may_not_write_refs_stops_the_build(tmp_path, probe):
+    result = _run_token_step(
+        tmp_path, "build", "Check the release token", "dummy-token", probe=probe
+    )
+    assert result.returncode == 1
+    assert "Contents: Read and write" in result.stdout and probe in result.stdout
+    assert "dummy-token" not in result.stdout + result.stderr
+
+
+def test_an_accepted_write_probe_stops_the_build(tmp_path):
+    result = _run_token_step(
+        tmp_path, "build", "Check the release token", "dummy-token", probe="created"
+    )
+    assert result.returncode == 1
+    assert "never should be" in result.stdout
 
 
 def test_the_release_job_stops_without_the_token(tmp_path):

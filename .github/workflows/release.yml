@@ -14,7 +14,8 @@ name: release
 # falls back to the job token. A tag pushed with that token starts this workflow
 # again (a job-token push would not): the `trigger` job reads the tag annotation
 # and skips every other job when a release run created the tag. PyPI uploads skip
-# files already there, so a re-run after a partial failure goes to the end.
+# files already there: published without a tag, dispatch again or re-run the failed
+# job; tag pushed without a Release, re-run the failed github-release job only.
 # The direct-reference guard fails the build while pyproject.toml pins a dependency by git URL
 # (or keeps allow-direct-references): PyPI refuses such metadata.
 on:
@@ -62,26 +63,28 @@ jobs:
             echo "release=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if ! ref="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" 2>&1)"; then
-            echo "cannot read the tag $TAG, so its origin cannot be checked: $ref"
-            exit 1
-          fi
-          message=""
-          if [ "$(printf '%s' "$ref" | jq -r '.object.type')" = "tag" ]; then
-            object="$(printf '%s' "$ref" | jq -r '.object.sha')"
-            if ! annotation="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$object" 2>&1)"; then
-              echo "cannot read the annotation of the tag $TAG: $annotation"
-              exit 1
-            fi
-            message="$(printf '%s' "$annotation" | jq -r '.message')"
-          fi
-          if printf '%s\n' "$message" | grep -qF "$TAG_MARK"; then
-            echo "tag $TAG was created by a release run: nothing to build, publish or release"
-            echo "release=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag $TAG was pushed by hand: release it"
-            echo "release=true" >> "$GITHUB_OUTPUT"
-          fi
+          # Every answer is parsed in a plain assignment, so any unexpected shape stops the run.
+          fail() { echo "cannot check the origin of the tag $TAG: $1"; exit 1; }
+          ref="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG")" || fail "the tag lookup failed"
+          type="$(printf '%s' "$ref" | jq -er '.object.type | strings')" || fail "unreadable tag lookup: $ref"
+          case "$type" in
+            commit)
+              message="" ;;
+            tag)
+              object="$(printf '%s' "$ref" | jq -er '.object.sha | strings')" || fail "no tag object in: $ref"
+              annotation="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$object")" || fail "the annotation lookup failed"
+              message="$(printf '%s' "$annotation" | jq -er '.message | strings')" || fail "unreadable annotation: $annotation" ;;
+            *)
+              fail "unexpected object type '$type'" ;;
+          esac
+          case "$message" in
+            *"$TAG_MARK"*)
+              echo "tag $TAG was created by a release run: nothing to build, publish or release"
+              echo "release=false" >> "$GITHUB_OUTPUT" ;;
+            *)
+              echo "tag $TAG was pushed by hand: release it"
+              echo "release=true" >> "$GITHUB_OUTPUT" ;;
+          esac
 
   build:
     needs: trigger
@@ -116,7 +119,18 @@ jobs:
             echo "RELEASE_TOKEN cannot read $GITHUB_REPOSITORY (expired, revoked or not granted this repository), so nothing was published: $answer"
             exit 1
           fi
-          echo "RELEASE_TOKEN reaches $GITHUB_REPOSITORY"
+          # Write probe: creating a ref to a commit that cannot exist is refused with 422 when
+          # the token may write refs, 403/404 when it may not. Nothing is created either way.
+          # The Workflows permission cannot be probed without a side effect.
+          if probe="$(GH_TOKEN="$RELEASE_TOKEN" gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref=refs/tags/release-token-probe -f sha=0000000000000000000000000000000000000000 2>&1 > /dev/null)"; then
+            echo "the write probe of RELEASE_TOKEN was accepted, which it never should be: check refs/tags/release-token-probe"
+            exit 1
+          fi
+          case "$probe" in
+            *"HTTP 422"*) echo "RELEASE_TOKEN reaches $GITHUB_REPOSITORY and may write its refs" ;;
+            *) echo "RELEASE_TOKEN may not write the refs of $GITHUB_REPOSITORY (it needs Contents: Read and write), so nothing was published: $probe"; exit 1 ;;
+          esac
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
