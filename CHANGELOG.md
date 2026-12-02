@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.2.0 (2026-12-02)
+
+The daily job.
+
+- **New command `market-data daily [--write] [--check] [--allow-degraded]`:** one run covers the
+  sessions closed and published since the last run (symbols, prices, corporate actions, mapping,
+  publication, build, coverage verdict), writes a JSON and a Markdown report, and notifies.
+  Dry run unless `--write`; `--check` validates the configuration and the environment only.
+  Exit codes: 0 ok, 1 degraded (0 with `--allow-degraded`), 2 error.
+- **Configuration:** every parameter is an environment variable with a default (`MOF_DAILY_*`),
+  plus `MOF_MARKET_EXCEPTIONS` (reviewed exceptions file) and `NTFY_URL`. See the README.
+- **Container image** (`ghcr.io/myopenfund/market-data`) with a built-in scheduler, built by a new
+  `image` workflow, and a compose recipe with a `.env.example` under `deploy/nas/`.
+
+Upgrading: no contract change; nothing runs unless you start the daily job.
+
 ## 0.1.2 (2026-12-02)
 
 Decimal volumes.

@@ -1,0 +1,132 @@
+"""The NAS recipe stays consistent with the daily-job configuration and leaks nothing."""
+
+from __future__ import annotations
+
+import re
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+from market_data.daily.config import _SPEC
+
+ROOT = Path(__file__).resolve().parent.parent
+COMPOSE = ROOT / "deploy" / "nas" / "compose.yaml"
+ENV_EXAMPLE = ROOT / "deploy" / "nas" / ".env.example"
+README = ROOT / "README.md"
+DAILY_VARS = sorted(v for v, *_ in _SPEC.values() if v.startswith("MOF_DAILY_"))
+SECRET_WORDS = ("KEY", "PASSWORD", "TOKEN", "SALT", "NTFY_URL")
+
+
+def _compose() -> dict:
+    return yaml.safe_load(COMPOSE.read_text())
+
+
+def _env_lines() -> list[tuple[str, str]]:
+    out = []
+    for line in ENV_EXAMPLE.read_text().splitlines():
+        if line.strip() and not line.startswith("#"):
+            name, _, value = line.partition("=")
+            out.append((name, value))
+    return out
+
+
+def test_compose_parses_with_hardening() -> None:
+    svc = _compose()["services"]["daily"]
+    assert svc["restart"] == "unless-stopped"
+    assert svc["read_only"] is True
+    assert svc["cap_drop"] == ["ALL"]
+    assert "no-new-privileges:true" in svc["security_opt"]
+    assert svc["user"] == "${UID_GID:?set}"
+    assert svc["environment"]["HOME"] == "/tmp"
+    assert _compose()["networks"]["open-data-store_default"]["external"] is True
+
+
+def test_secrets_are_required_references_never_literals() -> None:
+    env = _compose()["services"]["daily"]["environment"]
+    for name, value in env.items():
+        if any(w in name for w in SECRET_WORDS):
+            assert ":?" in str(value), f"{name} must be a required reference"
+    for name in ("MASSIVE_API_KEY", "TIINGO_API_KEY", "OPENFIGI_API_KEY", "NTFY_URL"):
+        assert re.fullmatch(r"\$\{" + name + r":\?[^}]+\}", env[name])
+    assert ":?" in env["OPEN_DATA_STORE_CATALOG"]
+
+
+def test_no_empty_default_for_daily_vars_in_compose() -> None:
+    text = COMPOSE.read_text()
+    assert not re.search(r"MOF_DAILY_\w+\s*:\s*\$\{[^}]*:-\}", text)
+    assert not re.search(r"MOF_DAILY_\w+\s*:\s*\"?\s*\"?\s*$", text, re.M)
+
+
+def test_env_example_secrets_are_empty() -> None:
+    lines = _env_lines()
+    assert lines
+    for name, value in lines:
+        if any(w in name for w in SECRET_WORDS) or name.endswith("_DIR") or name == "UID_GID":
+            assert value == "", name
+    assert dict(lines)["MOF_DAILY_PRICE_PRECEDENCE"] == "private_history massive tiingo"
+    assert dict(lines)["MOF_DAILY_SNAPSHOT_PRECEDENCE"] == "private_history"
+
+
+def test_env_example_has_no_empty_daily_values() -> None:
+    for name, value in _env_lines():
+        if name.startswith("MOF_DAILY_"):
+            assert value.strip(), name
+
+
+@pytest.mark.parametrize("var", DAILY_VARS)
+def test_every_daily_var_is_documented(var: str) -> None:
+    assert f"`{var}`" in README.read_text()
+    assert var in ENV_EXAMPLE.read_text()
+
+
+def test_other_documented_variables() -> None:
+    env = ENV_EXAMPLE.read_text()
+    compose = COMPOSE.read_text()
+    for var in ("MOF_MARKET_VOLUME_ROUNDING", "DAILY_CRON", "NTFY_URL"):
+        assert var in env
+    assert "MOF_MARKET_MANUAL_MAPPING" in compose
+    assert "# MOF_MARKET_MANUAL_MAPPING" in compose
+    assert "MOF_MARKET_EXCEPTIONS" in compose
+
+
+def _tracked_files() -> list[Path]:
+    try:
+        out = subprocess.run(
+            ["git", "ls-files"], cwd=ROOT, check=True, capture_output=True, text=True
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        pytest.skip("not a git checkout")
+    return [ROOT / p for p in out.splitlines() if (ROOT / p).is_file()]
+
+
+def test_no_host_path_ip_or_topic_in_tracked_files() -> None:
+    pattern = re.compile(r"/mnt/|\b100\.\d{1,3}\.\d{1,3}\.\d{1,3}\b|ntfy\.sh/")
+    bad = []
+    for path in _tracked_files():
+        if path == Path(__file__).resolve():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        if pattern.search(text):
+            bad.append(str(path.relative_to(ROOT)))
+    assert not bad, bad
+
+
+def test_image_pins_supercronic_checksum_and_non_root() -> None:
+    text = (ROOT / "Dockerfile").read_text()
+    assert re.search(r"SUPERCRONIC_SHA256_AMD64=[0-9a-f]{64}", text)
+    assert re.search(r"SUPERCRONIC_SHA256_ARM64=[0-9a-f]{64}", text)
+    assert "USER 3001:3002" in text
+
+
+def test_image_workflow_actions_are_pinned_by_sha() -> None:
+    text = (ROOT / ".github" / "workflows" / "image.yml").read_text()
+    uses = re.findall(r"uses:\s*(\S+)", text)
+    assert uses
+    for u in uses:
+        assert re.fullmatch(r"[\w./-]+@[0-9a-f]{40}", u), u
+    assert text.count("packages: write") == 1

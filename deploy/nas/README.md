@@ -1,0 +1,41 @@
+# NAS recipe: daily job
+
+One container (`daily`) runs `market-data daily --write` on a schedule under supercronic. It joins
+the store's compose network (`open-data-store_default`) and mounts the store's data directory and
+a private directory (archive, reports, state, exceptions file).
+
+## Set up
+
+1. Copy `.env.example` to `.env` and fill in every empty value (user and group as `uid:gid`, the
+   two host directories, the publisher password, the provider keys, the notification URL).
+   `.env` is never committed.
+2. Put `exceptions.csv` in the private directory (format: see the main README, "Daily job").
+   When a reviewed manual mapping exists, put it there as `manual_mapping.csv` and uncomment
+   `MOF_MARKET_MANUAL_MAPPING` in `compose.yaml`; set it only when the file is present.
+3. `docker compose up -d`.
+
+## Schedule
+
+`DAILY_CRON` (five fields, read by the image entrypoint) defaults to `30 6 * * 2-6`, in the
+`Europe/Paris` time zone. This is a placeholder: set it in `.env` from the provider probes.
+
+## Check, manual run
+
+```
+docker compose run --rm daily market-data daily --check
+docker compose run --rm daily market-data daily --write
+```
+
+Any command given to the container replaces the schedule for that run.
+
+## Settings
+
+Precedence is set in `.env` (`MOF_DAILY_PRICE_PRECEDENCE`, `MOF_DAILY_SNAPSHOT_PRECEDENCE`).
+Every other `MOF_DAILY_*` setting has a default; list it in `.env` only to change it, and never
+as an empty value (a setting that is set but empty is an error). They are all listed, commented,
+in `.env.example` and described in the main README.
+
+## Image
+
+`ghcr.io/myopenfund/market-data`: `:main`, `:<commit>` and `:vX.Y.Z`, built by the `image`
+workflow. The root file system is read-only; the crontab is generated in `/tmp`.

@@ -234,6 +234,77 @@ rebalances on its review sessions.
 See `market-data <command> --help` and the docstrings of `market_data.cli` and
 `market_data.pipeline`.
 
+## Daily job
+
+`market-data daily` runs the whole daily cycle in one command, for a cron or a container. Like
+every operator command it is a dry run unless `--write`:
+
+```
+market-data daily --check            # validate the configuration and the environment, change nothing
+market-data daily                    # dry run: plans and computes, writes nothing
+market-data daily --write            # the real run
+market-data daily --write --allow-degraded
+```
+
+Exit codes: 0 `ok`, 1 `degraded` (0 with `--allow-degraded`), 2 `error` or a usage or
+configuration error refused before any work. The run prints one summary line (counts, never a
+label).
+
+**Run order, in outline.** Sessions to cover are those closed and published (see the publication delay and
+grace below), at most the catch-up limit back. For them: refresh the symbol lists when older than
+their maximum age; fetch prices (and, per run, the corporate actions window and the Tiingo
+per-symbol gaps within their budget); map new symbols (OpenFIGI within its job budget); publish
+pending batches; build prices and corporate actions from the archive, in batches of at most the
+row limit; publish; then compute the coverage verdict, write the report, and notify.
+
+**Parameters.** Every setting is an environment variable with a default; leave a variable unset
+to take the default (a variable set but empty is an error for those that have one).
+
+| Variable | Default | Rule | Meaning |
+|---|---|---|---|
+| `MOF_DAILY_PUBLICATION_DELAY_MIN` | `120` | integer minutes >= 0 | Minutes after a session's close before the job treats the provider as having published it. |
+| `MOF_DAILY_PUBLICATION_GRACE_SESSIONS` | `1` | integer >= 0 | Latest sessions whose missing prices are tolerated as not yet published rather than a gap. |
+| `MOF_DAILY_MAX_CATCHUP_SESSIONS` | `20` | integer >= 1 | Most sessions one run catches up after a missed run. |
+| `MOF_DAILY_ACTIONS_LOOKBACK_DAYS` | `10` | integer >= 0 | Days back the corporate-actions fetch re-reads, to pick up corrections. |
+| `MOF_DAILY_ACTIONS_LOOKAHEAD_DAYS` | `30` | integer >= 0 | Days ahead the corporate-actions fetch reads (announced events). |
+| `MOF_DAILY_SYMBOLS_MAX_AGE_DAYS` | `7` | integer >= 1 | Age in days after which the provider symbol lists are fetched again. |
+| `MOF_DAILY_OPENFIGI_MAX_JOBS` | `100` | integer >= 0 | Most OpenFIGI jobs one run may spend on mapping (0 disables the lookup). |
+| `MOF_DAILY_MAX_BATCH_ROWS` | `500000` | integer >= 1 | Most rows in one landed batch; larger builds are split. |
+| `MOF_DAILY_GAP_RETRY_SESSIONS` | `10` | integer >= 0 | Sessions back in which a price gap is fetched again. |
+| `MOF_DAILY_TIINGO_MAX_SYMBOLS` | `25` | integer >= 0 | Most Tiingo per-symbol fetches in one run (0 disables). |
+| `MOF_DAILY_TIINGO_MONTHLY_RESERVE` | `100` | integer in 0..500 | Tiingo monthly quota kept unspent (0..500). |
+| `MOF_DAILY_VERDICT_UNIVERSE` | `indices` | one of: indices, all_mapped | Universe of the coverage verdict: `indices` or `all_mapped`. |
+| `MOF_DAILY_VERDICT_INDICES` | `SPX NDX` | space-separated, non-empty | Index codes judged when the universe is `indices` (space-separated). |
+| `MOF_DAILY_PRICE_PRECEDENCE` | empty | space-separated source codes | Price source order, first wins. Empty: derived from the declarations (file sources, then adapters in `MOF_MARKET_ADAPTERS` order). |
+| `MOF_DAILY_SNAPSHOT_PRECEDENCE` | empty | space-separated source codes | Index-snapshot source order. Empty: derived from the declarations. |
+| `MOF_DAILY_MAX_SNAPSHOT_AGE_DAYS` | `35` | integer in 1..44 (below the recipe's 45) | Oldest membership snapshot the run accepts, in 1..44 (the recipe's own limit is 45). |
+| `MOF_DAILY_JUMP_THRESHOLD` | `0.5` | finite number > 0 | Relative close-to-close move above which a price is flagged as a jump. |
+| `MOF_DAILY_JUNCTION_MAX_GAP` | `0.25` | finite number > 0 | Largest relative gap tolerated where two sources' series are joined. |
+| `MOF_DAILY_PUBLISH_LOCK_RETRIES` | `6` | integer >= 0 | Times the publish step retries when the publisher lock is held. |
+| `MOF_DAILY_PUBLISH_LOCK_WAIT_S` | `300` | finite number > 0 | Seconds between those retries. |
+| `MOF_DAILY_DUMP_RETENTION_DAYS` | `30` | integer >= 1 | Days the catalogue dumps are kept. |
+| `MOF_DAILY_NTFY_MAX_NAMES` | `5` | integer >= 0 | Most names listed in a notification (0: counts only). |
+| `MOF_MARKET_EXCEPTIONS` | required | path | Reviewed exceptions file (below). |
+| `NTFY_URL` | required | text | Notification endpoint; treated as a secret and never printed. |
+
+The precedence variables list source codes, such as `private_history massive tiingo`. Source
+codes are those of your declarations; a deployment sets them explicitly.
+
+**Exceptions file.** A private CSV, only read by the job, that explains a missing price of an
+index member. Columns, in order: `instrument_id`, `session_from`, `session_to`, `reason` (one of
+`halted`, `delisted`, `acquired`, `not_traded`, `provider_missing`, `other`), `evidence`,
+`verified_by`, `verified_at`, `recheck_by`. Dates are ISO (`YYYY-MM-DD`). A malformed file is an
+error that lists each problem by row and column, never the cell content.
+
+**Report.** Each run writes `daily-<run_id>-report.json` (complete) and `daily-<run_id>-report.md`
+(short summary) into `MOF_MARKET_REPORTS`. They hold no private token.
+
+**Notification.** A short message goes to `NTFY_URL` after each run with its status and counts,
+naming at most `MOF_DAILY_NTFY_MAX_NAMES` instruments.
+
+**Deployment.** The container image and a NAS recipe (compose file, `.env.example`, schedule) are
+under `deploy/nas/`; see its README.
+
 ## History-file format
 
 The door for anyone with their own data: a directory loaded by `load-history`
