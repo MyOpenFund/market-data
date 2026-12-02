@@ -99,6 +99,18 @@ class QuotaState:
         self.symbols.add(symbol)
         self._save()
 
+    def month_symbols(self, month: str) -> set[str] | None:
+        """The distinct symbols the file records for ``month`` ("YYYY-MM"), read-only (nothing is
+        written, the in-memory state is untouched). An empty set when nothing is recorded:
+        persistence off, no file, or the file holds another month. None when the file exists
+        but cannot be used (unreadable, corrupt, oversized, wrong shape or version)."""
+        if self.path is None or not self.path.exists():
+            return set()
+        stored = self._load()
+        if stored is None:
+            return None
+        return stored[2] if stored[1] == month else set()
+
     def _load(self) -> tuple[list[float], str, set[str]] | None:
         if self.path is None:
             return None

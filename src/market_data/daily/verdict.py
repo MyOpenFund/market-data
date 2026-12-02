@@ -31,7 +31,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from market_data.daily.tiingo_gaps import tiingo_symbol
+from market_data.daily.symbols import tiingo_symbol
 
 CELL_CLASSES = (
     "ok",

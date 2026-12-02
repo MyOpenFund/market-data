@@ -2,6 +2,7 @@ import json
 from datetime import UTC, date, datetime, timedelta
 
 import pyarrow as pa
+import pytest
 from open_data_store.contracts.rules import conform
 from open_data_store.contracts.standard.market import INSTRUMENT_IDENTIFIERS
 
@@ -119,4 +120,36 @@ def test_symbols_left_reads_state_read_only(tmp_path):
     write_state(tmp_path, "2026-11", ["A", "B", "C"])  # another month: nothing spent
     assert symbols_left_this_month(tmp_path, NOW) == 500
     (tmp_path / "tiingo-quota.json").write_text("not json")
-    assert symbols_left_this_month(tmp_path, NOW) == 500
+    assert symbols_left_this_month(tmp_path, NOW) == 0  # unreadable: fail closed
+    with pytest.raises(ValueError):
+        symbols_left_this_month(tmp_path, datetime(2026, 12, 2))
+
+
+def test_plan_one_symbol_one_instrument_per_dates():
+    table = gaps(
+        ("a", D0, "missing", "X.Y"),
+        ("a", D0 + timedelta(days=2), "missing", "X.Y"),
+        ("b", D0 + timedelta(days=1), "missing", "X.Y"),
+        ("c", D0 + timedelta(days=10), "missing", "X.Y"),  # disjoint dates: fine
+    )
+    result = plan(table)
+    assert [(r.instrument_id, r.symbol) for r in result.requests] == [("a", "X-Y"), ("c", "X-Y")]
+    assert result.skipped_conflict == 1
+
+
+def test_plan_splits_at_ticker_change_and_strips():
+    table = gaps(
+        ("a", D0, "missing", " OLD "),
+        ("a", D0 + timedelta(days=1), "unmapped", "OLD"),
+        ("a", D0 + timedelta(days=5), "missing", "NEW"),
+        ("a", D0 + timedelta(days=6), "missing", "  "),
+        ("b", D0, "missing", ""),
+    )
+    result = plan(table, already_absent={"NEW": D0 + timedelta(days=9)})
+    assert result.requests == [TiingoRequest("a", "OLD", D0, D0 + timedelta(days=1))]
+    assert result.skipped_absent == 1
+    both = plan(table)
+    assert [(r.symbol, r.start, r.end) for r in both.requests] == [
+        ("OLD", D0, D0 + timedelta(days=1)),
+        ("NEW", D0 + timedelta(days=5), D0 + timedelta(days=5)),
+    ]
