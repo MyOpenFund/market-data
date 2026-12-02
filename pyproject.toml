@@ -31,7 +31,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff==0.17.3", "build", "twine"]
+dev = ["pytest>=8", "ruff==0.17.3", "build", "twine", "pyyaml>=6"]
 
 [project.scripts]
 market-data = "market_data.cli:main"

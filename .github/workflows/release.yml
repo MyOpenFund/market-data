@@ -5,6 +5,16 @@ name: release
 # creates the tag `vX.Y.Z` and the GitHub Release itself. Target `testpypi` is a
 # rehearsal: it publishes to TestPyPI and creates no tag. Pushing a tag `vX.Y.Z`
 # by hand still publishes. PyPI trusts this workflow + environment (no token).
+#
+# The tag push and the GitHub Release use the repository secret RELEASE_TOKEN, a
+# fine-grained token (Contents and Workflows read/write on this repository): the
+# job token may not create a tag whose history changes .github/workflows/, which
+# a Dependabot bump merged before a release does (company-corpus 0.4.0 lost its
+# tag that way). Without the secret the run stops before publishing; it never
+# falls back to the job token. A tag pushed with that token starts this workflow
+# again (a job-token push would not): the `trigger` job reads the tag annotation
+# and skips every other job when a release run created the tag. PyPI uploads skip
+# files already there, so a re-run after a partial failure goes to the end.
 # The direct-reference guard fails the build while pyproject.toml pins a dependency by git URL
 # (or keeps allow-direct-references): PyPI refuses such metadata.
 on:
@@ -22,12 +32,60 @@ on:
 
 permissions: {}
 
+env:
+  # Written in the annotation of a tag this workflow creates; read by the `trigger` job.
+  TAG_MARK: Created by the release workflow
+
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
+  trigger:
+    # A tag pushed by the github-release job (RELEASE_TOKEN) starts a `push` run of this
+    # workflow: that run must not build, publish or release again. A tag pushed by hand
+    # carries no mark and releases as before. Fails closed if the tag cannot be read.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      release: ${{ steps.origin.outputs.release }}
+    steps:
+      - name: Skip a tag created by a release run
+        id: origin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT" != "push" ]; then
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! ref="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" 2>&1)"; then
+            echo "cannot read the tag $TAG, so its origin cannot be checked: $ref"
+            exit 1
+          fi
+          message=""
+          if [ "$(printf '%s' "$ref" | jq -r '.object.type')" = "tag" ]; then
+            object="$(printf '%s' "$ref" | jq -r '.object.sha')"
+            if ! annotation="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$object" 2>&1)"; then
+              echo "cannot read the annotation of the tag $TAG: $annotation"
+              exit 1
+            fi
+            message="$(printf '%s' "$annotation" | jq -r '.message')"
+          fi
+          if printf '%s\n' "$message" | grep -qF "$TAG_MARK"; then
+            echo "tag $TAG was created by a release run: nothing to build, publish or release"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag $TAG was pushed by hand: release it"
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
+    needs: trigger
+    if: needs.trigger.outputs.release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -44,6 +102,21 @@ jobs:
             echo "run this workflow on main (got $REF): pick the main branch in Run workflow"
             exit 1
           fi
+      - name: Check the release token
+        # Fail before publishing: the tag and the GitHub Release need RELEASE_TOKEN.
+        if: github.event_name == 'push' || inputs.target == 'pypi'
+        env:
+          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: |
+          if [ -z "$RELEASE_TOKEN" ]; then
+            echo "the repository secret RELEASE_TOKEN is missing: the tag and the GitHub Release need it (README, How to release). Nothing was published."
+            exit 1
+          fi
+          if ! answer="$(GH_TOKEN="$RELEASE_TOKEN" gh api "repos/$GITHUB_REPOSITORY" 2>&1 > /dev/null)"; then
+            echo "RELEASE_TOKEN cannot read $GITHUB_REPOSITORY (expired, revoked or not granted this repository), so nothing was published: $answer"
+            exit 1
+          fi
+          echo "RELEASE_TOKEN reaches $GITHUB_REPOSITORY"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -118,6 +191,9 @@ jobs:
       - name: Publish to PyPI
         if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi') }}
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          # A re-run after a partial failure (published, no tag) goes on to the tag and the release.
+          skip-existing: true
       - name: Publish to TestPyPI
         if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
@@ -126,19 +202,28 @@ jobs:
           skip-existing: true
 
   github-release:
-    # Never for a TestPyPI rehearsal. On dispatch this job creates the tag with the
-    # job's token; GitHub does not start workflows for events caused by GITHUB_TOKEN,
-    # so that tag push does not re-trigger this workflow (which is what we want).
+    # Never for a TestPyPI rehearsal. The tag push and the release use RELEASE_TOKEN,
+    # never the job token (see the header). Its tag push starts a `push` run of this
+    # workflow, which the `trigger` job stops through the mark in the tag annotation.
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.target == 'pypi')
     needs: [build, publish]
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     steps:
+      - name: Require the release token
+        env:
+          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: |
+          if [ -z "$RELEASE_TOKEN" ]; then
+            echo "the repository secret RELEASE_TOKEN is missing: the tag and the GitHub Release need it (README, How to release)"
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'workflow_dispatch'
         with:
           ref: ${{ needs.build.outputs.sha }}
+          token: ${{ secrets.RELEASE_TOKEN }}
           persist-credentials: true
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -154,7 +239,9 @@ jobs:
           # commit: nothing to do. Anywhere else: stop, never move or reuse it.
           remote_sha="$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}" | awk '{ if ($2 ~ /\^\{\}$/) p = $1; else t = $1 } END { print (p != "" ? p : t) }')"
           if [ -z "$remote_sha" ]; then
-            git -c user.name="Marc Jeulin" -c user.email="${GITHUB_ACTOR_ID}+${GITHUB_ACTOR}@users.noreply.github.com" tag -a "$TAG" -m "$TAG" "$SHA"
+            # The mark tells the `push` run this tag starts that the release is under way here.
+            git -c user.name="Marc Jeulin" -c user.email="${GITHUB_ACTOR_ID}+${GITHUB_ACTOR}@users.noreply.github.com" \
+              tag -a "$TAG" -m "$TAG" -m "$TAG_MARK, run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID." "$SHA"
             git push origin "refs/tags/$TAG"
           elif [ "$remote_sha" = "$SHA" ]; then
             echo "tag $TAG already exists at $SHA: nothing to push"
@@ -164,7 +251,7 @@ jobs:
           fi
       - name: Create the GitHub release (or complete it)
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           TAG: ${{ needs.build.outputs.tag }}
           SHA: ${{ needs.build.outputs.sha }}
         run: |
