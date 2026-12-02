@@ -6,7 +6,8 @@ notebook call; the profile is configuration.
 Profile ``none`` (default: the README "Try it")
     A live fetch with the caller's own key (``api_key``, else ``TIINGO_API_KEY`` /
     ``MASSIVE_API_KEY``) through the chosen adapter (``source``: ``tiingo`` by default, the deep
-    free history; ``massive`` allowed, inside its plan's history window). Inputs are the
+    free history; ``massive`` allowed, inside its plan's history window; a decimal volume is
+    rounded by ``MOF_MARKET_VOLUME_ROUNDING``, as on the store path). Inputs are the
     adapter's own symbols (tickers, e.g. ``BRK-B`` on Tiingo), used as given. The payloads are
     parsed and built in memory (``archive.MemoryArchive`` read by the same builder as the store
     path, so ``known_at`` follows spec §7.3); nothing is archived, catalogued or written, except

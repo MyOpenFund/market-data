@@ -134,7 +134,13 @@ from open_data_store.sources import (
 )
 from open_data_store.writer.batch import write_batch
 
-from market_data.adapters.base import FETCH_KINDS, WHOLE_MARKET_SYMBOL, Adapter, FetchResult
+from market_data.adapters.base import (
+    FETCH_KINDS,
+    VOLUME_ROUNDINGS,
+    WHOLE_MARKET_SYMBOL,
+    Adapter,
+    FetchResult,
+)
 from market_data.archive import MemoryArchive, RawArchive
 from market_data.build import ROW_STATUSES, build_actions, build_fetch_log, build_prices
 from market_data.index_calendar import DEFAULT_HORIZON_YEARS, RULES, calendar_table
@@ -1120,7 +1126,8 @@ def build(
         flagged = pc.equal(quality["check"], "vendor_divergence")
         counts["vendor_divergence"] = int(pc.sum(pc.cast(flagged, pa.int64())).as_py() or 0)
     rounding = getattr(adapter, "volume_rounding", None)  # a third-party adapter may have none
-    parameters = {} if rounding is None else {"volume_rounding": str(rounding)}
+    # only a known rule goes on the label-free line (a third-party value is not trusted)
+    parameters = {"volume_rounding": rounding} if rounding in VOLUME_ROUNDINGS else {}
     return StepResult("build", summary, write, code, counts, parameters=parameters)
 
 

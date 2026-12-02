@@ -1303,6 +1303,8 @@ def test_build_publishes_rounded_decimal_volumes_and_records_the_rule(tmp_path):
     again = pipeline.build_prices(_decimal_archive(), make(), None).table
     assert again.equals(prices)
     assert build(make(volume_rounding="floor")).parameters == {"volume_rounding": "floor"}
+    floor = pipeline.build_prices(_decimal_archive(), make(volume_rounding="floor"), None).table
+    assert sorted(floor["volume"].to_pylist()) == [7, 1500]  # another rule, other rows
 
 
 def test_live_adapter_follows_the_volume_rule(monkeypatch):
@@ -1315,3 +1317,20 @@ def test_live_adapter_follows_the_volume_rule(monkeypatch):
             assert adapter.volume_rounding == "floor"
         finally:
             adapter.close()
+
+
+def test_volume_rounding_argument_wins_over_env():
+    env = {"MOF_MARKET_VOLUME_ROUNDING": "floor"}
+    assert MassiveAdapter.from_env(env, volume_rounding="reject").volume_rounding == "reject"
+
+
+def test_unknown_rule_of_a_third_party_adapter_is_not_on_the_line():
+    from market_data import pipeline
+
+    adapter = make()
+    adapter.volume_rounding = "my label with spaces"
+    step = pipeline.build(
+        adapter, archive=_decimal_archive(), symbols=["ZZZ"], run_id="b", started_at=NOW,
+        write=False,
+    )  # fmt: skip
+    assert step.parameters == {} and "my label" not in step.line()
