@@ -148,3 +148,89 @@ def test_check_guards_the_adapter_and_notes_differs(wired, monkeypatch, capsys):
     assert main(["daily", "--check"]) == EXIT_OK  # information only
     out = capsys.readouterr().out
     assert "note: contract fingerprints differ" in out and "prices_v1" in out
+
+
+# --- failures outside the run: a best-effort urgent alert under --write ---------------------------
+
+URL = "https://ntfy.invalid/synthetic-cli-topic"
+
+
+def _record_sends(monkeypatch) -> list[tuple]:
+    sent: list[tuple] = []
+
+    def record(url, title, body, priority, *, client=None):
+        sent.append((url, title, body, priority))
+        return "sent"
+
+    monkeypatch.setattr(run_module, "send_ntfy", record)
+    return sent
+
+
+def test_config_error_under_write_alerts_from_the_raw_env(wired, monkeypatch, capsys):
+    sent = _record_sends(monkeypatch)
+    monkeypatch.setenv("NTFY_URL", URL)
+    monkeypatch.setenv("MOF_DAILY_MAX_CATCHUP_SESSIONS", "zero")
+    assert main(["daily"]) == EXIT_ERROR
+    assert sent == []  # a dry run never alerts
+    assert main(["daily", "--write"]) == EXIT_ERROR
+    assert sent == [(URL, "market-data: error", "error: ConfigError", "urgent")]
+    assert "zero" not in capsys.readouterr().err
+
+
+def test_deps_error_under_write_alerts(daily_world, monkeypatch):
+    sent = _record_sends(monkeypatch)
+    monkeypatch.setenv("NTFY_URL", URL)
+    monkeypatch.setenv("MOF_DAILY_VERDICT_INDICES", "IDX1")
+    monkeypatch.delenv("MOF_MARKET_REPORTS")
+    assert main(["daily", "--write"]) == EXIT_ERROR
+    assert sent == [(URL, "market-data: error", "error: ValueError", "urgent")]
+
+
+def test_job_lock_unavailable_alerts(daily_world, monkeypatch):
+    w = daily_world
+    monkeypatch.setenv("NTFY_URL", URL)
+    monkeypatch.setenv("MOF_DAILY_VERDICT_INDICES", "IDX1")
+    blocker = w.paths["store"].parent / "reports-is-a-file"
+    blocker.write_text("x")
+    monkeypatch.setattr(
+        run_module.DailyDeps,
+        "from_env",
+        classmethod(lambda cls, env=None: w.deps(reports=blocker)),
+    )
+    assert main(["daily", "--write"]) == EXIT_ERROR
+    assert w.ntfy.sent == [
+        {"title": "market-data: error", "priority": "urgent", "body": "error: FileExistsError"}
+    ]
+
+
+def test_job_lock_busy_does_not_alert(wired, monkeypatch):
+    w = wired
+    monkeypatch.setenv("NTFY_URL", URL)
+    held = _hold(w.paths["reports"] / ".daily.lock")
+    try:
+        assert main(["daily", "--write"]) == EXIT_ERROR
+    finally:
+        held.close()
+    assert w.ntfy.sent == []  # the active run alerts for itself
+
+
+def test_deps_from_env_reads_the_store_from_env(tmp_path, monkeypatch):
+    env = {
+        "MOF_MARKET_REPORTS": str(tmp_path / "reports"),
+        "MOF_MARKET_ARCHIVE": str(tmp_path / "archive"),
+        "OPEN_DATA_STORE_DATA_ROOT": str(tmp_path / "store-from-env"),
+        "OPEN_DATA_STORE_CATALOG": str(tmp_path / "from-env.ducklake"),
+        "MOF_MARKET_STATE_DIR": "off",
+    }
+    monkeypatch.setenv("OPEN_DATA_STORE_DATA_ROOT", str(tmp_path / "process-store"))
+    monkeypatch.setenv("OPEN_DATA_STORE_CATALOG", str(tmp_path / "process.ducklake"))
+    deps = run_module.DailyDeps.from_env(env)
+    assert deps.store_config.data_root == tmp_path / "store-from-env"
+    assert deps.store_config.catalog == str(tmp_path / "from-env.ducklake")
+    assert deps.backups == tmp_path / "store-from-env" / "backups"
+    import os
+
+    assert os.environ["OPEN_DATA_STORE_DATA_ROOT"] == str(tmp_path / "process-store")
+    missing = {k: v for k, v in env.items() if k != "OPEN_DATA_STORE_CATALOG"}
+    with pytest.raises(RuntimeError, match="OPEN_DATA_STORE_CATALOG"):
+        run_module.DailyDeps.from_env(missing)

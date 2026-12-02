@@ -686,17 +686,25 @@ DAILY_LOCK = ".daily.lock"  # the job lock, in the reports directory
 def _daily(args: argparse.Namespace) -> int:
     """``daily``: the nightly job (``daily.run``). Its configuration and paths come from the
     environment only; a bad value is a usage error (names, never values). ``--write`` holds the
-    job lock ``<reports>/.daily.lock`` (non-blocking: a second run exits 2 at once)."""
+    job lock ``<reports>/.daily.lock`` (non-blocking: a second run exits 2 at once, and the
+    active run alerts for itself). Under ``--write``, a failure before the run (configuration,
+    deps, the job lock unavailable) sends a best-effort urgent ntfy naming the error type only
+    (``NTFY_URL`` read from the environment when the configuration itself failed)."""
     import fcntl
 
     from market_data.daily import run as daily
     from market_data.daily.config import DailyConfig
 
+    config = None
     try:
         config = DailyConfig.from_env()
         deps = daily.DailyDeps.from_env()
-    except (ValueError, RuntimeError) as exc:  # ConfigError, a path or the store unset
-        print(f"daily: usage: {exc}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001 - ConfigError, a path or the store unset, ...
+        plain = isinstance(exc, (ValueError, RuntimeError))  # messages name variables only
+        print(f"daily: usage: {exc if plain else type(exc).__name__}", file=sys.stderr)
+        if args.write and not args.check:
+            url = config.ntfy_url if config is not None else os.environ.get("NTFY_URL")
+            daily.alert_error(url, type(exc).__name__)
         return EXIT_ERROR
     if args.check:
         notes: list[str] = []
@@ -719,6 +727,9 @@ def _daily(args: argparse.Namespace) -> int:
             return EXIT_ERROR
         except OSError as exc:
             print(f"daily: job lock unavailable ({type(exc).__name__})", file=sys.stderr)
+            if lock is not None:
+                lock.close()
+            daily.alert_error(config.ntfy_url, type(exc).__name__, client=deps.http)
             return EXIT_ERROR
     try:
         result = daily.run_daily(config, deps, write=args.write)
