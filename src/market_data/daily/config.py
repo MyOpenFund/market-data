@@ -41,6 +41,10 @@ def _words(raw: str) -> tuple[str, ...]:
     return parts
 
 
+def _words_or_empty(raw: str) -> tuple[str, ...]:
+    return tuple(raw.split())
+
+
 def _delay(raw: str) -> timedelta:
     return timedelta(minutes=_int(0)(raw))
 
@@ -104,15 +108,15 @@ _SPEC: dict[str, tuple[str, str | None, Callable[[str], Any], str]] = {
     ),
     "price_precedence": (
         "MOF_DAILY_PRICE_PRECEDENCE",
-        "private_history massive tiingo",
-        _words,
-        "space-separated, non-empty",
+        "",
+        _words_or_empty,
+        "space-separated source codes",
     ),
     "snapshot_precedence": (
         "MOF_DAILY_SNAPSHOT_PRECEDENCE",
-        "private_history",
-        _words,
-        "space-separated, non-empty",
+        "",
+        _words_or_empty,
+        "space-separated source codes",
     ),
     "max_snapshot_age_days": (
         "MOF_DAILY_MAX_SNAPSHOT_AGE_DAYS",
@@ -151,6 +155,9 @@ class DailyConfig:
     tiingo_monthly_reserve: int
     verdict_universe: str
     verdict_indices: tuple[str, ...]
+    # Empty tuple (default) means: derive at run time from the declarations, file sources first
+    # then the adapters in MOF_MARKET_ADAPTERS order. The run task resolves it and makes it
+    # explicit before any read. A non-empty env value (space-separated codes) overrides.
     price_precedence: tuple[str, ...]
     snapshot_precedence: tuple[str, ...]
     max_snapshot_age_days: int

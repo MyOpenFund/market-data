@@ -20,8 +20,8 @@ def test_defaults_match_spec():
     assert c.tiingo_monthly_reserve == 100
     assert c.verdict_universe == "indices"
     assert c.verdict_indices == ("SPX", "NDX")
-    assert c.price_precedence == ("private_history", "massive", "tiingo")
-    assert c.snapshot_precedence == ("private_history",)
+    assert c.price_precedence == ()
+    assert c.snapshot_precedence == ()
     assert c.max_snapshot_age_days == 35
     assert c.jump_threshold == 0.5
     assert c.junction_max_gap == 0.25
