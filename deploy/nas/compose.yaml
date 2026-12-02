@@ -1,5 +1,5 @@
 # Daily job: one container, supercronic inside. Dockge folds long lines: keep messages short.
-# Manual run:  docker compose run --rm daily market-data daily --check
+# Check or manual run: in Dockge, open the daily container's terminal: market-data daily --check
 services:
   daily:
     image: ghcr.io/myopenfund/market-data:main

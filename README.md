@@ -258,8 +258,36 @@ store's prices; more than `MOF_DAILY_MAX_CATCHUP_SESSIONS` is an error (a manual
 needed), never a silent quota spend. The daily source is fetched (prices per session, corporate
 actions, symbol lists when stale), mapped, published, built and published. A first verdict is
 computed; Tiingo is then asked for the unexplained gaps within its budget, with its own mapping
-rows, build and publish, and a final verdict closes the run. A second run started while one is
-active exits 2 (job lock).
+rows, build and publish, and a final verdict closes the run. A `--write` run holds a job lock
+(`<MOF_MARKET_REPORTS>/.daily.lock`): a second `--write` run started while one is active exits 2
+at once (and sends no alert: the active run alerts for itself). A dry run or `--check` takes no
+lock.
+
+**Checked sessions and retries.** The verdict checks the sessions to do plus the last
+`MOF_DAILY_GAP_RETRY_SESSIONS` sessions before them, never before the first session priced in the
+read window; for each checked index, only the sessions from its first snapshot on (a newly added
+index is younger, not empty). Of those retried sessions, only the ones holding a
+`session_not_published` cell (no daily-source price at all for that session) are asked again from
+Massive; every other gap goes to Tiingo, within its budget. When a run's map changes the published
+Massive mapping (a symbol mapped late), the Massive build covers the whole checked window, so the
+symbol's archived sessions are built too; rows already published are skipped by the publisher.
+
+**OpenFIGI.** The map asks at most `MOF_DAILY_OPENFIGI_MAX_JOBS` jobs a run. Every current
+member's ticker (mapped or not) takes a member share of at least one and at most half the cap
+(`cap // 2`), rotated night after night; every other job (the unmapped tickers and the mapped
+tickers priced tonight) shares the remaining slots in one rotated pool; slots the pool leaves
+unused go back to the members. Jobs not sent stay unresolved this night.
+
+**Provider failures.** A provider call that fails (Massive or Tiingo answering an error, a 429
+or a transport error still failing after the adapter's retries, an unusable answer, Tiingo's own
+quota refusal, an OpenFIGI failure) does not stop the run: the archived data is used, the run
+goes on and ends `degraded` with the reason `provider_error`; the report's notes name the source
+and step (`provider_error_<source>_<step>`). A refused key, a failed dump, publish or store read,
+and any other exception are errors (exit 2).
+
+**First watched night.** A member lacking a price before the junction (the export's last session
+to the daily source's first) may make the first dry run show `session_not_published` cells and
+the first `--write` ask Massive for a few earlier sessions; this resolves itself.
 
 A dry run (no `--write`) prints one summary line (the plan and the verdict on what is stored) and
 writes nothing: no report, no notification.
@@ -304,13 +332,27 @@ index member. Columns, in order: `instrument_id`, `session_from`, `session_to`, 
 error that lists each problem by row and column, never the cell content.
 
 **Report.** Each `--write` run writes `daily-<run_id>-report.json` (complete) and `daily-<run_id>-report.md`
-(short summary) into `MOF_MARKET_REPORTS`. They hold no private token.
+(short summary) into `MOF_MARKET_REPORTS`. They hold no private token. The JSON holds the
+outcome and reasons; `counts` (cells per class) and `counts_by_session` (session -> class ->
+cells); the `gaps` (non-ok cells: instrument id, session, class, public ticker); the `issues`
+(quality issues on member cells: instrument id, session, issue, ticker); `members_unresolved`
+(member symbols of the checked snapshots that map to no instrument, counted per checked session:
+degrading, reason `members_unresolved`); `calls` (fetches per provider, i.e. archived fetch
+results, plus `openfigi_jobs`, the OpenFIGI jobs sent; the map step line shows the same sent
+count as `openfigi_jobs` and the jobs offered as `openfigi_offered`); the publish counts, the
+compositions, the precedence, the fallback plan, the notes, the step lines and `run` (wall-clock
+`seconds` and the process's `peak_rss_mib`).
 
 **Notification.** With `--write`, a short message goes to `NTFY_URL` after each run with its status and counts,
-naming at most `MOF_DAILY_NTFY_MAX_NAMES` instruments.
+naming at most `MOF_DAILY_NTFY_MAX_NAMES` instruments: the tickers of `missing` and `unmapped`
+cells, and only those when there are any, else those of the other non-ok cells. A failure
+outside the run's own report (the configuration, the job lock unavailable, the report not
+written) sends a best-effort urgent message naming the error type only.
 
 **Deployment.** The container image and a NAS recipe (compose file, `.env.example`, schedule) are
-under `deploy/nas/`; see its README. `OPENFIGI_API_KEY` is optional in the CLI (the NAS recipe requires it).
+under `deploy/nas/`; see its README. The image runs `market-data daily --write` on
+`DAILY_CRON`, default `30 3 * * 2-6` with `TZ=Europe/Paris` (03:30 Tuesday to Saturday), to
+confirm from the publication probes. `OPENFIGI_API_KEY` is optional in the CLI (the NAS recipe requires it).
 
 ## History-file format
 

@@ -165,3 +165,23 @@ def test_pr_job_does_not_push() -> None:
     wf = yaml.safe_load((ROOT / ".github" / "workflows" / "image.yml").read_text())
     steps = wf["jobs"]["build"]["steps"]
     assert any(s.get("with", {}).get("push") is False for s in steps)
+
+
+def test_cron_default_is_the_middle_of_the_night_everywhere() -> None:
+    default = "30 3 * * 2-6"
+    for path in ("Dockerfile", "docker/entrypoint.sh", "deploy/nas/README.md", "README.md"):
+        text = (ROOT / path).read_text()
+        assert default in text, path
+        assert "30 6 * * 2-6" not in text, path
+    assert "publication probes" in (ROOT / "deploy/nas/README.md").read_text()
+
+
+def test_image_home_is_tmp() -> None:
+    assert re.search(r"^\s*HOME=/tmp", (ROOT / "Dockerfile").read_text(), re.M)
+
+
+def test_nas_readme_uses_dockge_not_compose_run() -> None:
+    text = (ROOT / "deploy/nas/README.md").read_text()
+    assert "docker compose run" not in text
+    assert "Dockge" in text and "market-data daily --check" in text
+    assert "docker compose run" not in COMPOSE.read_text()

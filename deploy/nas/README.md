@@ -16,17 +16,28 @@ a private directory (archive, reports, state, exceptions file).
 
 ## Schedule
 
-`DAILY_CRON` (five fields, read by the image entrypoint) defaults to `30 6 * * 2-6`, in the
-`Europe/Paris` time zone. This is a placeholder: set it in `.env` from the provider probes.
+`DAILY_CRON` (five fields, read by the image entrypoint) defaults to `30 3 * * 2-6` in the
+`Europe/Paris` time zone: 03:30 Tuesday to Saturday, the middle of the night after each US
+session. The default is to confirm from the publication probes; change it in `.env` when they
+say otherwise.
 
-## Check, manual run
+## Check, manual run (Dockge)
+
+The stack runs in Dockge: no shell on the NAS is needed. Once the stack is up, open the `daily`
+container's terminal in Dockge and run:
 
 ```
-docker compose run --rm daily market-data daily --check
-docker compose run --rm daily market-data daily --write
+market-data daily --check            # the deploy preflight
+market-data daily                    # dry run: the plan and the verdict, nothing written
+market-data daily --write            # a manual run (the job lock keeps it from overlapping)
 ```
 
-Any command given to the container replaces the schedule for that run.
+## First watched night
+
+A member lacking a price before the junction (the export's last session to the daily source's
+first) may make the first dry run show `session_not_published` cells, and the first `--write`
+ask the daily source for a few earlier sessions (within `MOF_DAILY_GAP_RETRY_SESSIONS`). This
+resolves itself once those sessions are priced; it is not a failure of the setup.
 
 ## Settings
 

@@ -7,7 +7,7 @@ if [ "$#" -gt 0 ]; then
     exec "$@"
 fi
 
-: "${DAILY_CRON:=30 6 * * 2-6}"
+: "${DAILY_CRON:=30 3 * * 2-6}"
 case "$DAILY_CRON" in
     *[!0-9A-Za-z\ \*/,-]*) echo "DAILY_CRON: invalid characters" >&2; exit 2 ;;
 esac
