@@ -185,6 +185,7 @@ __all__ = [
     "declare",
     "fetch",
     "index_reference",
+    "land",
     "landing_root",
     "load_history",
     "map_identifiers",
@@ -426,6 +427,30 @@ def _write(
             )
             written[contract.name] += ref.rows
     return written
+
+
+def land(
+    contracts_tables: Iterable[tuple[Contract, pa.Table]],
+    *,
+    landing: Path,
+    run_id: str,
+    published: Mapping[str, SourceInfo],
+    known_at: datetime | None = None,
+    max_batch_rows: int | None = None,
+) -> dict[str, int]:
+    """Land rows a caller built itself (the daily job's fallback mapping rows) the way every step
+    does: the declarations of their codes (the installed ones and ``published``) that differ
+    from ``published`` first, then one batch per table (split above ``max_batch_rows``).
+    Returns contract -> rows written."""
+    return _write(
+        contracts_tables,
+        landing=landing,
+        run_id=run_id,
+        declared={**published, **declarations()},
+        published=published,
+        known_at=known_at,
+        max_batch_rows=max_batch_rows,
+    )
 
 
 def declare(

@@ -34,6 +34,11 @@ Commands:
   again. Reasons and references are published null; the confirmed detail and the counts per
   index and year go to the run directory; the line carries totals only. Run it after ``map``,
   before ``report``.
+- ``daily [--write] [--check] [--allow-degraded]``: the nightly job (``daily.run``): a dry run
+  prints the plan and the verdict on what is stored; ``--write`` fetches, publishes the market
+  tables, writes ``daily-<run_id>-report.json`` / ``.md`` and sends the ntfy alert, under the job
+  lock ``<reports>/.daily.lock``; ``--check`` is the deploy preflight. Configuration from the
+  environment (``daily.config``).
 - ``report [--index CODE [--as-of T] [--precedence ...] [--snapshot-precedence ...]
   [--staleness-days N] [--max-missing-share X]
   [--min-delisting-gap-sessions N]]``: the newest pieces merged into ``<run_id>-report.json`` /
@@ -89,7 +94,7 @@ from market_data.archive import ARCHIVE_ENV, RawArchive
 from market_data.index_calendar import DEFAULT_HORIZON_YEARS
 from market_data.index_changes import PUBLIC_CHANGES_COLUMNS
 from market_data.reports import REPORTS_ENV, write_report
-from market_data.resolve.mapping import load_manual_mapping
+from market_data.resolve.mapping import MANUAL_MAPPING_ENV, load_manual_mapping
 
 __all__ = ["EXIT_DEGRADED", "EXIT_ERROR", "EXIT_OK", "main", "make_adapter"]
 
@@ -668,11 +673,69 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--min-delisting-gap-sessions", type=int, default=DEFAULT_MIN_DELISTING_GAP_SESSIONS
     )
+    p = sub.add_parser("daily", help="the nightly job: prices, verdict, report and alert")
+    p.add_argument("--write", action="store_true", help="fetch and publish (default: a dry run)")
+    p.add_argument("--check", action="store_true", help="the deploy preflight only")
+    p.add_argument("--allow-degraded", action="store_true", help="exit 0 on a degraded outcome")
     return parser
+
+
+DAILY_LOCK = ".daily.lock"  # the job lock, in the reports directory
+
+
+def _daily(args: argparse.Namespace) -> int:
+    """``daily``: the nightly job (``daily.run``). Its configuration and paths come from the
+    environment only; a bad value is a usage error (names, never values). ``--write`` holds the
+    job lock ``<reports>/.daily.lock`` (non-blocking: a second run exits 2 at once)."""
+    import fcntl
+
+    from market_data.daily import run as daily
+    from market_data.daily.config import DailyConfig
+
+    try:
+        config = DailyConfig.from_env()
+        deps = daily.DailyDeps.from_env()
+    except (ValueError, RuntimeError) as exc:  # ConfigError, a path or the store unset
+        print(f"daily: usage: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    if args.check:
+        problems = daily.check(config, deps)
+        for problem in problems:
+            print(f"  {problem}")
+        if not os.environ.get(MANUAL_MAPPING_ENV, "").strip():  # optional: information only
+            print(
+                f"  note: {MANUAL_MAPPING_ENV} not set (optional; the nightly map runs without it)"
+            )
+        print("daily --check: " + (f"{len(problems)} problem(s)" if problems else "ok"))
+        return EXIT_ERROR if problems else EXIT_OK
+    lock = None
+    if args.write:
+        try:
+            deps.reports.mkdir(parents=True, exist_ok=True)
+            lock = open(deps.reports / DAILY_LOCK, "w")  # noqa: SIM115 - held for the run
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("daily: another daily run is active", file=sys.stderr)
+            lock.close()  # type: ignore[union-attr]
+            return EXIT_ERROR
+        except OSError as exc:
+            print(f"daily: job lock unavailable ({type(exc).__name__})", file=sys.stderr)
+            return EXIT_ERROR
+    try:
+        result = daily.run_daily(config, deps, write=args.write)
+    finally:
+        if lock is not None:
+            lock.close()
+    print(result.line)
+    if result.outcome == "degraded" and args.allow_degraded:
+        return EXIT_OK
+    return result.exit_code
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.command == "daily":
+        return _daily(args)
     return _run(args.command, args)
 
 

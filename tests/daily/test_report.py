@@ -31,6 +31,10 @@ def _data() -> dict[str, Any]:
         "publish": {"rows": 12},
         "ntfy": "sent",
         "error": None,
+        "precedence": {"prices": ["history", "daily"], "snapshots": ["history"]},
+        "fallback": {"requested": 1, "skipped_budget": 0},
+        "notes": ["tiingo_quota_persistence_off"],
+        "steps": ["map: ok identifiers=0 run=r1"],
     }
 
 

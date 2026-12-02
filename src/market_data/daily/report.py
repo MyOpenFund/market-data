@@ -25,6 +25,7 @@ _RUN_ID = re.compile(r"[0-9A-Za-z_.-]+")
 _NTFY = re.compile(r"sent|off|failed:[A-Za-z_][A-Za-z0-9_]*")
 _OUTCOMES = ("ok", "degraded", "error")
 _GAP_KEYS = ("instrument_id", "session", "cls", "ticker")
+_PRECEDENCE_KEYS = ("prices", "snapshots")
 
 
 def _is_int(v: Any) -> bool:
@@ -46,6 +47,14 @@ def _str_list(v: Any) -> bool:
 
 def _int_map(v: Any) -> bool:
     return isinstance(v, dict) and all(isinstance(k, str) and _is_int(n) for k, n in v.items())
+
+
+def _precedence(v: Any) -> bool:
+    return (
+        isinstance(v, dict)
+        and set(v) == set(_PRECEDENCE_KEYS)
+        and all(_str_list(x) for x in v.values())
+    )
 
 
 def _gap(g: Any) -> bool:
@@ -73,6 +82,10 @@ _CHECKS: dict[str, Any] = {
     "foreign_pending": _is_int,
     "publish": _int_map,
     "ntfy": lambda v: isinstance(v, str) and _NTFY.fullmatch(v) is not None,
+    "precedence": _precedence,  # the explicit orders every read of the run used
+    "fallback": _int_map,  # the fallback source's plan: requested, skipped_budget, ...
+    "notes": lambda v: _str_list(v) and all(x.isidentifier() for x in v),  # never degrading
+    "steps": _str_list,  # one summary line per pipeline step (counts, never a label)
     "error": lambda v: v is None or (isinstance(v, str) and v.isidentifier()),
 }
 
@@ -121,6 +134,9 @@ def _markdown(run_id: str, d: Mapping[str, Any]) -> str:
     lines.append(f"- Sessions: {', '.join(d['sessions_done']) or 'none'}")
     lines.append(f"- To recheck: {d['to_recheck']}; foreign pending: {d['foreign_pending']}")
     lines.append(f"- ntfy: {d['ntfy']}")
+    lines.append(f"- Price precedence: {' '.join(d['precedence']['prices']) or 'none'}")
+    if d["notes"]:
+        lines.append(f"- Notes: {', '.join(d['notes'])}")
     if d["error"]:
         lines.append(f"- Error: {d['error']}")
     lines += ["", "| Class | Cells |", "| --- | ---: |"]
