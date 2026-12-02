@@ -118,11 +118,20 @@ def test_other_bounds():
         ("MOF_DAILY_TIINGO_MONTHLY_RESERVE", "501"),
         ("MOF_DAILY_PUBLISH_LOCK_WAIT_S", "0"),
         ("MOF_DAILY_PUBLICATION_DELAY_MIN", "-1"),
+        ("MOF_DAILY_PUBLICATION_DELAY_MIN", "9" * 30),
         ("MOF_DAILY_JUNCTION_MAX_GAP", "nan"),
         ("MOF_DAILY_MAX_BATCH_ROWS", "1.5"),
     ]:
         with pytest.raises(ConfigError, match=name):
             DailyConfig.from_env({name: value})
+
+
+def test_overflow_reported_with_other_bad_vars():
+    env = {"MOF_DAILY_PUBLICATION_DELAY_MIN": "9" * 30, "MOF_DAILY_MAX_BATCH_ROWS": "0"}
+    with pytest.raises(ConfigError) as ei:
+        DailyConfig.from_env(env)
+    assert "MOF_DAILY_PUBLICATION_DELAY_MIN" in str(ei.value)
+    assert "MOF_DAILY_MAX_BATCH_ROWS" in str(ei.value)
 
 
 def test_ntfy_url_never_in_repr():

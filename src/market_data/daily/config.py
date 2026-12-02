@@ -10,7 +10,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
-RECIPE_STALENESS_DAYS = 45  # the recipe's own snapshot staleness limit
+from open_data_store.market.membership import DEFAULT_STALENESS_DAYS
 
 
 class ConfigError(ValueError):
@@ -121,8 +121,8 @@ _SPEC: dict[str, tuple[str, str | None, Callable[[str], Any], str]] = {
     "max_snapshot_age_days": (
         "MOF_DAILY_MAX_SNAPSHOT_AGE_DAYS",
         "35",
-        _int(1, RECIPE_STALENESS_DAYS - 1),
-        f"integer in 1..{RECIPE_STALENESS_DAYS - 1} (below the recipe's {RECIPE_STALENESS_DAYS})",
+        _int(1, DEFAULT_STALENESS_DAYS - 1),
+        f"integer in 1..{DEFAULT_STALENESS_DAYS - 1} (below the recipe's {DEFAULT_STALENESS_DAYS})",
     ),
     "jump_threshold": ("MOF_DAILY_JUMP_THRESHOLD", "0.5", _float_gt0, "finite number > 0"),
     "junction_max_gap": ("MOF_DAILY_JUNCTION_MAX_GAP", "0.25", _float_gt0, "finite number > 0"),
@@ -194,7 +194,7 @@ class DailyConfig:
                 continue
             try:
                 values[name] = parse(raw)
-            except ValueError:
+            except (ValueError, OverflowError):
                 errors.append(f"{var}: must be {rule}")
         if errors:
             raise ConfigError("invalid daily-job configuration: " + "; ".join(errors))
