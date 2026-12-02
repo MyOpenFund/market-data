@@ -39,11 +39,17 @@ def _tiingo_symbol(ticker: str) -> str:
     return ticker.replace(".", "-").replace("/", "-")
 
 
-def _newest_list(archive: RawArchive, adapter: MassiveAdapter, tag: str) -> FetchResult | None:
-    """The newest archived whole-market symbols fetch of one list (walked newest-first)."""
+def _newest_list(
+    archive: RawArchive,
+    adapter: MassiveAdapter,
+    tag: str,
+    statuses: tuple[str, ...] = _PROOF_STATUSES,
+) -> FetchResult | None:
+    """The newest archived whole-market symbols fetch of one list with one of ``statuses``
+    (walked newest-first; the archive has no cheaper newest-first walk, so it is read once)."""
     fetches = list(archive.history(adapter.source_code, WHOLE_MARKET_SYMBOL, "symbols"))
     for result in reversed(fetches):
-        if result.status in _PROOF_STATUSES and adapter.symbols_list(result) == tag:
+        if result.status in statuses and adapter.symbols_list(result) == tag:
             return result
     return None
 
@@ -69,11 +75,14 @@ def massive_delistings(archive: RawArchive, adapter: MassiveAdapter) -> dict[str
     return out
 
 
-def massive_active_figis(archive: RawArchive, adapter: MassiveAdapter) -> set[str]:
-    """Composite FIGIs of the newest archived active tickers list (none archived: empty)."""
-    newest = _newest_list(archive, adapter, ACTIVE_LIST)
+def massive_active_figis(archive: RawArchive, adapter: MassiveAdapter) -> set[str] | None:
+    """Composite FIGIs of the newest archived non-empty (status ``ok``) active tickers list.
+
+    None when there is no such list: aliveness is then unproved, and the verdict never explains
+    a member with a FIGI as delisted (an empty set would make that check vacuous)."""
+    newest = _newest_list(archive, adapter, ACTIVE_LIST, ("ok",))
     if newest is None:
-        return set()
+        return None
     table = adapter.parse(newest)
     figis = table.filter(pc.equal(table["id_scheme"], "composite_figi"))["id_value"]
     return set(figis.to_pylist())

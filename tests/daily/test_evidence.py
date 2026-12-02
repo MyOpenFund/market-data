@@ -125,7 +125,19 @@ def test_active_figis_from_newest_active_list_only():
     )
     archive.put(_symbols([], active="true", at=6, status="error"))
     assert massive_active_figis(archive, _adapter()) == {"BBG000000NW1"}
-    assert massive_active_figis(MemoryArchive(), _adapter()) == set()
+    # a newer empty answer is no list: the newest non-empty one still counts
+    archive.put(_symbols([], active="true", at=7, status="empty"))
+    assert massive_active_figis(archive, _adapter()) == {"BBG000000NW1"}
+
+
+def test_active_figis_none_without_non_empty_list():
+    assert massive_active_figis(MemoryArchive(), _adapter()) is None
+    archive = MemoryArchive()
+    archive.put(_symbols([], active="true", at=1, status="empty"))
+    archive.put(
+        _symbols([{"ticker": "GONE", "composite_figi": "BBG000000GN1"}], active="false", at=2)
+    )
+    assert massive_active_figis(archive, _adapter()) is None
 
 
 def test_tiingo_absent_latest_not_found_or_empty():

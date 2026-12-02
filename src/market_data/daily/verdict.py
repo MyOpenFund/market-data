@@ -41,7 +41,6 @@ CELL_CLASSES = (
     "missing",
     "session_not_published",
 )
-UNEXPLAINED = ("unmapped", "missing")
 EXPLAINED = ("ok", "explained_provider", "explained_exception", "session_not_published")
 UNCLASSIFIED = "unclassified"  # reason for a cell with a null class (never produced here)
 ISSUES = ("jump_without_action", "junction_gap")
@@ -141,7 +140,7 @@ def _provider_proved(
     ticker: pa.Array,
     delistings: Mapping[str, date],
     tiingo_absent: Mapping[str, date],
-    alive: np.ndarray,
+    alive: np.ndarray,  # per cell: the instrument may still be listed (never provider-explained)
 ) -> np.ndarray:
     # Lookup over the distinct tickers of the cells (a few hundred), then a vectorised take.
     names, delisted, proved = [], [], []
@@ -153,7 +152,6 @@ def _provider_proved(
             proved.append((proof - _EPOCH).days)
     if not names:
         return np.zeros(cells.num_rows, dtype=bool)
-    # ``alive``: the instrument's composite FIGI is still in the active list
     pos = pc.index_in(ticker, value_set=pa.array(names, type=pa.string()))
     found = np.asarray(pc.is_valid(pos).to_numpy(zero_copy_only=False), dtype=bool)
     k = np.asarray(pc.fill_null(pos, 0).to_numpy(zero_copy_only=False), dtype=np.int64)
@@ -168,7 +166,7 @@ def classify_cells(
     massive_mapped: pa.Table,
     member_tickers: pa.Table,
     member_figis: pa.Table,
-    active_figis: set[str],
+    active_figis: set[str] | None,
     delistings: Mapping[str, date],
     tiingo_absent: Mapping[str, date],
     exceptions: pa.Table,
@@ -193,9 +191,10 @@ def classify_cells(
     - ``member_figis``: ``instrument_id``, ``composite_figi`` (string): the instruments' composite
       FIGIs (several rows per instrument allowed; an instrument without one keeps the two-proof
       rule).
-    - ``active_figis``: the composite FIGIs of the daily source's newest active list
+    - ``active_figis``: the composite FIGIs of the daily source's newest non-empty active list
       (``evidence.massive_active_figis``); an instrument with one of them is never
-      ``explained_provider``.
+      ``explained_provider``. None (no usable active list archived): no instrument with a
+      composite FIGI in ``member_figis`` is ever ``explained_provider`` (aliveness unproved).
     - ``delistings``: ticker -> delisting date (``evidence.massive_delistings``).
     - ``tiingo_absent``: fallback symbol -> latest proved-absent session
       (``evidence.tiingo_absent``); a ticker is looked up under its fallback spelling.
@@ -232,12 +231,15 @@ def classify_cells(
     ticker = _cell_tickers(
         cells, member_tickers.select(["instrument_id", "ticker", "valid_date", "valid_to"])
     )
-    alive_ids = member_figis.filter(
-        pc.is_in(
-            member_figis["composite_figi"],
-            value_set=pa.array(sorted(active_figis), type=pa.string()),
+    with_figi = member_figis.filter(pc.is_valid(member_figis["composite_figi"]))
+    if active_figis is not None:
+        with_figi = with_figi.filter(
+            pc.is_in(
+                with_figi["composite_figi"],
+                value_set=pa.array(sorted(active_figis), type=pa.string()),
+            )
         )
-    )["instrument_id"]
+    alive_ids = with_figi["instrument_id"]
     alive = np.asarray(
         pc.is_in(cells["instrument_id"], value_set=pc.unique(alive_ids)).to_numpy(
             zero_copy_only=False
@@ -288,11 +290,12 @@ def quality_issues(
 
     - ``jump_without_action``: over consecutive available sessions, ``|close_t / close_prev - 1|
       > jump_threshold`` and no action of that instrument (any type) with ex-date t.
-    - ``junction_gap``: ``last`` = the latest ``junction_sources[0]`` close, ``first`` = the
-      earliest ``junction_sources[1]`` close after it (whatever lies between), and
-      ``|first * F / last - 1| > junction_max_gap``, F the product of ``ratio_new / ratio_old``
-      of the actions with both ratios > 0 and an ex-date in (last session, first session]. The
-      issue is dated on the first session.
+    - ``junction_gap``: at every switch, i.e. for each maximal run of ``junction_sources[0]``
+      sessions (other sources in between do not break a run), ``last`` = the run's last close
+      and ``first`` = the next later ``junction_sources[1]`` close (whatever other sources lie
+      between), and ``|first * F / last - 1| > junction_max_gap``, F the product of
+      ``ratio_new / ratio_old`` of the actions with both ratios > 0 and an ex-date in
+      (last session, first session]. The issue is dated on the first session.
     """
     member_ids = pa.array(sorted(members), type=pa.string())
     p = prices.filter(
@@ -342,28 +345,24 @@ def _junctions(
 ) -> pa.Table:
     """``(instrument_id, session)`` of the junctions beyond the gap (see ``quality_issues``)."""
     first_src, second_src = junction_sources
-    rows = p.select(["instrument_id", "session_date", "close", "source_code"])
-    old = rows.filter(pc.equal(rows["source_code"], first_src))
-    last = old.group_by("instrument_id").aggregate([("session_date", "max")])
-    last = last.rename_columns(["instrument_id", "_last"])
-    new = rows.filter(pc.equal(rows["source_code"], second_src)).join(
-        last, keys="instrument_id", join_type="inner"
+    # Keep only the two sources' rows: a switch is then a first -> second pair of neighbours of
+    # one instrument (other sources between them are skipped, whatever they are).
+    rows = p.filter(pc.is_in(p["source_code"], value_set=pa.array(list(junction_sources))))
+    rows = rows.sort_by([("instrument_id", "ascending"), ("session_date", "ascending")])
+    ids = np.asarray(rows["instrument_id"].to_numpy(zero_copy_only=False), dtype=object)
+    src = np.asarray(rows["source_code"].to_numpy(zero_copy_only=False), dtype=object)
+    days = _days(rows["session_date"])
+    close = np.asarray(rows["close"].to_numpy(zero_copy_only=False), dtype=np.float64)
+    k = np.nonzero((ids[1:] == ids[:-1]) & (src[:-1] == first_src) & (src[1:] == second_src))[0]
+    pairs = pa.table(
+        {
+            "instrument_id": pa.array(ids[k + 1].tolist(), type=pa.string()),
+            "session": pc.cast(pa.array(days[k + 1], type=pa.int32()), pa.date32()),
+            "_last": pc.cast(pa.array(days[k], type=pa.int32()), pa.date32()),
+            "_first_close": pa.array(close[k + 1], type=pa.float64()),
+            "_last_close": pa.array(close[k], type=pa.float64()),
+        }
     )
-    new = new.filter(pc.greater(new["session_date"], new["_last"]))
-    first = new.group_by(["instrument_id", "_last"]).aggregate([("session_date", "min")])
-    first = first.rename_columns(["instrument_id", "_last", "session"])
-    if first.num_rows == 0:
-        return first.select(["instrument_id", "session"])
-    # the two closes
-    old_close = old.select(["instrument_id", "session_date", "close"]).rename_columns(
-        ["instrument_id", "_last", "_last_close"]
-    )
-    new_close = rows.filter(pc.equal(rows["source_code"], second_src))
-    new_close = new_close.select(["instrument_id", "session_date", "close"]).rename_columns(
-        ["instrument_id", "session", "_first_close"]
-    )
-    pairs = first.join(old_close, keys=["instrument_id", "_last"], join_type="inner")
-    pairs = pairs.join(new_close, keys=["instrument_id", "session"], join_type="inner")
     pairs = pairs.append_column("_k", pa.array(np.arange(pairs.num_rows), type=pa.int64()))
     log_factor = np.zeros(pairs.num_rows)
     splits = actions.filter(

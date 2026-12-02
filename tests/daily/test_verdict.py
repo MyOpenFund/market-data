@@ -20,7 +20,7 @@ from market_data.daily.verdict import (
 
 LIVE = "fake_live"  # the daily source (its code is a parameter, never a literal in src/)
 EXPORT = "fake_export"
-D1, D2, D3 = date(2026, 11, 23), date(2026, 11, 24), date(2026, 11, 25)
+D1, D2, D3, D4 = date(2026, 11, 23), date(2026, 11, 24), date(2026, 11, 25), date(2026, 11, 26)
 A, B, C = "mof:test-aaa", "mof:test-bbb", "mof:test-ccc"
 
 MEMBERS_SCHEMA = pa.schema(
@@ -324,6 +324,20 @@ def test_stale_ticker_alive_figi_is_not_provider():
     assert classes(gone) == {(A, D1): "explained_provider"}
 
 
+def test_no_active_list_never_explains_a_member_with_figi():
+    proofs = {"delistings": {"OLD": D1}, "tiingo_absent": {"OLD": D1}}
+    cells = classify(
+        **proofs,
+        members=members((A, D1, None), (B, D1, None)),
+        massive_mapped=mapped((A, D1, None), (B, D1, None)),
+        member_tickers=tickers((A, "OLD", D1, None), (B, "OLD", D1, None)),
+        member_figis=figis((A, "BBG000000AA1"), (B, None)),
+        active_figis=None,
+    )
+    # A has a FIGI whose aliveness is unproved -> missing; B has none -> two-proof rule
+    assert classes(cells) == {(A, D1): "missing", (B, D1): "explained_provider"}
+
+
 def test_instrument_without_figi_keeps_two_proof_rule():
     cells = classify(
         delistings={"AAA": D1},
@@ -438,6 +452,15 @@ def test_junction_across_other_source_between():
     # split-adjusted across the gap: a 2:1 split on D2 (in (last, first]) explains 100 -> 50
     p = prices((A, D1, 100.0, EXPORT), (A, D2, 50.0, "fake_other"), (A, D3, 50.0, LIVE))
     assert quality(p, actions((A, D2, "split", 1.0, 2.0)), {A}).num_rows == 0
+
+
+def test_junction_checked_at_every_switch():
+    p = prices((A, D1, 100.0, EXPORT), (A, D2, 200.0), (A, D3, 200.0, EXPORT), (A, D4, 200.0))
+    issues = quality(p, actions(), {A})
+    assert [(r["session"], r["issue"]) for r in issues.to_pylist()] == [
+        (D2, "jump_without_action"),
+        (D2, "junction_gap"),
+    ]
 
 
 def test_quality_ignores_unusable_closes():
