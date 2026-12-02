@@ -306,6 +306,36 @@ def test_ids_stable_across_runs():
     assert third.minted == ()
 
 
+def test_map_keeps_published_tiingo_rows():
+    # The daily job lands tiingo source_symbol rows itself; a map run seeing Massive only
+    # neither re-derives nor closes them.
+    obs, sp = recycled_inputs()
+    first = build(obs, spans=sp)
+    x = instrument_of(first.identifiers, CX)
+    job_rows = pa.Table.from_pylist(
+        [
+            {
+                "instrument_id": x,
+                "id_scheme": "source_symbol",
+                "id_value": "tiingo:ABC",
+                "valid_to": None,
+                "link_reason": None,
+                "known_at_basis": "load_time",
+                "valid_date": date(2005, 1, 3),
+                "known_at": LOAD + timedelta(hours=1),
+                "known_at_kind": "collected",
+                "source_code": "tiingo",
+                "source_doc_id": None,
+            }
+        ],
+        schema=INSTRUMENT_IDENTIFIERS.schema,
+    )
+    existing = pa.concat_tables([first.identifiers, job_rows])
+    second = build(obs, spans=sp, existing=existing, load_time=LATER)
+    assert rows_of(second.identifiers, source_code="tiingo") == []
+    assert [r for r in second.identifiers.to_pylist() if "tiingo" in r["id_value"]] == []
+
+
 def test_existing_with_one_composite_on_two_instruments_refused():
     obs, sp = recycled_inputs()
     first = build(obs, spans=sp)

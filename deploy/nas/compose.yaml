@@ -1,0 +1,41 @@
+# Daily job: one container, supercronic inside. Dockge folds long lines: keep messages short.
+# Check or manual run: in Dockge, open the daily container's terminal: market-data daily --check
+services:
+  daily:
+    image: ghcr.io/myopenfund/market-data:main
+    restart: unless-stopped
+    user: ${UID_GID:?set}
+    read_only: true
+    tmpfs:
+      - /tmp:exec
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    env_file:
+      - .env
+    environment:
+      HOME: /tmp
+      TZ: Europe/Paris
+      OPEN_DATA_STORE_DATA_ROOT: /data
+      OPEN_DATA_STORE_CATALOG: "postgres:dbname=${OPEN_DATA_STORE_CATALOG_DB:?set} host=catalog user=lake_publisher password=${OPEN_DATA_STORE_PUBLISHER_PASSWORD:?set}"
+      MOF_MARKET_ARCHIVE: /private/archive
+      MOF_MARKET_REPORTS: /private/reports
+      MOF_MARKET_STATE_DIR: /private/state
+      MOF_MARKET_EXCEPTIONS: /private/exceptions.csv
+      MOF_MARKET_ADAPTERS: massive,tiingo
+      # Set only when the reviewed mapping file is present:
+      # MOF_MARKET_MANUAL_MAPPING: /private/manual_mapping.csv
+      MASSIVE_API_KEY: ${MASSIVE_API_KEY:?set}
+      TIINGO_API_KEY: ${TIINGO_API_KEY:?set}
+      OPENFIGI_API_KEY: ${OPENFIGI_API_KEY:?set}
+      NTFY_URL: ${NTFY_URL:?set}
+    volumes:
+      - ${STORE_HOST_DIR:?set}:/data
+      - ${PRIVATE_HOST_DIR:?set}:/private
+    networks:
+      - open-data-store_default
+
+networks:
+  open-data-store_default:
+    external: true

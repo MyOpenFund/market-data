@@ -34,6 +34,11 @@ Commands:
   again. Reasons and references are published null; the confirmed detail and the counts per
   index and year go to the run directory; the line carries totals only. Run it after ``map``,
   before ``report``.
+- ``daily [--write] [--check] [--allow-degraded]``: the nightly job (``daily.run``): a dry run
+  prints the plan and the verdict on what is stored; ``--write`` fetches, publishes the market
+  tables, writes ``daily-<run_id>-report.json`` / ``.md`` and sends the ntfy alert, under the job
+  lock ``<reports>/.daily.lock``; ``--check`` is the deploy preflight. Configuration from the
+  environment (``daily.config``).
 - ``report [--index CODE [--as-of T] [--precedence ...] [--snapshot-precedence ...]
   [--staleness-days N] [--max-missing-share X]
   [--min-delisting-gap-sessions N]]``: the newest pieces merged into ``<run_id>-report.json`` /
@@ -383,6 +388,9 @@ def _map(args: argparse.Namespace, run_id: str, started: datetime) -> pipeline.S
 
 
 def _build(args: argparse.Namespace, run_id: str, started: datetime) -> pipeline.StepResult:
+    if (args.date_from is None) != (args.date_to is None):
+        raise UsageError("pass both --from and --to (or neither)")
+    window = None if args.date_from is None else (args.date_from, args.date_to)
     landing = None
     if args.write:
         landing, _ = _write_needs(args)
@@ -406,6 +414,7 @@ def _build(args: argparse.Namespace, run_id: str, started: datetime) -> pipeline
             write=args.write,
             landing=landing,
             published=_published_sources() if args.write else None,
+            sessions=window,
         )
     finally:
         _close(adapter)
@@ -625,6 +634,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--source", required=True, choices=PROVIDER_SOURCES)
     p.add_argument("--identifiers", type=Path)
     p.add_argument("--all-symbols", action="store_true")
+    p.add_argument("--from", dest="date_from", type=date.fromisoformat, metavar="DATE")
+    p.add_argument("--to", dest="date_to", type=date.fromisoformat, metavar="DATE")
 
     p = sub.add_parser(
         "index-reference",
@@ -662,11 +673,79 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--min-delisting-gap-sessions", type=int, default=DEFAULT_MIN_DELISTING_GAP_SESSIONS
     )
+    p = sub.add_parser("daily", help="the nightly job: prices, verdict, report and alert")
+    p.add_argument("--write", action="store_true", help="fetch and publish (default: a dry run)")
+    p.add_argument("--check", action="store_true", help="the deploy preflight only")
+    p.add_argument("--allow-degraded", action="store_true", help="exit 0 on a degraded outcome")
     return parser
+
+
+DAILY_LOCK = ".daily.lock"  # the job lock, in the reports directory
+
+
+def _daily(args: argparse.Namespace) -> int:
+    """``daily``: the nightly job (``daily.run``). Its configuration and paths come from the
+    environment only; a bad value is a usage error (names, never values). ``--write`` holds the
+    job lock ``<reports>/.daily.lock`` (non-blocking: a second run exits 2 at once, and the
+    active run alerts for itself). Under ``--write``, a failure before the run (configuration,
+    deps, the job lock unavailable) sends a best-effort urgent ntfy naming the error type only
+    (``NTFY_URL`` read from the environment when the configuration itself failed)."""
+    import fcntl
+
+    from market_data.daily import run as daily
+    from market_data.daily.config import DailyConfig
+
+    config = None
+    try:
+        config = DailyConfig.from_env()
+        deps = daily.DailyDeps.from_env()
+    except Exception as exc:  # noqa: BLE001 - ConfigError, a path or the store unset, ...
+        plain = isinstance(exc, (ValueError, RuntimeError))  # messages name variables only
+        print(f"daily: usage: {exc if plain else type(exc).__name__}", file=sys.stderr)
+        if args.write and not args.check:
+            url = config.ntfy_url if config is not None else os.environ.get("NTFY_URL")
+            daily.alert_error(url, type(exc).__name__)
+        return EXIT_ERROR
+    if args.check:
+        notes: list[str] = []
+        problems = daily.check(config, deps, notes=notes)
+        for problem in problems:
+            print(f"  {problem}")
+        for note in notes:  # information only, never a failure
+            print(f"  note: {note}")
+        print("daily --check: " + (f"{len(problems)} problem(s)" if problems else "ok"))
+        return EXIT_ERROR if problems else EXIT_OK
+    lock = None
+    if args.write:
+        try:
+            deps.reports.mkdir(parents=True, exist_ok=True)
+            lock = open(deps.reports / DAILY_LOCK, "w")  # noqa: SIM115 - held for the run
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("daily: another daily run is active", file=sys.stderr)
+            lock.close()  # type: ignore[union-attr]
+            return EXIT_ERROR
+        except OSError as exc:
+            print(f"daily: job lock unavailable ({type(exc).__name__})", file=sys.stderr)
+            if lock is not None:
+                lock.close()
+            daily.alert_error(config.ntfy_url, type(exc).__name__, client=deps.http)
+            return EXIT_ERROR
+    try:
+        result = daily.run_daily(config, deps, write=args.write)
+    finally:
+        if lock is not None:
+            lock.close()
+    print(result.line)
+    if result.outcome == "degraded" and args.allow_degraded:
+        return EXIT_OK
+    return result.exit_code
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.command == "daily":
+        return _daily(args)
     return _run(args.command, args)
 
 

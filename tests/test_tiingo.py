@@ -1129,3 +1129,17 @@ def test_volume_rounding_argument_wins_over_env():
     env = {"MOF_MARKET_VOLUME_ROUNDING": "floor"}
     adapter = tiingo_module.TiingoAdapter.from_env(env, state_dir=None, volume_rounding="reject")
     assert adapter.volume_rounding == "reject"
+
+
+def test_month_symbols_is_read_only_and_fail_closed(tmp_path):
+    assert QuotaState("tiingo", None).month_symbols("2026-12") == set()
+    assert QuotaState("tiingo", tmp_path).month_symbols("2026-12") == set()  # no file
+    path = tmp_path / "tiingo-quota.json"
+    body = {"version": 1, "requests": [], "month": "2026-12", "symbols": ["A", "B"]}
+    path.write_text(json.dumps(body))
+    quota = QuotaState("tiingo", tmp_path)
+    assert quota.month_symbols("2026-12") == {"A", "B"}
+    assert quota.month_symbols("2026-11") == set()
+    assert quota.symbols == set() and path.read_text() == json.dumps(body)
+    path.write_text("not json")
+    assert quota.month_symbols("2026-12") is None

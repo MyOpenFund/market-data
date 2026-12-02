@@ -1,0 +1,2 @@
+instrument_id,session_from,session_to,reason,evidence,verified_by,verified_at,recheck_by,note
+mof:test-001,2026-01-05,2026-01-09,halted,https://example.com/n,reviewer-a,2026-01-12,2026-06-30,secret-note

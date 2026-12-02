@@ -234,6 +234,126 @@ rebalances on its review sessions.
 See `market-data <command> --help` and the docstrings of `market_data.cli` and
 `market_data.pipeline`.
 
+## Daily job
+
+`market-data daily` runs the whole daily cycle in one command, for a cron or a container. Like
+every operator command it is a dry run unless `--write`:
+
+```
+market-data daily --check            # validate the configuration and the environment, change nothing
+market-data daily                    # dry run: plans and computes, writes nothing
+market-data daily --write            # the real run
+market-data daily --write --allow-degraded
+```
+
+Exit codes: 0 `ok`, 1 `degraded` (0 with `--allow-degraded`), 2 `error` or a usage or
+configuration error refused before any work. The run prints one summary line (counts, never a
+label).
+
+**Run order, in outline.** Preconditions first (the daily source declared, a published mapping
+for it, the market contracts approved, a readable exceptions file). Batches left by an
+interrupted run are published first, after a catalogue dump (one dump per run, before its first
+publish; old dumps are pruned at the end). Then the sessions to do are worked out from the
+store's prices; more than `MOF_DAILY_MAX_CATCHUP_SESSIONS` is an error (a manual catch-up is
+needed), never a silent quota spend. The daily source is fetched (prices per session, corporate
+actions, symbol lists when stale), mapped, published, built and published. A first verdict is
+computed; Tiingo is then asked for the unexplained gaps within its budget, with its own mapping
+rows, build and publish, and a final verdict closes the run. A `--write` run holds a job lock
+(`<MOF_MARKET_REPORTS>/.daily.lock`): a second `--write` run started while one is active exits 2
+at once (and sends no alert: the active run alerts for itself). A dry run or `--check` takes no
+lock.
+
+**Checked sessions and retries.** The verdict checks the sessions to do plus the last
+`MOF_DAILY_GAP_RETRY_SESSIONS` sessions before them, never before the first session priced in the
+read window; for each checked index, only the sessions from its first snapshot on (a newly added
+index is younger, not empty). Of those retried sessions, only the ones holding a
+`session_not_published` cell (no daily-source price at all for that session) are asked again from
+Massive; every other gap goes to Tiingo, within its budget. When a run's map changes the published
+Massive mapping (a symbol mapped late), the Massive build covers the whole checked window, so the
+symbol's archived sessions are built too; rows already published are skipped by the publisher.
+
+**OpenFIGI.** The map asks at most `MOF_DAILY_OPENFIGI_MAX_JOBS` jobs a run. Every current
+member's ticker (mapped or not) takes a member share of at least one and at most half the cap
+(`cap // 2`), rotated night after night; every other job (the unmapped tickers and the mapped
+tickers priced tonight) shares the remaining slots in one rotated pool; slots the pool leaves
+unused go back to the members. Jobs not sent stay unresolved this night.
+
+**Provider failures.** A provider call that fails (Massive or Tiingo answering an error, a 429
+or a transport error still failing after the adapter's retries, an unusable answer, Tiingo's own
+quota refusal, an OpenFIGI failure) does not stop the run: the archived data is used, the run
+goes on and ends `degraded` with the reason `provider_error`; the report's notes name the source
+and step (`provider_error_<source>_<step>`). A refused key, a failed dump, publish or store read,
+and any other exception are errors (exit 2).
+
+**First watched night.** A member lacking a price before the junction (the export's last session
+to the daily source's first) may make the first dry run show `session_not_published` cells and
+the first `--write` ask Massive for a few earlier sessions; this resolves itself.
+
+A dry run (no `--write`) prints one summary line (the plan and the verdict on what is stored) and
+writes nothing: no report, no notification.
+
+**Parameters.** Every setting is an environment variable with a default; leave a variable unset
+to take the default (a variable set but empty is an error for those that have one).
+
+| Variable | Default | Rule | Meaning |
+|---|---|---|---|
+| `MOF_DAILY_PUBLICATION_DELAY_MIN` | `120` | integer minutes >= 0 | Minutes after a session's close before the job treats the provider as having published it. |
+| `MOF_DAILY_PUBLICATION_GRACE_SESSIONS` | `1` | integer >= 0 | Latest sessions whose missing prices are tolerated as not yet published rather than a gap. |
+| `MOF_DAILY_MAX_CATCHUP_SESSIONS` | `20` | integer >= 1 | Most sessions one run catches up after a missed run. |
+| `MOF_DAILY_ACTIONS_LOOKBACK_DAYS` | `10` | integer >= 0 | Days back the corporate-actions fetch re-reads, to pick up corrections. |
+| `MOF_DAILY_ACTIONS_LOOKAHEAD_DAYS` | `30` | integer >= 0 | Days ahead the corporate-actions fetch reads (announced events). |
+| `MOF_DAILY_SYMBOLS_MAX_AGE_DAYS` | `7` | integer >= 1 | Age in days after which the provider symbol lists are fetched again. |
+| `MOF_DAILY_OPENFIGI_MAX_JOBS` | `100` | integer >= 0 | Most OpenFIGI jobs one run may spend on mapping (0 disables the lookup). |
+| `MOF_DAILY_MAX_BATCH_ROWS` | `500000` | integer >= 1 | Most rows in one landed batch; larger builds are split. |
+| `MOF_DAILY_GAP_RETRY_SESSIONS` | `10` | integer >= 0 | Sessions back in which a price gap is fetched again. |
+| `MOF_DAILY_TIINGO_MAX_SYMBOLS` | `25` | integer >= 0 | Most Tiingo per-symbol fetches in one run (0 disables). |
+| `MOF_DAILY_TIINGO_MONTHLY_RESERVE` | `100` | integer in 0..500 | Tiingo monthly quota kept unspent (0..500). |
+| `MOF_DAILY_VERDICT_UNIVERSE` | `indices` | one of: indices, all_mapped | Universe of the coverage verdict: `indices` or `all_mapped`. |
+| `MOF_DAILY_VERDICT_INDICES` | `SPX NDX` | space-separated, non-empty | Index codes judged when the universe is `indices` (space-separated). |
+| `MOF_DAILY_PRICE_PRECEDENCE` | empty | space-separated source codes | Price source order, first wins. Empty: derived from the declarations (file sources, then adapters in `MOF_MARKET_ADAPTERS` order). |
+| `MOF_DAILY_SNAPSHOT_PRECEDENCE` | empty | space-separated source codes | Index-snapshot source order. Empty: derived from the declarations. |
+| `MOF_DAILY_MAX_SNAPSHOT_AGE_DAYS` | `35` | integer in 1..44 (below the recipe's 45) | Oldest membership snapshot the run accepts, in 1..44 (the recipe's own limit is 45). |
+| `MOF_DAILY_JUMP_THRESHOLD` | `0.5` | finite number > 0 | Relative close-to-close move above which a price is flagged as a jump. |
+| `MOF_DAILY_JUNCTION_MAX_GAP` | `0.25` | finite number > 0 | Largest relative gap tolerated where two sources' series are joined. |
+| `MOF_DAILY_PUBLISH_LOCK_RETRIES` | `6` | integer >= 0 | Times the publish step retries when the publisher lock is held. |
+| `MOF_DAILY_PUBLISH_LOCK_WAIT_S` | `300` | finite number > 0 | Seconds between those retries. |
+| `MOF_DAILY_DUMP_RETENTION_DAYS` | `30` | integer >= 1 | Days the catalogue dumps are kept. |
+| `MOF_DAILY_NTFY_MAX_NAMES` | `5` | integer >= 0 | Most names listed in a notification (0: counts only). |
+| `MOF_MARKET_EXCEPTIONS` | unset | path | Reviewed exceptions file (below). Unset: no exceptions. The NAS recipe sets it. |
+| `NTFY_URL` | unset | text | Notification endpoint, treated as a secret and never printed. Unset: no notification. The NAS recipe sets it. |
+
+The precedence variables list source codes, such as `private_history massive tiingo`. Source
+codes are those of your declarations; a deployment sets them explicitly.
+
+**Exceptions file.** A private CSV, only read by the job, that explains a missing price of an
+index member. Columns, in order: `instrument_id`, `session_from`, `session_to`, `reason` (one of
+`halted`, `delisted`, `acquired`, `not_traded`, `provider_missing`, `other`), `evidence`,
+`verified_by`, `verified_at`, `recheck_by`. Dates are ISO (`YYYY-MM-DD`). A malformed file is an
+error that lists each problem by row and column, never the cell content.
+
+**Report.** Each `--write` run writes `daily-<run_id>-report.json` (complete) and `daily-<run_id>-report.md`
+(short summary) into `MOF_MARKET_REPORTS`. They hold no private token. The JSON holds the
+outcome and reasons; `counts` (cells per class) and `counts_by_session` (session -> class ->
+cells); the `gaps` (non-ok cells: instrument id, session, class, public ticker); the `issues`
+(quality issues on member cells: instrument id, session, issue, ticker); `members_unresolved`
+(member symbols of the checked snapshots that map to no instrument, counted per checked session:
+degrading, reason `members_unresolved`); `calls` (fetches per provider, i.e. archived fetch
+results, plus `openfigi_jobs`, the OpenFIGI jobs sent; the map step line shows the same sent
+count as `openfigi_jobs` and the jobs offered as `openfigi_offered`); the publish counts, the
+compositions, the precedence, the fallback plan, the notes, the step lines and `run` (wall-clock
+`seconds` and the process's `peak_rss_mib`).
+
+**Notification.** With `--write`, a short message goes to `NTFY_URL` after each run with its status and counts,
+naming at most `MOF_DAILY_NTFY_MAX_NAMES` instruments: the tickers of `missing` and `unmapped`
+cells, and only those when there are any, else those of the other non-ok cells. A failure
+outside the run's own report (the configuration, the job lock unavailable, the report not
+written) sends a best-effort urgent message naming the error type only.
+
+**Deployment.** The container image and a NAS recipe (compose file, `.env.example`, schedule) are
+under `deploy/nas/`; see its README. The image runs `market-data daily --write` on
+`DAILY_CRON`, default `30 3 * * 2-6` with `TZ=Europe/Paris` (03:30 Tuesday to Saturday), to
+confirm from the publication probes. `OPENFIGI_API_KEY` is optional in the CLI (the NAS recipe requires it).
+
 ## History-file format
 
 The door for anyone with their own data: a directory loaded by `load-history`

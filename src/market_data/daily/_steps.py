@@ -1,0 +1,682 @@
+"""The daily run's building blocks: store reads, the members, the session plan and the verdict.
+
+Private to ``daily.run``. Source codes always come from the adapters or the declarations, never
+from a literal here.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pyarrow as pa
+import pyarrow.compute as pc
+from open_data_store.config import StoreConfig
+from open_data_store.contracts.base import Contract
+from open_data_store.contracts.standard.market import (
+    CORPORATE_ACTIONS,
+    INDEX_SNAPSHOTS,
+    INSTRUMENT_IDENTIFIERS,
+    PRICES,
+)
+from open_data_store.market.asof import sessions as _sessions
+from open_data_store.market.membership import membership_intervals, unresolved_members
+from open_data_store.market.returns import resolve_actions, resolve_prices
+from open_data_store.reader import Store
+from open_data_store.reader.api import UnknownDataset
+from open_data_store.sources import SourceInfo, published_sources
+
+from market_data.adapters.base import WHOLE_MARKET_SYMBOL
+from market_data.archive import RawArchive
+from market_data.daily.config import DailyConfig
+from market_data.daily.evidence import (
+    ACTIVE_LIST,
+    INACTIVE_LIST,
+    massive_active_figis,
+    massive_delistings,
+    tiingo_absent,
+)
+from market_data.daily.exceptions import to_recheck
+from market_data.daily.publish import MARKET_TABLES, FingerprintCheck, fingerprint_mismatches
+from market_data.daily.verdict import Verdict, classify_cells, decide, guards, quality_issues
+from market_data.pipeline import DEFAULT_MIC
+from market_data.resolve.openfigi import OpenFigiError
+
+SYMBOL_SCHEME = "source_symbol"
+_MEMBER_COLUMNS = ("instrument_id", "index_code", "valid_from", "valid_to")
+
+
+class PreconditionError(RuntimeError):
+    """The store is not ready for the nightly job (spec §6.1): exit 2, a plain message."""
+
+
+# --- the store ----------------------------------------------------------------------------------
+
+
+_PUBLISHER_COLUMNS = ("entity_id", "batch_id")
+
+
+@dataclass(frozen=True)
+class Inputs:
+    """The store rows one phase of the run reads: prices and actions of the read window only,
+    the snapshots of the checked indices, the identifiers (latest). Contract schemas."""
+
+    prices: pa.Table
+    actions: pa.Table
+    snapshots: pa.Table
+    identifiers: pa.Table
+
+
+@dataclass(frozen=True)
+class StoreView:
+    """What one read of the store gives the run (the store is closed again right after)."""
+
+    published: dict[str, SourceInfo]
+    inputs: Inputs
+    fingerprints: FingerprintCheck
+    window: tuple[date, date]
+
+    @property
+    def identifiers(self) -> pa.Table:
+        return self.inputs.identifiers
+
+
+def read_window(config: DailyConfig, as_of: datetime, mic: str = DEFAULT_MIC) -> tuple[date, date]:
+    """The dates every price and action read of the run covers: from the session
+    ``max_catchup_sessions + gap_retry_sessions + 2`` sessions, plus the sessions the
+    publication delay can hold back, back to today. Every session the
+    run can check (to do, retried, and the one before them for the first move) lies inside;
+    no priced session inside means more than the catch-up bound to do."""
+    today = as_of.astimezone(UTC).date()
+    # sessions closed but still held back by the publication delay sit after the last due one
+    held = math.ceil(config.publication_delay.total_seconds() / 86400) + 1
+    count = config.max_catchup_sessions + config.gap_retry_sessions + 2 + held
+    return sessions_before(today + timedelta(days=1), count, floor=None, mic=mic)[0], today
+
+
+def _read(store: Store, contract: Contract, as_of: datetime, filters: dict | None) -> pa.Table:
+    """``contract``'s rows as known at ``as_of`` (``filters`` inside the as-of window when on
+    natural-key columns), in its schema; not published: empty."""
+    try:
+        published = store.is_published(contract.table_name)
+    except UnknownDataset:
+        published = False
+    if not published:
+        return contract.schema.empty_table()
+    table = store.read_asof(contract.table_name, as_of, filters=filters)
+    table = table.drop_columns([c for c in _PUBLISHER_COLUMNS if c in table.column_names])
+    return table.select(contract.schema.names).cast(contract.schema)
+
+
+def read_store(
+    cfg: StoreConfig,
+    as_of: datetime,
+    window: tuple[date, date],
+    indices: Sequence[str],
+) -> StoreView:
+    """One read of the store, then closed (a file catalogue admits one process at a time, and the
+    publisher runs between two reads): prices and actions dated in ``window`` only, the
+    snapshots of ``indices``, the identifiers latest (as ``load_market_inputs`` reads them)."""
+    lo, hi = window
+    days = [lo + timedelta(days=i) for i in range((hi - lo).days + 1)]
+    with Store.open(cfg) as store:
+        inputs = Inputs(
+            prices=_read(store, PRICES, as_of, {"valid_date": days}),
+            actions=_read(store, CORPORATE_ACTIONS, as_of, {"valid_date": days}),
+            snapshots=_read(
+                store, INDEX_SNAPSHOTS, as_of, {"index_code": list(indices)} if indices else None
+            ),
+            identifiers=_read(store, INSTRUMENT_IDENTIFIERS, datetime.now(UTC), None),
+        )
+        return StoreView(
+            published=published_sources(store),
+            inputs=inputs,
+            fingerprints=fingerprint_mismatches(store),
+            window=window,
+        )
+
+
+def mapping_rows(identifiers: pa.Table, code: str) -> pa.Table:
+    """The ``source_symbol`` rows of ``code`` (``<code>:<symbol>``)."""
+    return identifiers.filter(
+        pc.and_(
+            pc.equal(identifiers["source_code"], code),
+            pc.and_(
+                pc.equal(identifiers["id_scheme"], SYMBOL_SCHEME),
+                pc.starts_with(identifiers["id_value"], f"{code}:"),
+            ),
+        )
+    )
+
+
+def check_preconditions(view: StoreView, daily_code: str) -> None:
+    """Spec §6.1: the daily source declared and published, at least one published mapping row of
+    it, every market contract approved in the catalogue."""
+    if daily_code not in view.published:
+        raise PreconditionError(
+            f"source {daily_code!r} is not declared in the store: run the catch-up first "
+            f"(`market-data declare --installed {daily_code} --write`, then publish)"
+        )
+    if not mapping_rows(view.identifiers, daily_code).num_rows:
+        raise PreconditionError(
+            f"no published {daily_code!r} mapping: run the catch-up first (one symbols fetch, "
+            "a reviewed `market-data map --write`, published)"
+        )
+    if view.fingerprints.unapproved:
+        raise PreconditionError(
+            "market contracts without an approved version in the catalogue: "
+            + ", ".join(view.fingerprints.unapproved)
+            + " (approve them with the store's tooling first)"
+        )
+
+
+def file_codes(published: Mapping[str, SourceInfo]) -> list[str]:
+    """The declared export-dated sources (``origin == "file"``), sorted."""
+    return sorted(c for c, info in published.items() if info.origin == "file")
+
+
+def derive_precedence(
+    configured: Sequence[str], published: Mapping[str, SourceInfo], adapters: Sequence[str]
+) -> tuple[str, ...]:
+    """``configured`` when set; else the file sources (sorted), then ``adapters`` in order
+    (``MOF_MARKET_ADAPTERS`` first, then the run's own adapters), each once."""
+    if configured:
+        return tuple(configured)
+    return tuple(dict.fromkeys([*file_codes(published), *adapters]))
+
+
+# --- sessions -----------------------------------------------------------------------------------
+
+
+def priced_sessions(prices: pa.Table, codes: Sequence[str]) -> set[date]:
+    """Sessions holding at least one price row of ``codes`` (any instrument)."""
+    rows = prices.filter(pc.is_in(prices["source_code"], value_set=pa.array(list(codes))))
+    return set(pc.unique(rows["valid_date"]).to_pylist())
+
+
+def sessions_before(
+    day: date, count: int, *, floor: date | None, mic: str = DEFAULT_MIC
+) -> list[date]:
+    """The ``count`` sessions of ``mic`` strictly before ``day``, none before ``floor``."""
+    if count <= 0:
+        return []
+    start = day - timedelta(days=count * 2 + 10)
+    days = [d for d in _sessions(mic, start, day)["session_date"].to_pylist() if d < day]
+    if floor is not None:
+        days = [d for d in days if d >= floor]
+    return days[-count:]
+
+
+def session_before(day: date, mic: str = DEFAULT_MIC) -> date:
+    return sessions_before(day, 1, floor=None, mic=mic)[0]
+
+
+def next_session(day: date, mic: str = DEFAULT_MIC) -> date:
+    days = _sessions(mic, day + timedelta(days=1), day + timedelta(days=10))["session_date"]
+    return days.to_pylist()[0]
+
+
+def due_sessions(lo: date, as_of: datetime, delay: timedelta, mic: str = DEFAULT_MIC) -> list[date]:
+    """Sessions of ``mic`` from ``lo`` whose close plus ``delay`` is not after ``as_of``."""
+    cal = _sessions(mic, lo, as_of.astimezone(UTC).date())
+    return [
+        d
+        for d, close in zip(
+            cal["session_date"].to_pylist(), cal["close_utc"].to_pylist(), strict=True
+        )
+        if close + delay <= as_of
+    ]
+
+
+# --- members ------------------------------------------------------------------------------------
+
+
+def members(
+    view: StoreView,
+    config: DailyConfig,
+    *,
+    as_of: datetime,
+    snapshot_precedence: Sequence[str],
+    daily_code: str,
+) -> pa.Table:
+    """Membership intervals (``instrument_id``, ``index_code``, ``valid_from``, ``valid_to``) of
+    the verdict's universe as known at ``as_of``: the recipe's ``membership_intervals`` of each
+    checked index with the explicit snapshot precedence; ``all_mapped``: every instrument with a
+    daily-source mapping window (``index_code`` null)."""
+    inputs = view.inputs
+    if config.verdict_universe == "all_mapped":
+        rows = mapping_rows(view.identifiers, daily_code)
+        return pa.table(
+            {
+                "instrument_id": rows["instrument_id"],
+                "index_code": pa.nulls(rows.num_rows, pa.string()),
+                "valid_from": rows["valid_date"],
+                "valid_to": rows["valid_to"],
+            }
+        )
+    parts = [
+        membership_intervals(
+            inputs.snapshots,
+            inputs.identifiers,
+            index_code=index,
+            as_of=as_of,
+            precedence=tuple(snapshot_precedence),
+        ).select(list(_MEMBER_COLUMNS))
+        for index in config.verdict_indices
+    ]
+    return pa.concat_tables(parts)
+
+
+def member_counts(
+    table: pa.Table, checked: Sequence[date], *, starts: Mapping[str, date]
+) -> dict[tuple[str, date], int]:
+    """(index, session) -> members, for every checked index and every checked session on or
+    after the index's first snapshot (``starts``; zeros included). A session before an index's
+    first snapshot is not one of its member sessions (a new index is not empty, it is younger);
+    an index without a start counts no session."""
+    out: dict[tuple[str, date], int] = {}
+    rows = table.to_pylist()
+    for index in sorted({r["index_code"] for r in rows if r["index_code"] is not None}):
+        if index not in starts:
+            continue
+        mine = [r for r in rows if r["index_code"] == index]
+        for day in checked:
+            if day < starts[index]:
+                continue
+            out[(index, day)] = len(
+                {
+                    r["instrument_id"]
+                    for r in mine
+                    if r["valid_from"] <= day and (r["valid_to"] is None or day < r["valid_to"])
+                }
+            )
+    return out
+
+
+def first_snapshots(
+    snapshots: pa.Table, indices: Sequence[str], precedence: Sequence[str]
+) -> dict[str, date]:
+    """Index -> the date of its first snapshot of a ``precedence`` source (any source when the
+    precedence is empty); an index without one is left out."""
+    rows = snapshots
+    if precedence:
+        rows = rows.filter(pc.is_in(rows["source_code"], value_set=pa.array(list(precedence))))
+    out: dict[str, date] = {}
+    for index in indices:
+        first = pc.min(rows.filter(pc.equal(rows["index_code"], index))["valid_date"]).as_py()
+        if first is not None:
+            out[index] = first
+    return out
+
+
+def unresolved_table(
+    view: StoreView, config: DailyConfig, *, as_of: datetime, snapshot_precedence: Sequence[str]
+) -> pa.Table:
+    """The recipe's ``unresolved_members`` of every checked index (the same snapshot precedence
+    and ``as_of`` as ``members``): member symbols whose symbol maps to no instrument. Empty for
+    the ``all_mapped`` universe (no snapshot involved)."""
+    if config.verdict_universe == "all_mapped":
+        return pa.table(
+            {"first_seen": pa.array([], pa.date32()), "valid_to": pa.array([], pa.date32())}
+        )
+    inputs = view.inputs
+    return pa.concat_tables(
+        [
+            unresolved_members(
+                inputs.snapshots,
+                inputs.identifiers,
+                index_code=index,
+                as_of=as_of,
+                precedence=tuple(snapshot_precedence),
+            )
+            for index in config.verdict_indices
+        ]
+    )
+
+
+def unresolved_cells(table: pa.Table, checked: Sequence[date]) -> int:
+    """(unresolved member symbol, checked session) pairs: sessions in the symbol's
+    ``[first_seen, valid_to)`` (a null ``valid_to`` is open)."""
+    days = sorted(set(checked))
+    n = 0
+    for r in table.select(["first_seen", "valid_to"]).to_pylist():
+        n += sum(
+            1 for d in days if r["first_seen"] <= d and (r["valid_to"] is None or d < r["valid_to"])
+        )
+    return n
+
+
+def label_rows(identifiers: pa.Table, scheme: str, column: str) -> pa.Table:
+    rows = identifiers.filter(pc.equal(identifiers["id_scheme"], scheme))
+    return pa.table(
+        {
+            "instrument_id": rows["instrument_id"],
+            column: rows["id_value"],
+            "valid_date": rows["valid_date"],
+            "valid_to": rows["valid_to"],
+        }
+    )
+
+
+def member_tickers(view: StoreView, member_table: pa.Table, today: date) -> set[str]:
+    """The plain tickers valid ``today`` of the instruments that are members ``today``."""
+    current = {
+        r["instrument_id"]
+        for r in member_table.to_pylist()
+        if r["valid_from"] <= today and (r["valid_to"] is None or today < r["valid_to"])
+    }
+    labels = label_rows(view.identifiers, "ticker", "ticker").to_pylist()
+    return {
+        r["ticker"]
+        for r in labels
+        if r["instrument_id"] in current
+        and r["valid_date"] <= today
+        and (r["valid_to"] is None or today < r["valid_to"])
+    }
+
+
+# --- the verdict --------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Context:
+    """What every verdict of one run shares (the explicit orders and the evidence sources)."""
+
+    config: DailyConfig
+    as_of: datetime
+    daily: Any  # the daily source's adapter (evidence read from its archived lists)
+    fallback_code: str
+    archive: RawArchive
+    exceptions: pa.Table
+    precedence: tuple[str, ...]
+    snapshot_precedence: tuple[str, ...]
+    junction_first: str | None  # the export-dated source a daily series follows, if any
+
+
+@dataclass(frozen=True)
+class Evidence:
+    """The archived provider proofs (read once, refreshed only after a fetch that adds some)."""
+
+    active_figis: set[str] | None
+    delistings: dict[str, date]
+    absent: dict[str, date]
+
+
+def read_evidence(ctx: Context) -> Evidence:
+    return Evidence(
+        massive_active_figis(ctx.archive, ctx.daily),
+        massive_delistings(ctx.archive, ctx.daily),
+        tiingo_absent(ctx.archive, ctx.fallback_code),
+    )
+
+
+def refresh_absent(ctx: Context, evidence: Evidence) -> Evidence:
+    """``evidence`` with the fallback source's absence proofs read again (after its fetches);
+    the daily source's lists are unchanged by them and are not parsed again."""
+    return Evidence(
+        evidence.active_figis, evidence.delistings, tiingo_absent(ctx.archive, ctx.fallback_code)
+    )
+
+
+@dataclass(frozen=True)
+class Evaluation:
+    verdict: Verdict
+    compositions: dict[str, str]
+    grace_exceeded: bool
+
+
+def _between(table: pa.Table, column: str, lo: date, hi: date) -> pa.Table:
+    day = table[column]
+    return table.filter(pc.and_(pc.greater_equal(day, lo), pc.less_equal(day, hi)))
+
+
+def evaluate(
+    view: StoreView,
+    ctx: Context,
+    member_table: pa.Table,
+    checked: Sequence[date],
+    evidence: Evidence,
+) -> Evaluation:
+    """The verdict (spec §6.3) over ``checked`` sessions, the inputs limited to those sessions
+    (plus the one before, for the first move) and the members.
+
+    The publication grace (spec §6.2.3) is exceeded when a session still holds
+    ``session_not_published`` cells while at least ``publication_grace_sessions`` LATER sessions
+    are due (close + ``publication_delay`` not after ``as_of``), published or not: a feed that
+    answers empty for every session degrades, it never reads as a quiet pass."""
+    config, inputs, code = ctx.config, view.inputs, ctx.daily.source_code
+    days = sorted(set(checked))
+    published = priced_sessions(inputs.prices, [code])
+    member_ids = set(member_table["instrument_id"].to_pylist())
+    compositions = _compositions(inputs.snapshots, config.verdict_indices)
+    if days:
+        lo, hi = session_before(days[0]), days[-1]
+        prices = resolve_prices(
+            _between(inputs.prices, "valid_date", lo, hi),
+            inputs.identifiers,
+            as_of=ctx.as_of,
+            precedence=ctx.precedence,
+        )
+        actions = resolve_actions(
+            _between(inputs.actions, "valid_date", lo, hi),
+            inputs.identifiers,
+            as_of=ctx.as_of,
+            precedence=ctx.precedence,
+        )
+    else:
+        prices = resolve_prices(
+            inputs.prices.slice(0, 0),
+            inputs.identifiers,
+            as_of=ctx.as_of,
+            precedence=ctx.precedence,
+        )
+        actions = resolve_actions(
+            inputs.actions.slice(0, 0),
+            inputs.identifiers,
+            as_of=ctx.as_of,
+            precedence=ctx.precedence,
+        )
+    in_window = prices.filter(pc.is_in(prices["session_date"], pa.array(days, pa.date32())))
+    cells = classify_cells(
+        members=member_table.select(["instrument_id", "valid_from", "valid_to"]),
+        prices=in_window,
+        massive_mapped=inputs.identifiers,
+        member_tickers=label_rows(inputs.identifiers, "ticker", "ticker"),
+        member_figis=label_rows(inputs.identifiers, "composite_figi", "composite_figi"),
+        active_figis=evidence.active_figis,
+        delistings=evidence.delistings,
+        tiingo_absent=evidence.absent,
+        exceptions=ctx.exceptions,
+        sessions=days,
+        published_sessions=published,
+        massive_code=code,
+    )
+    # every instrument ever a member in the window: ``decide`` keeps the issues on member cells
+    issues = quality_issues(
+        prices,
+        actions,
+        member_ids,
+        jump_threshold=config.jump_threshold,
+        junction_max_gap=config.junction_max_gap,
+        # no export-dated source: an empty code matches no row, so no junction is checked
+        junction_sources=(ctx.junction_first or "", code),
+    )
+    fired: list[str] = []
+    if config.verdict_universe == "indices":
+        starts = first_snapshots(inputs.snapshots, config.verdict_indices, ctx.snapshot_precedence)
+        fired = guards(
+            inputs.snapshots,
+            config.verdict_indices,
+            ctx.as_of.astimezone(UTC).date(),
+            config.max_snapshot_age_days,
+            member_counts(member_table, days, starts=starts),
+        )
+    unresolved = unresolved_cells(
+        unresolved_table(
+            view, config, as_of=ctx.as_of, snapshot_precedence=ctx.snapshot_precedence
+        ),
+        days,
+    )
+    not_published = cells.filter(pc.equal(cells["cls"], "session_not_published"))
+    waiting = set(not_published["session"].to_pylist())
+    exceeded = False
+    if waiting:
+        due = due_sessions(min(waiting), ctx.as_of, config.publication_delay)
+        exceeded = any(
+            sum(1 for d in due if d > s) >= config.publication_grace_sessions for s in waiting
+        )
+    recheck = to_recheck(ctx.exceptions, ctx.as_of.astimezone(UTC).date()).num_rows
+    verdict = decide(cells, issues, fired, recheck, exceeded, unresolved=unresolved)
+    return Evaluation(verdict, compositions, exceeded)
+
+
+def _compositions(snapshots: pa.Table, indices: Sequence[str]) -> dict[str, str]:
+    out = {}
+    for index in indices:
+        newest = pc.max(snapshots.filter(pc.equal(snapshots["index_code"], index))["valid_date"])
+        if newest.as_py() is not None:
+            out[index] = newest.as_py().isoformat()
+    return out
+
+
+def symbols_due(archive: RawArchive, daily: Any, now: datetime, max_age: timedelta) -> bool:
+    """Both symbols lists are fetched again when the OLDER of the two lists' newest archived
+    fetches (``ok`` or ``empty``) is more than ``max_age`` before ``now``, or one list has none."""
+    newest: dict[str | None, datetime] = {}
+    for r in archive.history(daily.source_code, WHOLE_MARKET_SYMBOL, "symbols"):
+        if r.status in ("ok", "empty"):
+            tag = daily.symbols_list(r)
+            if tag not in newest or r.fetched_at > newest[tag]:
+                newest[tag] = r.fetched_at
+    lists = [newest.get(ACTIVE_LIST), newest.get(INACTIVE_LIST)]
+    return any(t is None or now - t > max_age for t in lists)
+
+
+# --- landing and OpenFIGI -----------------------------------------------------------------------
+
+
+def market_pending(landing: Path) -> int:
+    """Market batches waiting in ``landing`` (as the publisher counts them)."""
+    count = 0
+    for table in MARKET_TABLES:
+        directory = landing / table
+        if directory.is_dir():
+            count += sum(
+                1 for p in directory.iterdir() if p.is_dir() and not p.name.startswith(".tmp-")
+            )
+    return count
+
+
+def spelling(ticker: str) -> str:
+    """A ticker compared across spellings: upper-case, ``.`` ``/`` and ``-`` taken as one
+    (``BRK.B``, ``BRK/B`` and ``brk-b`` are the same class share)."""
+    return ticker.upper().replace(".", "-").replace("/", "-")
+
+
+_INDEX_EPOCH = date(2020, 1, 1)
+
+
+def session_index(day: date, mic: str = DEFAULT_MIC) -> int:
+    """The number of ``mic`` sessions from 2020-01-01 to ``day`` included: consecutive sessions
+    give consecutive numbers (the night ordinal of the OpenFIGI rotation)."""
+    return _sessions(mic, _INDEX_EPOCH, day).num_rows
+
+
+def priced_in(spans: Sequence[pa.Table], code: str, fetched: Sequence[date]) -> set[str]:
+    """The daily source's symbols priced on or after the first session fetched this run (their
+    span's ``last_date``): the series still alive tonight."""
+    if not fetched:
+        return set()
+    first = min(fetched)
+    out: set[str] = set()
+    for table in spans:
+        for r in table.select(["source_code", "source_symbol", "last_date"]).to_pylist():
+            if r["source_code"] == code and r["last_date"] is not None and r["last_date"] >= first:
+                out.add(r["source_symbol"])
+    return out
+
+
+def _rotate(items: list[int], step: int) -> list[int]:
+    if not items:
+        return items
+    k = step % len(items)
+    return items[k:] + items[:k]
+
+
+class CappedFigi:
+    """An OpenFIGI client asking at most ``max_jobs`` jobs a run (spec §6.2.6).
+
+    - Group 1, the plain tickers of the verdict's current members (mapped or not), gets at most
+      ``max(1, max_jobs // 2)`` slots a night, rotated by ``night`` times those slots (a member
+      OpenFIGI keeps refusing holds no slot for good).
+    - Every remaining slot goes to ONE pool: the mapped tickers priced in a session fetched this
+      run (``priced``; a mapped series whose span ended is never asked) and every other
+      unmapped ticker, rotated by ``night`` times the pool's slots.
+    - Slots the pool leaves unused go back to the rest of group 1.
+
+    ``night`` is the run's session ordinal (``session_index``): consecutive nights ask
+    consecutive slices, so with stable groups a pool of N jobs given s slots is covered in
+    ceil(N / s) nights. Tickers are compared by ``spelling``. Jobs not sent read as "no
+    identifier found" (``NOT_ASKED``): the series stays unresolved this night, as without
+    OpenFIGI. ``asked`` counts the jobs sent (answered). A provider failure (``OpenFigiError``,
+    an HTTP or transport error: a 429 still refused after the client's retries) answers every
+    job of the call ``NOT_ASKED``, is kept in ``failed`` (the exception type) and ends the
+    asking for this run: the map goes on without OpenFIGI (spec D8: degraded, not error)."""
+
+    NOT_ASKED = {"warning": "not asked this run (per-run cap)"}
+    PROVIDER_ERRORS: tuple[type[BaseException], ...] = (OpenFigiError, httpx.HTTPError)
+
+    def __init__(
+        self,
+        client: Any,
+        max_jobs: int,
+        *,
+        members: set[str],
+        mapped: set[str],
+        priced: set[str],
+        night: int,
+    ) -> None:
+        self._client, self._max, self._night = client, max_jobs, night
+        self._first = {spelling(t) for t in members}
+        self._mapped = {spelling(t) for t in mapped}
+        self._priced = {spelling(t) for t in priced}
+        self.asked = 0
+        self.failed: str | None = None
+
+    def order(self, jobs: Sequence[Mapping[str, Any]]) -> list[int]:
+        """The positions of the jobs this call sends, in sending order (at most the slots
+        left: ``max_jobs - asked``)."""
+        members: list[int] = []
+        pool: list[int] = []
+        for i, job in enumerate(jobs):
+            ticker = spelling(str(job.get("idValue", "")))
+            if ticker in self._first:
+                members.append(i)
+            elif ticker not in self._mapped or ticker in self._priced:
+                pool.append(i)
+        slots = max(0, self._max - self.asked)
+        share = min(len(members), max(1, self._max // 2), slots)
+        members = _rotate(members, self._night * share)
+        pool_slots = slots - share
+        chosen = members[:share] + _rotate(pool, self._night * pool_slots)[:pool_slots]
+        return chosen + members[share : share + slots - len(chosen)]
+
+    def map(self, jobs: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = [dict(self.NOT_ASKED) for _ in jobs]
+        if self.failed is not None:
+            return out
+        chosen = self.order(jobs)
+        try:
+            answers = self._client.map([jobs[i] for i in chosen]) if chosen else []
+        except self.PROVIDER_ERRORS as exc:
+            self.failed = type(exc).__name__
+            return out
+        self.asked += len(chosen)
+        for i, answer in zip(chosen, answers, strict=True):
+            out[i] = answer
+        return out
