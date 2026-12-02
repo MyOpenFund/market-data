@@ -8,6 +8,7 @@ zero-argument callable returning the Adapter. Only adapters named in ``MOF_MARKE
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -21,6 +22,47 @@ from open_data_store.sources import SourceInfo, discover_sources
 
 GROUP = "market_data.adapters"
 ADAPTER_ENV = "MOF_MARKET_ADAPTERS"
+
+# Decimal volumes. The store's ``volume`` column is an integer (shares traded), but providers may
+# send fractional-share volumes (Massive does since late 2026: nearly every liquid ticker). Not
+# in the spec, so a documented parameter, shared by the shipped adapters:
+#   "nearest" (default): rounded to the nearest integer, ties to even (deterministic, no upward
+#             bias; the error is at most half a share);
+#   "floor":  the whole shares only;
+#   "reject": the behaviour before 0.1.2: a decimal volume keeps the row out (``bad_volume``).
+# The range check (0..int64) runs on the value as sent, before rounding: a negative decimal is
+# never laundered to 0. The raw archive keeps the exact value. Changing the rule after a build
+# was published changes rebuilt rows at the same known_at (a conflicting republish): pick it once
+# per store.
+VOLUME_ROUNDING_ENV = "MOF_MARKET_VOLUME_ROUNDING"
+VOLUME_ROUNDINGS = ("nearest", "floor", "reject")
+DEFAULT_VOLUME_ROUNDING = "nearest"
+
+
+def check_volume_rounding(value: str) -> str:
+    """``value`` when it is one of ``VOLUME_ROUNDINGS``, else ``ValueError``."""
+    if value not in VOLUME_ROUNDINGS:
+        raise ValueError(f"volume_rounding must be one of {VOLUME_ROUNDINGS}, got {value!r}")
+    return value
+
+
+def volume_rounding_from_env(env: Mapping[str, str] | None = None) -> str:
+    """The rule named by ``MOF_MARKET_VOLUME_ROUNDING`` (unset or empty: the default)."""
+    raw = ((os.environ if env is None else env).get(VOLUME_ROUNDING_ENV) or "").strip()
+    return check_volume_rounding(raw or DEFAULT_VOLUME_ROUNDING)
+
+
+def round_volume(value: float, rounding: str) -> int | None:
+    """A finite, in-range ``value`` as a whole number of shares by ``rounding``; None when the rule
+    refuses it (``reject`` and a decimal value)."""
+    if value.is_integer():
+        return int(value)
+    if rounding == "nearest":
+        return round(value)
+    if rounding == "floor":
+        return math.floor(value)
+    return None
+
 
 # Source-neutral rows produced by Adapter.parse, before identifier mapping and known_at.
 RAW_PRICE_SCHEMA = pa.schema(

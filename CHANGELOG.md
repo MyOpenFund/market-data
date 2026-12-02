@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.2 (2026-12-02)
+
+Decimal volumes.
+
+- **Massive and Tiingo:** a decimal (fractional-share) volume is no longer a `bad_volume`.
+  Massive now sends one on nearly every liquid ticker, so 0.1.1 kept out 80-94 % of a grouped
+  day.
+- **New setting `volume_rounding`** (adapter argument, or `MOF_MARKET_VOLUME_ROUNDING`):
+  - `nearest` (default): nearest whole share, ties to even;
+  - `floor`;
+  - `reject`: the 0.1.1 behaviour.
+- **Range check first:** the range is checked on the value as sent, before rounding, so a
+  negative decimal stays out. The raw archive keeps the exact value.
+
+Upgrading: no contract change, no re-fetch. A Massive archive fetched under 0.1.1 builds its
+missing rows on the next `build`. Choose the rule once per store: rebuilding published sessions
+under another rule conflicts with the published rows.
+
 ## 0.1.1 (2026-12-01)
 
 Instrument lookup (MyOpenFund chantier 4).

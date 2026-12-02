@@ -512,7 +512,7 @@ def nonzero(report):
 @pytest.mark.parametrize(
     ("field", "value", "reason"),
     [
-        ("v", 1500.5, BAD_VOLUME),
+        ("v", -0.4, BAD_VOLUME),
         ("v", -1, BAD_VOLUME),
         ("v", "12", BAD_VOLUME),
         ("v", float("nan"), NON_FINITE),
@@ -1192,3 +1192,64 @@ def test_key_not_a_local_of_the_request_frames():
     list(a.fetch("prices", [], DAY, DAY))
     assert leaks == []
     assert FAKE_KEY not in repr(vars(a))
+
+
+# --- decimal volumes (Massive sends fractional-share volumes, seen 2026-12-02) -----------------
+
+
+@pytest.mark.parametrize(
+    ("volume", "rounding", "expected"),
+    [
+        (1500.6, "nearest", 1501),
+        (1500.4, "nearest", 1500),
+        (2.5, "nearest", 2),  # ties to even: deterministic, no upward bias
+        (3.5, "nearest", 4),
+        (0.4, "nearest", 0),
+        (1500.9, "floor", 1500),
+        (1500, "reject", 1500),
+        (1500.0, "reject", 1500),
+    ],
+)
+def test_decimal_volume_is_rounded_by_the_rule(volume, rounding, expected):
+    body = fixture("grouped_daily.json")
+    body["results"][1]["v"] = volume
+    report = make(volume_rounding=rounding).parse_report(result("prices", body, frm=DAY, to=DAY))
+    assert report.table["volume"].to_pylist() == [120000, expected]
+    assert nonzero(report) == {}
+
+
+def test_decimal_volume_is_rounded_by_default():
+    body = fixture("grouped_daily.json")
+    body["results"][1]["v"] = 5300.47
+    assert make().parse(result("prices", body, frm=DAY, to=DAY))["volume"].to_pylist() == [
+        120000,
+        5300,
+    ]
+
+
+def test_reject_rule_keeps_a_decimal_volume_out():
+    body = fixture("grouped_daily.json")
+    body["results"][1]["v"] = 1500.5
+    report = make(volume_rounding="reject").parse_report(result("prices", body, frm=DAY, to=DAY))
+    assert report.table["source_symbol"].to_pylist() == ["AAA"]
+    assert nonzero(report) == {BAD_VOLUME: (("BBB", DAY),)}
+
+
+@pytest.mark.parametrize("rounding", ["nearest", "floor"])
+@pytest.mark.parametrize("volume", [-0.4, -1.5, 1e30, 9.3e18])
+def test_rounding_never_launders_an_out_of_range_volume(rounding, volume):
+    body = fixture("grouped_daily.json")
+    body["results"][1]["v"] = volume
+    report = make(volume_rounding=rounding).parse_report(result("prices", body, frm=DAY, to=DAY))
+    assert nonzero(report) == {BAD_VOLUME: (("BBB", DAY),)}
+
+
+def test_volume_rounding_from_env_and_refused_values():
+    assert MassiveAdapter.from_env({}).volume_rounding == "nearest"
+    env = {"MOF_MARKET_VOLUME_ROUNDING": "floor"}
+    assert MassiveAdapter.from_env(env).volume_rounding == "floor"
+    assert MassiveAdapter.from_env(env, volume_rounding="reject").volume_rounding == "reject"
+    with pytest.raises(ValueError, match="volume_rounding"):
+        MassiveAdapter.from_env({"MOF_MARKET_VOLUME_ROUNDING": "ceil"})
+    with pytest.raises(ValueError, match="volume_rounding"):
+        make(volume_rounding="up")

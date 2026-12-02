@@ -79,7 +79,8 @@ Parse (``parse`` / ``parse_report`` / ``parse_actions`` / ``parse_vendor_adjuste
     (``YYYY-MM-DD``, optionally followed by ``T`` and a time) taken as given, never shifted
     through a time zone (Tiingo stamps a session at midnight UTC).
     prices → ``RAW_PRICE_SCHEMA``: raw ``open``/``high``/``low``/``close`` (floats; a missing
-    open/high/low is null) and raw ``volume`` (int64, missing → null); currency ``USD``. The
+    open/high/low is null) and raw ``volume`` (int64, missing → null; a decimal rounded by
+    ``volume_rounding``); currency ``USD``. The
     adjusted fields (``adjOpen``/``adjHigh``/``adjLow``/``adjClose``/``adjVolume``) never enter
     ``prices``.
     control series → ``parse_vendor_adjusted`` (``VENDOR_ADJUSTED_SCHEMA``: source_symbol,
@@ -98,7 +99,8 @@ Parse (``parse`` / ``parse_report`` / ``parse_actions`` / ``parse_vendor_adjuste
     (``date`` absent or not a string, ``close`` absent, a price or divCash of the wrong type,
     ``adjClose`` absent for the control series); ``bad_timestamp`` (a ``date`` that is not an ISO
     date, or outside ``DATE_RANGE``); ``non_finite``; ``non_positive_close`` (close, or adjClose
-    for the control series); ``bad_volume`` (not an integer in ``0..MAX_VOLUME``);
+    for the control series); ``bad_volume`` (not a number in ``0..MAX_VOLUME``, or a decimal
+    under ``volume_rounding="reject"``);
     ``non_positive_amount`` (divCash < 0); ``bad_ratio`` (a splitFactor not a finite positive
     number); ``duplicate_row`` (an exact repeat of a (symbol, date) value, kept once) and
     ``conflicting_duplicate`` (one (symbol, date) with different values: all out). A row is
@@ -134,12 +136,16 @@ from market_data.adapters._quota import (
     default_state_dir,
 )
 from market_data.adapters.base import (
+    DEFAULT_VOLUME_ROUNDING,
     FETCH_KINDS,
     RAW_ACTION_SCHEMA,
     RAW_PRICE_SCHEMA,
     WHOLE_MARKET_SYMBOL,
     FetchResult,
     Secret,
+    check_volume_rounding,
+    round_volume,
+    volume_rounding_from_env,
 )
 from market_data.sources import sources
 
@@ -388,6 +394,7 @@ class TiingoAdapter:
         backoff_s: float = DEFAULT_BACKOFF_S,
         max_wait_s: float = DEFAULT_MAX_WAIT_S,
         timeout_s: float = DEFAULT_TIMEOUT_S,
+        volume_rounding: str = DEFAULT_VOLUME_ROUNDING,
     ) -> None:
         raw = api_key.reveal() if isinstance(api_key, Secret) else (api_key or "")
         self._key = Secret(raw.strip()) if raw.strip() else None
@@ -406,6 +413,7 @@ class TiingoAdapter:
             directory = None
         else:
             directory = Path(state_dir)
+        self.volume_rounding = check_volume_rounding(volume_rounding)
         self.info = _info()
         self.per_hour = per_hour
         self.per_day = per_day
@@ -427,8 +435,11 @@ class TiingoAdapter:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None, **kw: Any) -> TiingoAdapter:
-        """An adapter keyed from ``TIINGO_API_KEY`` (unset: ``fetch`` raises, ``parse`` works)."""
-        raw = (os.environ if env is None else env).get(API_KEY_ENV, "")
+        """An adapter keyed from ``TIINGO_API_KEY`` (unset: ``fetch`` raises, ``parse`` works), its
+        ``volume_rounding`` from ``MOF_MARKET_VOLUME_ROUNDING`` unless passed."""
+        env = os.environ if env is None else env
+        raw = env.get(API_KEY_ENV, "")
+        kw.setdefault("volume_rounding", volume_rounding_from_env(env))
         return cls(Secret(raw.strip()) if raw.strip() else None, **kw)
 
     def __repr__(self) -> str:
@@ -730,7 +741,7 @@ class TiingoAdapter:
             "high": _number(row.get("high"), symbol, day),
             "low": _number(row.get("low"), symbol, day),
             "close": close,
-            "volume": _volume(row.get("volume"), symbol, day),
+            "volume": _volume(row.get("volume"), symbol, day, self.volume_rounding),
             "currency": CURRENCY,
         }
 
@@ -854,19 +865,22 @@ def _number(value: Any, symbol: str, day: date | None) -> float | None:
     return number
 
 
-def _volume(value: Any, symbol: str, day: date | None) -> int | None:
+def _volume(value: Any, symbol: str, day: date | None, rounding: str) -> int | None:
+    """Shares traded: an int as sent, a decimal by ``rounding`` (``base.round_volume``)."""
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise _KeptOut(BAD_VOLUME, symbol, day)
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise _KeptOut(NON_FINITE, symbol, day)
-        if not value.is_integer():
-            raise _KeptOut(BAD_VOLUME, symbol, day)
-    if not 0 <= value <= MAX_VOLUME:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise _KeptOut(NON_FINITE, symbol, day)
+    if not 0 <= value <= MAX_VOLUME:  # on the value as sent: a negative decimal stays out
         raise _KeptOut(BAD_VOLUME, symbol, day)
-    return int(value)
+    if isinstance(value, int):
+        return value
+    shares = round_volume(value, rounding)
+    if shares is None or not 0 <= shares <= MAX_VOLUME:
+        raise _KeptOut(BAD_VOLUME, symbol, day)
+    return shares
 
 
 def _neutral(value: Any, neutral: int) -> bool:
