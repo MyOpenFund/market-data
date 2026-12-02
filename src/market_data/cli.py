@@ -383,6 +383,9 @@ def _map(args: argparse.Namespace, run_id: str, started: datetime) -> pipeline.S
 
 
 def _build(args: argparse.Namespace, run_id: str, started: datetime) -> pipeline.StepResult:
+    if (args.date_from is None) != (args.date_to is None):
+        raise UsageError("pass both --from and --to (or neither)")
+    window = None if args.date_from is None else (args.date_from, args.date_to)
     landing = None
     if args.write:
         landing, _ = _write_needs(args)
@@ -406,6 +409,7 @@ def _build(args: argparse.Namespace, run_id: str, started: datetime) -> pipeline
             write=args.write,
             landing=landing,
             published=_published_sources() if args.write else None,
+            sessions=window,
         )
     finally:
         _close(adapter)
@@ -625,6 +629,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--source", required=True, choices=PROVIDER_SOURCES)
     p.add_argument("--identifiers", type=Path)
     p.add_argument("--all-symbols", action="store_true")
+    p.add_argument("--from", dest="date_from", type=date.fromisoformat, metavar="DATE")
+    p.add_argument("--to", dest="date_to", type=date.fromisoformat, metavar="DATE")
 
     p = sub.add_parser(
         "index-reference",

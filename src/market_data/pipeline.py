@@ -109,7 +109,8 @@ from open_data_store.contracts.standard.market import (
     VENDOR_TOTAL_RETURN,
 )
 from open_data_store.contracts.standard.sources import SOURCES
-from open_data_store.market.asof import latest, sessions
+from open_data_store.market.asof import latest
+from open_data_store.market.asof import sessions as _sessions
 from open_data_store.market.coverage import (
     COVERAGE_PER_MEMBER_SCHEMA,
     COVERAGE_PER_SESSION_SCHEMA,
@@ -142,7 +143,13 @@ from market_data.adapters.base import (
     FetchResult,
 )
 from market_data.archive import MemoryArchive, RawArchive
-from market_data.build import ROW_STATUSES, build_actions, build_fetch_log, build_prices
+from market_data.build import (
+    ROW_STATUSES,
+    BuildResult,
+    build_actions,
+    build_fetch_log,
+    build_prices,
+)
 from market_data.index_calendar import DEFAULT_HORIZON_YEARS, RULES, calendar_table
 from market_data.index_changes import (
     DEFAULT_NAME_THRESHOLD,
@@ -381,12 +388,17 @@ def _write(
     declared: Mapping[str, SourceInfo],
     published: Mapping[str, SourceInfo],
     known_at: datetime | None = None,
+    max_batch_rows: int | None = None,
 ) -> dict[str, int]:
     """One landing batch per non-empty table (an empty batch is refused by the writer), after
     one ``sources`` batch holding the declaration (from ``declared``) of every ``source_code``
     of those tables that differs from ``published`` (stamped ``known_at``, default now). A code
     absent from ``declared``: ``UndeclaredSourceError``, before anything is written. Returns
-    contract -> rows written (``sources`` only when its batch landed)."""
+    contract -> rows written (``sources`` only when its batch landed). ``max_batch_rows``: a
+    table above it lands as consecutive slices of at most that many rows, in its row order, one
+    batch each (the NAS publisher's memory is bounded by a batch)."""
+    if max_batch_rows is not None and max_batch_rows < 1:
+        raise ValueError("max_batch_rows must be >= 1")
     pairs = list(contracts_tables)
     codes: set[str] = set()
     for _, table in pairs:
@@ -403,9 +415,14 @@ def _write(
         written[SOURCES.name] = ref.rows
     for contract, table in pairs:
         written.setdefault(contract.name, 0)
-        if table.num_rows:
+        step = max_batch_rows or table.num_rows
+        for offset in range(0, table.num_rows, step or 1):
             ref = write_batch(
-                contract, table, landing_root=landing, run_id=run_id, producer=PRODUCER
+                contract,
+                table.slice(offset, step),
+                landing_root=landing,
+                run_id=run_id,
+                producer=PRODUCER,
             )
             written[contract.name] += ref.rows
     return written
@@ -534,7 +551,7 @@ class FetchPlan:
 
 
 def _closed_sessions(mic: str, start: date, end: date, now: datetime) -> list[date]:
-    cal = sessions(mic, start, end)
+    cal = _sessions(mic, start, end)
     return [
         d
         for d, close in zip(
@@ -1050,6 +1067,45 @@ def _keep_symbols(log: pa.Table, symbols: Sequence[str] | None) -> pa.Table:
     return log.filter(pc.is_in(log["source_symbol"], value_set=wanted))
 
 
+def _between(table: pa.Table, window: tuple[date, date] | None) -> pa.Table:
+    """``table`` restricted to ``valid_date`` in the closed ``window`` (None: all of it)."""
+    if window is None:
+        return table
+    lo, hi = window
+    day = table["valid_date"]
+    return table.filter(pc.and_(pc.greater_equal(day, lo), pc.less_equal(day, hi)))
+
+
+def _overlapping(log: pa.Table, window: tuple[date, date] | None) -> pa.Table:
+    """Fetch-log rows whose requested range overlaps the closed ``window``; a row without a
+    requested range (a symbols list) is kept only when there is no window."""
+    if window is None:
+        return log
+    lo, hi = window
+    start, end = log["requested_from"], log["requested_to"]
+    keep = pc.and_(pc.less_equal(start, hi), pc.greater_equal(end, lo))
+    return log.filter(pc.fill_null(keep, False))
+
+
+def _between_sessions(flags: pa.Table, window: tuple[date, date]) -> pa.Table:
+    lo, hi = window
+    day = flags["session_date"]
+    return flags.filter(pc.and_(pc.greater_equal(day, lo), pc.less_equal(day, hi)))
+
+
+def _quality_input(prices: pa.Table, first: date) -> pa.Table:
+    """Prices before ``first`` reduced to each symbol's newest session (every vintage of it):
+    what ``check_prices`` needs to judge a move onto the window's first session."""
+    before = prices.filter(pc.less(prices["valid_date"], first))
+    if not before.num_rows:
+        return before
+    newest = before.group_by("source_symbol").aggregate([("valid_date", "max")])
+    newest = newest.rename_columns(["source_symbol", "newest"])
+    joined = before.join(newest, keys="source_symbol")
+    kept = joined.filter(pc.equal(joined["valid_date"], joined["newest"]))
+    return kept.select(before.column_names).cast(prices.schema)
+
+
 def build(
     adapter: Adapter,
     *,
@@ -1061,18 +1117,42 @@ def build(
     landing: Path | None = None,
     mic: str = DEFAULT_MIC,
     published: Mapping[str, SourceInfo] | None = None,
+    sessions: tuple[date, date] | None = None,
+    actions_window: tuple[date, date] | None = None,
+    max_batch_rows: int | None = None,
 ) -> StepResult:
     """Contract tables of one source from the archive (see the module docstring). ``symbols``:
     the mapped universe (None: every archived symbol, a caller's explicit choice).
-    ``published``: the store's declarations (the adapter's lands when it differs)."""
+    ``published``: the store's declarations (the adapter's lands when it differs).
+
+    ``sessions`` (first, last), closed: only the prices whose ``valid_date`` lies in it (every
+    vintage of those rows) and the fetch-log rows whose requested range overlaps it are built
+    out (the builders still read the whole archive). ``actions_window`` does the same for the
+    actions' ex-dates (default: ``sessions``). Quality flags only the sessions of the window,
+    each symbol's newest earlier price included as the previous close. ``max_batch_rows`` splits
+    a larger table into several batches (see ``_write``)."""
     if write and landing is None:
         raise ValueError("build --write needs a landing root")
     code = adapter.source_code
+    if actions_window is None:
+        actions_window = sessions
     prices = build_prices(archive, adapter, symbols, mic=mic)
     actions = build_actions(archive, adapter, symbols, mic=mic)
+    all_prices, all_actions = prices.table, actions.table
+    if sessions is not None:
+        prices = BuildResult(
+            _between(prices.table, sessions),
+            {
+                reason: tuple(k for k in keys if sessions[0] <= k[1] <= sessions[1])
+                for reason, keys in prices.dropped.items()
+            },
+        )
+    actions = BuildResult(_between(actions.table, actions_window), actions.dropped)
     kinds = [k for k in FETCH_KINDS if archive.symbols(code, k)]
     logs = {
-        k: _keep_symbols(build_fetch_log(archive, adapter, code, kinds=(k,)), symbols)
+        k: _overlapping(
+            _keep_symbols(build_fetch_log(archive, adapter, code, kinds=(k,)), symbols), sessions
+        )
         for k in kinds
     }
     names = None if symbols is None else sorted({*symbols, WHOLE_MARKET_SYMBOL})
@@ -1086,13 +1166,18 @@ def build(
     quality = None
     vendor = vendor_adjusted(archive, adapter, symbols)
     if prices.table.num_rows:
-        days = pc.min_max(prices.table["valid_date"]).as_py()
+        checked = prices.table
+        if sessions is not None:
+            checked = pa.concat_tables([_quality_input(all_prices, sessions[0]), checked])
+        days = pc.min_max(checked["valid_date"]).as_py()
         quality = check_prices(
-            prices.table,
-            actions.table,
-            sessions(mic, days["min"], days["max"]),
+            checked,
+            all_actions,  # an ex-date before the window can still excuse its first jump
+            _sessions(mic, days["min"], days["max"]),
             vendor_adjusted=vendor,
         )
+        if sessions is not None:
+            quality = _between_sessions(quality, sessions)
     prices_log = logs.get("prices", FETCH_LOG.schema.empty_table())
     tables = (
         (PRICES, prices.table),
@@ -1108,6 +1193,7 @@ def build(
             run_id=run_id,
             declared={**(published or {}), **declarations()},
             published=published or {},
+            max_batch_rows=max_batch_rows,
         )
     summary = summarize_safely(
         run_id,
@@ -1277,7 +1363,7 @@ def store_coverage(
     cal = None
     if first is not None and first <= last:
         # only sessions closed at as_of: today's session is not over (nor published) yet
-        cal = sessions(mic, first, last)
+        cal = _sessions(mic, first, last)
         closed = pc.less_equal(cal["close_utc"], pa.scalar(as_of, cal["close_utc"].type))
         cal = cal.filter(closed)
     if cal is None or not cal.num_rows:
