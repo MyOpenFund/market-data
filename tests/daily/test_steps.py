@@ -23,7 +23,7 @@ def capped(client, cap, *, first=(), mapped=(), priced=(), night=0) -> CappedFig
     return CappedFigi(
         client,
         cap,
-        members_unmapped=set(first),
+        members=set(first),
         mapped=set(mapped),
         priced=set(priced),
         night=night,
@@ -100,3 +100,70 @@ def test_zero_cap_sends_nothing():
     client = FakeFigi()
     assert capped(client, 0).map(jobs("A")) == [CappedFigi.NOT_ASKED]
     assert client.sent == []
+
+
+def test_mapped_member_is_in_the_member_share():
+    # a member ticker takes the member share even when mapped and priced (I8)
+    figi = capped(FakeFigi(), 2, first={"M1"}, mapped={"M1", "K1"}, priced={"M1", "K1"})
+    assert names(figi, jobs("K1", "R1", "M1")) == ["M1", "K1"]
+
+
+def test_provider_failure_answers_not_asked_and_is_recorded():
+    import httpx
+
+    from market_data.resolve.openfigi import OpenFigiError
+
+    for exc in (OpenFigiError("HTTP 429 after 3 retries"), httpx.ConnectError("synthetic")):
+
+        class Broken(FakeFigi):
+            def map(self, jobs, _exc=exc):
+                raise _exc
+
+        figi = capped(Broken(), 3)
+        assert figi.map(jobs("A", "B")) == [CappedFigi.NOT_ASKED] * 2
+        assert figi.failed == type(exc).__name__ and figi.asked == 0
+        # the client is not asked again once it failed this run
+        assert figi.map(jobs("C")) == [CappedFigi.NOT_ASKED]
+
+
+def test_member_counts_start_at_the_first_snapshot():
+    from datetime import date
+
+    import pyarrow as pa
+
+    from market_data.daily._steps import member_counts
+
+    table = pa.table(
+        {
+            "instrument_id": ["a", "b"],
+            "index_code": ["NEW", "NEW"],
+            "valid_from": [date(2026, 1, 7), date(2026, 1, 7)],
+            "valid_to": pa.array([None, None], pa.date32()),
+        }
+    )
+    days = [date(2026, 1, 5), date(2026, 1, 6), date(2026, 1, 7), date(2026, 1, 8)]
+    counts = member_counts(table, days, starts={"NEW": date(2026, 1, 7)})
+    assert counts == {("NEW", date(2026, 1, 7)): 2, ("NEW", date(2026, 1, 8)): 2}
+    # a session on or after the first snapshot with no member still counts zero
+    counts = member_counts(table, days, starts={"NEW": date(2026, 1, 6)})
+    assert counts[("NEW", date(2026, 1, 6))] == 0
+
+
+def test_unresolved_cells_count_covered_sessions():
+    from datetime import date
+
+    import pyarrow as pa
+
+    from market_data.daily._steps import unresolved_cells
+
+    table = pa.table(
+        {
+            "source_code": ["x", "x"],
+            "source_symbol": ["s1", "s2"],
+            "first_seen": [date(2026, 1, 1), date(2026, 1, 6)],
+            "last_seen": [date(2026, 1, 1), date(2026, 1, 6)],
+            "valid_to": pa.array([date(2026, 1, 6), None], pa.date32()),
+        }
+    )
+    days = [date(2026, 1, 5), date(2026, 1, 6), date(2026, 1, 7)]
+    assert unresolved_cells(table, days) == 1 + 2  # s1 on 01-05; s2 on 01-06 and 01-07

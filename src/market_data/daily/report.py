@@ -8,6 +8,7 @@ name the offending key, never its value.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import tempfile
@@ -25,6 +26,8 @@ _RUN_ID = re.compile(r"[0-9A-Za-z_.-]+")
 _NTFY = re.compile(r"sent|off|failed:[A-Za-z_][A-Za-z0-9_]*")
 _OUTCOMES = ("ok", "degraded", "error")
 _GAP_KEYS = ("instrument_id", "session", "cls", "ticker")
+_ISSUE_KEYS = ("instrument_id", "session", "issue", "ticker")
+_RUN_KEYS = ("seconds", "peak_rss_mib")
 _PRECEDENCE_KEYS = ("prices", "snapshots")
 
 
@@ -68,6 +71,39 @@ def _gap(g: Any) -> bool:
     )
 
 
+def _issue(i: Any) -> bool:
+    return (
+        isinstance(i, dict)
+        and set(i) == set(_ISSUE_KEYS)
+        and isinstance(i["instrument_id"], str)
+        and _iso(i["session"])
+        and isinstance(i["issue"], str)
+        and i["issue"].isidentifier()
+        and (i["ticker"] is None or isinstance(i["ticker"], str))
+    )
+
+
+def _counts_by_session(v: Any) -> bool:
+    return isinstance(v, dict) and all(_iso(k) and _int_map(c) for k, c in v.items())
+
+
+def _count(v: Any) -> bool:
+    return _is_int(v) and v >= 0
+
+
+def _run(v: Any) -> bool:
+    if not isinstance(v, dict) or set(v) != set(_RUN_KEYS):
+        return False
+    seconds = v["seconds"]
+    return (
+        isinstance(seconds, (int, float))
+        and not isinstance(seconds, bool)
+        and math.isfinite(seconds)
+        and seconds >= 0
+        and _count(v["peak_rss_mib"])
+    )
+
+
 _CHECKS: dict[str, Any] = {
     "outcome": lambda v: v in _OUTCOMES,
     "reasons": _str_list,
@@ -87,6 +123,10 @@ _CHECKS: dict[str, Any] = {
     "notes": lambda v: _str_list(v) and all(x.isidentifier() for x in v),  # never degrading
     "steps": _str_list,  # one summary line per pipeline step (counts, never a label)
     "error": lambda v: v is None or (isinstance(v, str) and v.isidentifier()),
+    "issues": lambda v: isinstance(v, list) and all(_issue(i) for i in v),  # member cells only
+    "counts_by_session": _counts_by_session,  # ISO session -> class -> cells
+    "members_unresolved": _count,  # (unresolved member symbol, checked session) pairs
+    "run": _run,  # wall-clock seconds and the process's peak RSS
 }
 
 
@@ -139,6 +179,8 @@ def _markdown(run_id: str, d: Mapping[str, Any]) -> str:
     lines.append(f"- Sessions: {', '.join(d['sessions_done']) or 'none'}")
     lines.append(f"- To recheck: {d['to_recheck']}; foreign pending: {d['foreign_pending']}")
     lines.append(f"- ntfy: {d['ntfy']}")
+    lines.append(f"- Members unresolved: {d['members_unresolved']}")
+    lines.append(f"- Run: {d['run']['seconds']} s, peak RSS {d['run']['peak_rss_mib']} MiB")
     lines.append(f"- Price precedence: {' '.join(d['precedence']['prices']) or 'none'}")
     if d["notes"]:
         lines.append(f"- Notes: {', '.join(d['notes'])}")
@@ -154,6 +196,14 @@ def _markdown(run_id: str, d: Mapping[str, Any]) -> str:
         ]
         if len(gaps) > MD_MAX_GAPS:
             lines += ["", f"and {len(gaps) - MD_MAX_GAPS} more (see the JSON report)"]
+    issues = d["issues"]
+    if issues:
+        lines += ["", "## Issues", "", "| Session | Issue | Ticker |", "| --- | --- | --- |"]
+        lines += [
+            f"| {i['session']} | {i['issue']} | {i['ticker'] or ''} |" for i in issues[:MD_MAX_GAPS]
+        ]
+        if len(issues) > MD_MAX_GAPS:
+            lines += ["", f"and {len(issues) - MD_MAX_GAPS} more (see the JSON report)"]
     return "\n".join(lines) + "\n"
 
 

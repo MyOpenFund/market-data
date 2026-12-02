@@ -35,6 +35,20 @@ def _data() -> dict[str, Any]:
         "fallback": {"requested": 1, "skipped_budget": 0},
         "notes": ["tiingo_quota_persistence_off"],
         "steps": ["map: ok identifiers=0 run=r1"],
+        "issues": [
+            {
+                "instrument_id": "i3",
+                "session": "2026-01-06",
+                "issue": "jump_without_action",
+                "ticker": "CCC",
+            }
+        ],
+        "counts_by_session": {
+            "2026-01-05": {"ok": 5, "missing": 1},
+            "2026-01-06": {"ok": 5, "missing": 1},
+        },
+        "members_unresolved": 0,
+        "run": {"seconds": 12.5, "peak_rss_mib": 300},
     }
 
 
@@ -104,6 +118,16 @@ def test_token_value_refused_without_echo(tmp_path: Path, where: str) -> None:
         ("to_recheck", "1"),
         ("ntfy", None),
         ("error", 3),
+        ("issues", [{"instrument_id": "i", "session": "2026-01-05", "issue": "x"}]),
+        ("issues", [{"instrument_id": "i", "session": "x", "issue": "x", "ticker": None}]),
+        ("counts_by_session", {"Jan 5": {"ok": 1}}),
+        ("counts_by_session", {"2026-01-05": {"ok": "1"}}),
+        ("members_unresolved", -1),
+        ("members_unresolved", True),
+        ("run", {"seconds": 1.0}),
+        ("run", {"seconds": -1.0, "peak_rss_mib": 1}),
+        ("run", {"seconds": float("nan"), "peak_rss_mib": 1}),
+        ("run", {"seconds": 1.0, "peak_rss_mib": 1.5}),
     ],
 )
 def test_type_errors_name_key_only(tmp_path: Path, key: str, bad: Any) -> None:
@@ -156,3 +180,20 @@ def test_error_field_identifier_only(tmp_path: Path, err: str) -> None:
 def test_run_id_validated(tmp_path: Path, rid: str) -> None:
     with pytest.raises(ValueError, match="run_id"):
         write_daily_report(tmp_path, rid, _data())
+
+
+def test_markdown_lists_issues_and_run(tmp_path: Path) -> None:
+    _, md = write_daily_report(tmp_path, "r3", _data())
+    text = md.read_text()
+    assert "## Issues" in text and "| 2026-01-06 | jump_without_action | CCC |" in text
+    assert "Run: 12.5 s, peak RSS 300 MiB" in text
+    assert "Members unresolved: 0" in text
+    assert "i3" not in text  # the instrument id stays in the JSON only
+
+
+def test_issue_ticker_token_refused(tmp_path: Path) -> None:
+    d = deepcopy(_data())
+    d["issues"][0]["ticker"] = TOKEN
+    with pytest.raises(ValueError, match="issues") as e:
+        write_daily_report(tmp_path, "r", d)
+    assert TOKEN not in str(e.value)

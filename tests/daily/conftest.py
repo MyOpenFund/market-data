@@ -160,7 +160,9 @@ class FakeMassive:
     """Massive answers for every ticker of ``FIGI``; ``empty_days`` answer empty, ``absent``
     leaves a ticker out of the grouped answers from a date on; ``extra`` tickers are priced but
     in no tickers list, ``no_figi`` tickers are listed without a composite FIGI (both reach
-    OpenFIGI). ``requests``: every path asked."""
+    OpenFIGI). ``scale``: ticker -> (first session, factor) multiplies its grouped closes from
+    that session on (a jump). ``fail``: path fragment -> HTTP status answered for any request
+    whose path holds it (e.g. ``{"/reference/tickers": 400}``). ``requests``: every path asked."""
 
     def __init__(self) -> None:
         self.requests: list[str] = []
@@ -168,12 +170,21 @@ class FakeMassive:
         self.absent: dict[str, date] = {}
         self.extra: list[str] = []
         self.no_figi: set[str] = set()
+        self.scale: dict[str, tuple[date, float]] = {}
+        self.fail: dict[str, int] = {}
         self._tick = iter(range(10**9))
+
+    def _close(self, t: str, day: date) -> float:
+        first, factor = self.scale.get(t, (None, 1.0))
+        return close(t, day) * (factor if first is not None and day >= first else 1.0)
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         assert request.headers["authorization"] == f"Bearer {MASSIVE_KEY}"
         path = request.url.path
         self.requests.append(path)
+        for fragment, status in self.fail.items():
+            if fragment in path:
+                return httpx.Response(status, json={"status": "ERROR"})
         if "/aggs/grouped/" in path:
             day = date.fromisoformat(path.rsplit("/", 1)[1])
             stamp = int(datetime(day.year, day.month, day.day, 21, tzinfo=UTC).timestamp() * 1000)
@@ -181,8 +192,8 @@ class FakeMassive:
                 t for t in [*FIGI, *self.extra] if t not in self.absent or day < self.absent[t]
             ]  # fmt: skip
             rows = [
-                {"T": t, "o": close(t, day), "h": close(t, day), "l": close(t, day),
-                 "c": close(t, day), "v": 2000, "t": stamp}
+                {"T": t, "o": self._close(t, day), "h": self._close(t, day),
+                 "l": self._close(t, day), "c": self._close(t, day), "v": 2000, "t": stamp}
                 for t in names
             ]  # fmt: skip
             body = {"status": "OK", "adjusted": False, "resultsCount": len(rows), "results": rows}
@@ -257,18 +268,22 @@ class FakeFigi:
 
 class FakeTiingo:
     """Tiingo answers every session of the range for the tickers of ``FIGI`` (their spelling),
-    a not-found 404 for any ticker in ``unknown``. ``requests``: every ticker asked."""
+    a not-found 404 for any ticker in ``unknown``, the HTTP status ``fail`` gives for any ticker
+    in it. ``requests``: every ticker asked."""
 
     def __init__(self, cal: Calendar) -> None:
         self.cal = cal
         self.requests: list[str] = []
         self.unknown: set[str] = set()
+        self.fail: dict[str, int] = {}
         self._tick = iter(range(10**9))
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         assert request.headers["authorization"] == f"Token {TIINGO_KEY}"
         ticker = request.url.path.split("/")[3]
         self.requests.append(ticker)
+        if ticker in self.fail:
+            return httpx.Response(self.fail[ticker], json={"detail": "synthetic failure"})
         if ticker in self.unknown or ticker not in FIGI:
             return httpx.Response(404, json={"detail": f"Error: Ticker '{ticker}' not found"})
         lo = date.fromisoformat(request.url.params["startDate"])

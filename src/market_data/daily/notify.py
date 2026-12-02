@@ -10,17 +10,22 @@ from __future__ import annotations
 import httpx
 
 from market_data.daily.tokenguard import contains_token
-from market_data.daily.verdict import CELL_CLASSES, Verdict
+from market_data.daily.verdict import CELL_CLASSES, UNRESOLVED, Verdict
 
 __all__ = ["ntfy_message", "send_ntfy"]
 
 TIMEOUT_S = 10.0
+NAMED_FIRST = ("missing", "unmapped")  # cell classes whose tickers an alert names first
 
 
 def ntfy_message(
     outcome: str, verdict: Verdict | None, error_type: str | None, max_names: int
 ) -> tuple[str, str, str]:
-    """``(title, body, priority)``: ok -> min heartbeat, degraded -> high, error -> urgent."""
+    """``(title, body, priority)``: ok -> min heartbeat, degraded -> high, error -> urgent.
+
+    A degraded body: the non-ok counts (and the unresolved members), the sessions, up to
+    ``max_names`` tickers (those of ``missing`` and ``unmapped`` cells only when there are any,
+    else the other non-ok cells'), then the reasons."""
     title = f"market-data: {outcome}"
     if outcome == "error":
         return title, f"error: {error_type or 'unknown'}", "urgent"
@@ -33,16 +38,26 @@ def ntfy_message(
     counts = [
         f"{c} {verdict.counts[c]}" for c in CELL_CLASSES if c != "ok" and verdict.counts.get(c)
     ]
+    if verdict.unresolved:
+        counts.append(f"{UNRESOLVED} {verdict.unresolved}")
     lines = [", ".join(counts) or "degraded"]
     cells = list(
-        zip(verdict.gaps["session"].to_pylist(), verdict.gaps["ticker"].to_pylist(), strict=True)
+        zip(
+            verdict.gaps["session"].to_pylist(),
+            verdict.gaps["ticker"].to_pylist(),
+            verdict.gaps["cls"].to_pylist(),
+            strict=True,
+        )
     )
-    sessions = sorted({s for s, _ in cells if s is not None})
+    sessions = sorted({s for s, _, _ in cells if s is not None})
     if sessions:
         lines.append("sessions: " + ", ".join(s.isoformat() for s in sessions))
+    named = [(s, t, c) for s, t, c in cells if s is not None and t and not contains_token(t)]
+    # the unexplained cells' tickers first, and only those when there are any
+    first = [(s, t) for s, t, c in named if c in NAMED_FIRST]
     seen: set[str] = set()
     names: list[str] = []
-    for _, t in sorted((s, t) for s, t in cells if s is not None and t and not contains_token(t)):
+    for _, t in sorted(first or [(s, t) for s, t, _ in named]):
         if t not in seen:
             seen.add(t)
             names.append(t)

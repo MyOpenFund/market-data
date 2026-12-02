@@ -13,6 +13,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pyarrow as pa
 import pyarrow.compute as pc
 from open_data_store.config import StoreConfig
@@ -24,7 +25,7 @@ from open_data_store.contracts.standard.market import (
     PRICES,
 )
 from open_data_store.market.asof import sessions as _sessions
-from open_data_store.market.membership import membership_intervals
+from open_data_store.market.membership import membership_intervals, unresolved_members
 from open_data_store.market.returns import resolve_actions, resolve_prices
 from open_data_store.reader import Store
 from open_data_store.reader.api import UnknownDataset
@@ -44,6 +45,7 @@ from market_data.daily.exceptions import to_recheck
 from market_data.daily.publish import MARKET_TABLES, FingerprintCheck, fingerprint_mismatches
 from market_data.daily.verdict import Verdict, classify_cells, decide, guards, quality_issues
 from market_data.pipeline import DEFAULT_MIC
+from market_data.resolve.openfigi import OpenFigiError
 
 SYMBOL_SCHEME = "source_symbol"
 _MEMBER_COLUMNS = ("instrument_id", "index_code", "valid_from", "valid_to")
@@ -270,13 +272,22 @@ def members(
     return pa.concat_tables(parts)
 
 
-def member_counts(table: pa.Table, checked: Sequence[date]) -> dict[tuple[str, date], int]:
-    """(index, session) -> members, for every checked index and session (zeros included)."""
+def member_counts(
+    table: pa.Table, checked: Sequence[date], *, starts: Mapping[str, date]
+) -> dict[tuple[str, date], int]:
+    """(index, session) -> members, for every checked index and every checked session on or
+    after the index's first snapshot (``starts``; zeros included). A session before an index's
+    first snapshot is not one of its member sessions (a new index is not empty, it is younger);
+    an index without a start counts no session."""
     out: dict[tuple[str, date], int] = {}
     rows = table.to_pylist()
     for index in sorted({r["index_code"] for r in rows if r["index_code"] is not None}):
+        if index not in starts:
+            continue
         mine = [r for r in rows if r["index_code"] == index]
         for day in checked:
+            if day < starts[index]:
+                continue
             out[(index, day)] = len(
                 {
                     r["instrument_id"]
@@ -285,6 +296,59 @@ def member_counts(table: pa.Table, checked: Sequence[date]) -> dict[tuple[str, d
                 }
             )
     return out
+
+
+def first_snapshots(
+    snapshots: pa.Table, indices: Sequence[str], precedence: Sequence[str]
+) -> dict[str, date]:
+    """Index -> the date of its first snapshot of a ``precedence`` source (any source when the
+    precedence is empty); an index without one is left out."""
+    rows = snapshots
+    if precedence:
+        rows = rows.filter(pc.is_in(rows["source_code"], value_set=pa.array(list(precedence))))
+    out: dict[str, date] = {}
+    for index in indices:
+        first = pc.min(rows.filter(pc.equal(rows["index_code"], index))["valid_date"]).as_py()
+        if first is not None:
+            out[index] = first
+    return out
+
+
+def unresolved_table(
+    view: StoreView, config: DailyConfig, *, as_of: datetime, snapshot_precedence: Sequence[str]
+) -> pa.Table:
+    """The recipe's ``unresolved_members`` of every checked index (the same snapshot precedence
+    and ``as_of`` as ``members``): member symbols whose symbol maps to no instrument. Empty for
+    the ``all_mapped`` universe (no snapshot involved)."""
+    if config.verdict_universe == "all_mapped":
+        return pa.table(
+            {"first_seen": pa.array([], pa.date32()), "valid_to": pa.array([], pa.date32())}
+        )
+    inputs = view.inputs
+    return pa.concat_tables(
+        [
+            unresolved_members(
+                inputs.snapshots,
+                inputs.identifiers,
+                index_code=index,
+                as_of=as_of,
+                precedence=tuple(snapshot_precedence),
+            )
+            for index in config.verdict_indices
+        ]
+    )
+
+
+def unresolved_cells(table: pa.Table, checked: Sequence[date]) -> int:
+    """(unresolved member symbol, checked session) pairs: sessions in the symbol's
+    ``[first_seen, valid_to)`` (a null ``valid_to`` is open)."""
+    days = sorted(set(checked))
+    n = 0
+    for r in table.select(["first_seen", "valid_to"]).to_pylist():
+        n += sum(
+            1 for d in days if r["first_seen"] <= d and (r["valid_to"] is None or d < r["valid_to"])
+        )
+    return n
 
 
 def label_rows(identifiers: pa.Table, scheme: str, column: str) -> pa.Table:
@@ -348,6 +412,14 @@ def read_evidence(ctx: Context) -> Evidence:
         massive_active_figis(ctx.archive, ctx.daily),
         massive_delistings(ctx.archive, ctx.daily),
         tiingo_absent(ctx.archive, ctx.fallback_code),
+    )
+
+
+def refresh_absent(ctx: Context, evidence: Evidence) -> Evidence:
+    """``evidence`` with the fallback source's absence proofs read again (after its fetches);
+    the daily source's lists are unchanged by them and are not parsed again."""
+    return Evidence(
+        evidence.active_figis, evidence.delistings, tiingo_absent(ctx.archive, ctx.fallback_code)
     )
 
 
@@ -424,6 +496,7 @@ def evaluate(
         published_sessions=published,
         massive_code=code,
     )
+    # every instrument ever a member in the window: ``decide`` keeps the issues on member cells
     issues = quality_issues(
         prices,
         actions,
@@ -435,13 +508,20 @@ def evaluate(
     )
     fired: list[str] = []
     if config.verdict_universe == "indices":
+        starts = first_snapshots(inputs.snapshots, config.verdict_indices, ctx.snapshot_precedence)
         fired = guards(
             inputs.snapshots,
             config.verdict_indices,
             ctx.as_of.astimezone(UTC).date(),
             config.max_snapshot_age_days,
-            member_counts(member_table, days),
+            member_counts(member_table, days, starts=starts),
         )
+    unresolved = unresolved_cells(
+        unresolved_table(
+            view, config, as_of=ctx.as_of, snapshot_precedence=ctx.snapshot_precedence
+        ),
+        days,
+    )
     not_published = cells.filter(pc.equal(cells["cls"], "session_not_published"))
     waiting = set(not_published["session"].to_pylist())
     exceeded = False
@@ -451,7 +531,7 @@ def evaluate(
             sum(1 for d in due if d > s) >= config.publication_grace_sessions for s in waiting
         )
     recheck = to_recheck(ctx.exceptions, ctx.as_of.astimezone(UTC).date()).num_rows
-    verdict = decide(cells, issues, fired, recheck, exceeded)
+    verdict = decide(cells, issues, fired, recheck, exceeded, unresolved=unresolved)
     return Evaluation(verdict, compositions, exceeded)
 
 
@@ -531,9 +611,9 @@ def _rotate(items: list[int], step: int) -> list[int]:
 class CappedFigi:
     """An OpenFIGI client asking at most ``max_jobs`` jobs a run (spec §6.2.6).
 
-    - Group 1, the plain tickers of the verdict's current members that have no daily-source
-      mapping, gets at most ``max(1, max_jobs // 2)`` slots a night, rotated by ``night`` times
-      those slots (a member OpenFIGI keeps refusing holds no slot for good).
+    - Group 1, the plain tickers of the verdict's current members (mapped or not), gets at most
+      ``max(1, max_jobs // 2)`` slots a night, rotated by ``night`` times those slots (a member
+      OpenFIGI keeps refusing holds no slot for good).
     - Every remaining slot goes to ONE pool: the mapped tickers priced in a session fetched this
       run (``priced``; a mapped series whose span ended is never asked) and every other
       unmapped ticker, rotated by ``night`` times the pool's slots.
@@ -543,25 +623,30 @@ class CappedFigi:
     consecutive slices, so with stable groups a pool of N jobs given s slots is covered in
     ceil(N / s) nights. Tickers are compared by ``spelling``. Jobs not sent read as "no
     identifier found" (``NOT_ASKED``): the series stays unresolved this night, as without
-    OpenFIGI. ``asked`` counts the jobs sent."""
+    OpenFIGI. ``asked`` counts the jobs sent (answered). A provider failure (``OpenFigiError``,
+    an HTTP or transport error: a 429 still refused after the client's retries) answers every
+    job of the call ``NOT_ASKED``, is kept in ``failed`` (the exception type) and ends the
+    asking for this run: the map goes on without OpenFIGI (spec D8: degraded, not error)."""
 
     NOT_ASKED = {"warning": "not asked this run (per-run cap)"}
+    PROVIDER_ERRORS: tuple[type[BaseException], ...] = (OpenFigiError, httpx.HTTPError)
 
     def __init__(
         self,
         client: Any,
         max_jobs: int,
         *,
-        members_unmapped: set[str],
+        members: set[str],
         mapped: set[str],
         priced: set[str],
         night: int,
     ) -> None:
         self._client, self._max, self._night = client, max_jobs, night
-        self._first = {spelling(t) for t in members_unmapped}
+        self._first = {spelling(t) for t in members}
         self._mapped = {spelling(t) for t in mapped}
         self._priced = {spelling(t) for t in priced}
         self.asked = 0
+        self.failed: str | None = None
 
     def order(self, jobs: Sequence[Mapping[str, Any]]) -> list[int]:
         """The positions of the jobs this call sends, in sending order (at most the slots
@@ -582,10 +667,16 @@ class CappedFigi:
         return chosen + members[share : share + slots - len(chosen)]
 
     def map(self, jobs: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-        chosen = self.order(jobs)
-        answers = self._client.map([jobs[i] for i in chosen]) if chosen else []
-        self.asked += len(chosen)
         out: list[dict[str, Any]] = [dict(self.NOT_ASKED) for _ in jobs]
+        if self.failed is not None:
+            return out
+        chosen = self.order(jobs)
+        try:
+            answers = self._client.map([jobs[i] for i in chosen]) if chosen else []
+        except self.PROVIDER_ERRORS as exc:
+            self.failed = type(exc).__name__
+            return out
+        self.asked += len(chosen)
         for i, answer in zip(chosen, answers, strict=True):
             out[i] = answer
         return out

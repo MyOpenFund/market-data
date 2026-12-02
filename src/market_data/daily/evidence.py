@@ -41,12 +41,13 @@ def _newest_list(
     statuses: tuple[str, ...] = _PROOF_STATUSES,
 ) -> FetchResult | None:
     """The newest archived whole-market symbols fetch of one list with one of ``statuses``
-    (walked newest-first; the archive has no cheaper newest-first walk, so it is read once)."""
-    fetches = list(archive.history(adapter.source_code, WHOLE_MARKET_SYMBOL, "symbols"))
-    for result in reversed(fetches):
+    (the history is walked oldest-first, keeping only the last match: one payload held at a
+    time besides the current one, never the whole history)."""
+    newest: FetchResult | None = None
+    for result in archive.history(adapter.source_code, WHOLE_MARKET_SYMBOL, "symbols"):
         if result.status in statuses and adapter.symbols_list(result) == tag:
-            return result
-    return None
+            newest = result
+    return newest
 
 
 def massive_delistings(archive: RawArchive, adapter: MassiveAdapter) -> dict[str, date]:

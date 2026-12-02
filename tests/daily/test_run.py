@@ -681,3 +681,361 @@ def test_bare_error_report_keeps_counts(daily_world, monkeypatch):
     assert report["sessions_done"] == [w.cal.due[-1].isoformat()]
     assert report["publish"]["batches"] > 0 and report["steps"]
     assert report["gaps"] == [] and report["counts"] == {}
+
+
+# --- final fix wave -------------------------------------------------------------------------------
+
+
+def _land(world, contract, rows) -> None:
+    """Land ``rows`` (contract schema) as a new vintage and publish them."""
+    import pyarrow as pa
+    from open_data_store.publisher import publish_pending
+    from open_data_store.reader import Store
+    from open_data_store.sources import published_sources
+
+    from market_data import pipeline
+
+    with Store.open(world.cfg) as store:
+        pub = published_sources(store)
+    pipeline.land(
+        [(contract, pa.Table.from_pylist(rows, schema=contract.schema))],
+        landing=world.cfg.landing,
+        run_id="synthetic-fix",
+        published=pub,
+    )
+    done = publish_pending(world.cfg)
+    assert done.exit_code == 0 and not done.quarantined
+
+
+def _latest(world, contract) -> list[dict]:
+    table = world.read(contract.table_name)
+    return table.select(contract.schema.names).cast(contract.schema).to_pylist()
+
+
+def _snapshot(world, index: str, day, drop: tuple[str, ...] = ()) -> None:
+    """A new snapshot of ``index`` dated ``day``: the members of IDX1's newest snapshot, less the
+    instruments of the tickers in ``drop``."""
+    from open_data_store.contracts.standard.market import INDEX_SNAPSHOTS
+
+    _open_export_mapping(world)
+    rows = [r for r in _latest(world, INDEX_SNAPSHOTS) if r["index_code"] == "IDX1"]
+    newest = max(r["valid_date"] for r in rows)
+    rows = [r for r in rows if r["valid_date"] == newest]
+    gone = {_export_symbol(world, t) for t in drop}
+    kept = [r for r in rows if r["source_symbol"] not in gone]
+    now = datetime.now(UTC)
+    _land(
+        world,
+        INDEX_SNAPSHOTS,
+        [
+            {
+                **r,
+                "index_code": index,
+                "valid_date": day,
+                "known_at": now,
+                "snapshot_size": len(kept),
+            }
+            for r in kept
+        ],  # fmt: skip
+    )
+
+
+def _open_export_mapping(world) -> None:
+    """The export's member mapping kept open (as a later composition refresh's map does), so a
+    snapshot dated after the export resolves its members."""
+    from open_data_store.contracts.standard.market import INSTRUMENT_IDENTIFIERS
+
+    rows = [
+        r
+        for r in _latest(world, INSTRUMENT_IDENTIFIERS)
+        if r["id_scheme"] == "source_symbol" and r["id_value"].startswith("my_export:")
+    ]
+    now = datetime.now(UTC)
+    _land(world, INSTRUMENT_IDENTIFIERS, [{**r, "valid_to": None, "known_at": now} for r in rows])
+
+
+def _export_symbol(world, ticker: str) -> str:
+    from open_data_store.contracts.standard.market import INSTRUMENT_IDENTIFIERS
+
+    iid = world.instrument_of(ticker)
+    found = {
+        r["id_value"].partition(":")[2]
+        for r in _latest(world, INSTRUMENT_IDENTIFIERS)
+        if r["instrument_id"] == iid
+        and r["id_scheme"] == "source_symbol"
+        and r["id_value"].startswith("my_export:")
+    }
+    assert len(found) == 1
+    return found.pop()
+
+
+def test_unresolved_member_degrades(daily_world):
+    """A member whose export mapping is closed leaves ``membership_intervals``: it must not
+    leave the verdict silently (it would read ``ok`` with no cell for it)."""
+    from open_data_store.contracts.standard.market import INSTRUMENT_IDENTIFIERS
+
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+    iid = w.instrument_of("DDD")
+    rows = [
+        r
+        for r in _latest(w, INSTRUMENT_IDENTIFIERS)
+        if r["instrument_id"] == iid
+        and r["id_scheme"] == "source_symbol"
+        and r["id_value"].startswith("my_export:")
+    ]
+    assert rows
+    now = datetime.now(UTC)
+    _land(
+        w,
+        INSTRUMENT_IDENTIFIERS,
+        [{**r, "valid_to": r["valid_date"], "known_at": now} for r in rows],
+    )
+    w.massive.absent = {"DDD": w.cal.due[-1]}
+    w.tiingo.unknown = {"DDD"}
+    result = w.run()
+    assert (result.outcome, result.exit_code) == ("degraded", 1)
+    report = _report(w)
+    assert "members_unresolved" in report["reasons"]
+    assert report["members_unresolved"] > 0
+    assert "members_unresolved" in w.ntfy.sent[-1]["body"]
+
+
+def test_no_unresolved_member_counts_zero(daily_world):
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+    assert w.run().exit_code == 0
+    assert _report(w)["members_unresolved"] == 0
+
+
+def test_late_mapping_rebuilds_archived_sessions(daily_world):
+    """A symbol that gains its daily-source mapping on night 2 has its archived sessions of the
+    checked window built (not only the sessions fetched that night); re-landed identical rows
+    are skipped by the publisher."""
+    w = daily_world
+    s1, s2 = w.cal.due[-2], w.cal.due[-1]
+    w.massive.no_figi = {"DDD"}
+    w.catch_up(w.cal.due[-3])
+    night1 = w.run(publication_delay=w.cal.delay_until(s1), tiingo_max_symbols_per_run=0)
+    assert night1.outcome == "degraded"
+    assert {g["ticker"] for g in _report(w)["gaps"]} == {"DDD"}
+    w.massive.no_figi = set()
+    night2 = w.run(tiingo_max_symbols_per_run=0, deps=_aged_symbols(w))
+    report = _report(w)
+    assert (night2.outcome, night2.exit_code) == ("ok", 0), report["gaps"]
+    assert report["gaps"] == []
+    prices = w.read("prices")
+    ddd = prices.filter(
+        pc.and_(
+            pc.equal(prices["source_code"], "massive"), pc.equal(prices["source_symbol"], "DDD")
+        )
+    )
+    built = set(ddd["valid_date"].to_pylist())
+    assert {s1, s2} <= built
+    assert w.cal.due[-4] in built  # an archived session of the catch-up, before tonight's fetch
+    assert report["publish"]["skipped_rows"] > 0  # the other symbols' rows re-landed, skipped
+    _no_duplicate_prices(w)
+
+
+def _aged_symbols(world):
+    """The archived symbols lists made ten days old (a refresh due); the world's deps."""
+    import json as _json
+
+    old = (datetime.now(UTC) - timedelta(days=10)).isoformat()
+    for sidecar in world.paths["archive"].rglob("symbols/*.json"):
+        meta = _json.loads(sidecar.read_text())
+        sidecar.write_text(_json.dumps({**meta, "fetched_at": old}))
+    return world.deps()
+
+
+def test_new_index_first_snapshot_inside_the_retry_window(daily_world):
+    """Sessions before an index's first snapshot are not member sessions: no ``no_members``."""
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+    _snapshot(w, "IDX2", w.cal.due[-5])
+    result = w.run(verdict_indices=("IDX1", "IDX2"))
+    report = _report(w)
+    assert "no_members" not in report["reasons"]
+    assert (result.outcome, result.exit_code) == ("ok", 0), report["reasons"]
+
+
+def test_former_member_jump_does_not_degrade(daily_world):
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+    _snapshot(w, "IDX1", w.cal.due[-3], drop=("DDD",))
+    w.massive.scale = {"DDD": (w.cal.due[-1], 1.8)}
+    result = w.run()
+    report = _report(w)
+    assert (result.outcome, result.exit_code) == ("ok", 0), report["reasons"]
+    assert report["issues"] == []
+
+
+def test_member_jump_is_reported_as_an_issue(daily_world):
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+    w.massive.scale = {"AAA": (w.cal.due[-1], 1.8)}
+    result = w.run()
+    assert (result.outcome, result.exit_code) == ("degraded", 1)
+    report = _report(w)
+    assert report["reasons"] == ["jump_without_action"]
+    assert report["issues"] == [
+        {
+            "instrument_id": w.instrument_of("AAA"),
+            "session": w.cal.due[-1].isoformat(),
+            "issue": "jump_without_action",
+            "ticker": "AAA",
+        }
+    ]
+    md = next(p for p in result.report_paths if p.suffix == ".md").read_text()
+    assert "## Issues" in md and "jump_without_action" in md
+    assert "reasons: jump_without_action" in w.ntfy.sent[-1]["body"]
+
+
+def test_counts_by_session(daily_world):
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+    assert w.run().exit_code == 0
+    report = _report(w)
+    by_session = report["counts_by_session"]
+    assert by_session[w.cal.due[-1].isoformat()]["ok"] == 4
+    for cls, n in report["counts"].items():
+        assert sum(c[cls] for c in by_session.values()) == n
+
+
+def test_run_time_and_memory_reported(daily_world):
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+    assert w.run().exit_code == 0
+    run = _report(w)["run"]
+    assert set(run) == {"seconds", "peak_rss_mib"}
+    assert run["seconds"] >= 0 and run["peak_rss_mib"] > 0
+
+
+def test_fallback_refresh_reads_only_the_absence_proofs(daily_world, monkeypatch):
+    from market_data.daily import _steps
+
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+    w.massive.absent = {"DDD": w.cal.due[-1]}
+    w.tiingo.unknown = {"DDD"}
+    calls = Counter()
+    for name in ("massive_delistings", "massive_active_figis", "tiingo_absent"):
+        real = getattr(_steps, name)
+
+        def spy(*a, _real=real, _name=name, **kw):
+            calls[_name] += 1
+            return _real(*a, **kw)
+
+        monkeypatch.setattr(_steps, name, spy)
+    assert w.run().exit_code == 1
+    assert w.tiingo.requests == ["DDD"]
+    assert calls == {"massive_delistings": 1, "massive_active_figis": 1, "tiingo_absent": 2}
+
+
+# --- provider failures (D8): degraded, never error; keys refused stay errors ------------------
+
+
+def test_fallback_failure_degrades_with_daily_data_published(daily_world):
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+    w.massive.absent = {"DDD": w.cal.due[-1]}
+    w.tiingo.fail = {"DDD": 400}
+    result = w.run()
+    assert (result.outcome, result.exit_code) == ("degraded", 1), result.line
+    report = _report(w)
+    assert "provider_error" in report["reasons"] and report["error"] is None
+    assert "provider_error_tiingo_prices" in report["notes"]
+    prices = w.read("prices")
+    newest = prices.filter(pc.equal(prices["valid_date"], w.cal.due[-1]))
+    assert newest.num_rows == 3  # the daily source's rows published (DDD absent there)
+    assert w.ntfy.sent[-1]["priority"] == "high"
+
+
+def test_symbols_refresh_failure_degrades_prices_still_built(daily_world):
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+    w.massive.fail = {"/reference/tickers": 400}
+    result = w.run(deps=_aged_symbols(w))
+    assert (result.outcome, result.exit_code) == ("degraded", 1), result.line
+    report = _report(w)
+    assert report["reasons"] == ["provider_error"]
+    assert "provider_error_massive_symbols" in report["notes"]
+    assert any(p.endswith("/reference/tickers") for p in w.massive.requests)
+    prices = w.read("prices")
+    assert prices.filter(pc.equal(prices["valid_date"], w.cal.due[-1])).num_rows == 4
+
+
+def test_daily_prices_failure_degrades(daily_world):
+    w = daily_world
+    w.catch_up(w.cal.due[-3])
+    w.massive.fail = {w.cal.due[-2].isoformat(): 400}  # one grouped session refused
+    result = w.run()
+    assert (result.outcome, result.exit_code) == ("degraded", 1), result.line
+    report = _report(w)
+    assert "provider_error" in report["reasons"]
+    assert "provider_error_massive_prices" in report["notes"]
+    assert report["sessions_done"] == [w.cal.due[-1].isoformat()]
+
+
+def test_daily_key_refused_stays_an_error(daily_world):
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+    w.massive.fail = {"/aggs/grouped/": 401}
+    result = w.run()
+    assert (result.outcome, result.exit_code) == ("error", 2)
+    assert _report(w)["error"] == "MassiveKeyError"
+    assert w.ntfy.sent[-1]["priority"] == "urgent"
+
+
+def test_openfigi_failure_degrades(daily_world, fake_figi):
+    from market_data.resolve.openfigi import OpenFigiError
+
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+    w.massive.extra = ["Y07"]  # a new unmapped ticker: one OpenFIGI job offered
+
+    class Broken(fake_figi):
+        def map(self, jobs):
+            raise OpenFigiError("OpenFIGI still answers HTTP 429 after 3 retries")
+
+    result = w.run(deps=w.deps(openfigi=Broken))
+    assert (result.outcome, result.exit_code) == ("degraded", 1), result.line
+    report = _report(w)
+    assert report["reasons"] == ["provider_error"]
+    assert "provider_error_openfigi_map" in report["notes"]
+    prices = w.read("prices")
+    assert prices.filter(pc.equal(prices["valid_date"], w.cal.due[-1])).num_rows == 4
+
+
+def test_report_write_failure_sends_a_second_urgent_alert(daily_world, monkeypatch):
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+
+    def refuse(*a, **kw):
+        raise OSError("synthetic /private/path")
+
+    monkeypatch.setattr(run_module, "write_daily_report", refuse)
+    result = w.run()
+    assert result.exit_code == 2
+    assert [m["priority"] for m in w.ntfy.sent] == ["min", "urgent"]
+    assert w.ntfy.sent[-1]["body"].startswith("error: OSError")
+    assert "/private" not in w.ntfy.sent[-1]["body"]
+
+
+def test_openfigi_every_current_member_is_in_the_member_share(daily_world, fake_figi):
+    """A mapped member ticker offered to OpenFIGI takes the member share, not the pool."""
+    w = daily_world
+    w.massive.no_figi = {"CCC"}  # listed without its FIGI: offered to OpenFIGI every night
+    w.catch_up(w.cal.due[-2], figi=fake_figi())  # ... and mapped through it
+    ids = w.read("instrument_identifiers")
+    assert "massive:CCC" in ids["id_value"].to_pylist()
+    w.massive.extra = ["Y07", "Y08", "Y09", "Y10", "Y11"]  # a pool of unmapped tickers
+    client = fake_figi()
+    assert w.run(deps=w.deps(openfigi=lambda: client), openfigi_max_jobs=2).outcome != "error"
+    sent = [t for call in client.sent for t in call]
+    assert sent[0] == "CCC" and len(sent) == 2
+    report = _report(w)
+    line = next(s for s in report["steps"] if s.startswith("map: "))
+    assert "openfigi_jobs=2 " in line
+    offered = int(line.split("openfigi_offered=")[1].split()[0])
+    assert offered >= 6 and report["calls"]["openfigi_jobs"] == 2

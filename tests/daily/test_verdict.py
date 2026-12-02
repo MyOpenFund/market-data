@@ -576,8 +576,14 @@ def test_decide_reasons_sorted_unique():
         actions(),
         {A, B},
     )
+    member_cells = pa.Table.from_pylist(
+        [{"instrument_id": i, "session": D2, "cls": "ok", "ticker": None} for i in (A, B)],
+        schema=CELLS_SCHEMA,
+    )  # the issues' (instrument, session) are member cells: they count
     v = decide(
-        cells_of("unmapped", "missing", "missing", "session_not_published"),
+        pa.concat_tables(
+            [cells_of("unmapped", "missing", "missing", "session_not_published"), member_cells]
+        ),
         issues,
         ["no_members", "composition_stale"],
         0,
@@ -619,3 +625,48 @@ def test_decide_zero_cells_degrades():
 def test_decide_guard_alone_degrades():
     v = decide(cells_of("ok"), NO_ISSUES, ["composition_stale"], 0, False)
     assert (v.outcome, v.reasons) == ("degraded", ("composition_stale",))
+
+
+def test_decide_issues_only_on_member_cells_with_their_ticker():
+    issues = quality(
+        prices((A, D1, 10.0), (A, D2, 20.0), (B, D1, 10.0), (B, D2, 20.0)), actions(), {A, B}
+    )
+    assert issues.num_rows == 2
+    cells = pa.Table.from_pylist(
+        [
+            {"instrument_id": A, "session": D1, "cls": "ok", "ticker": "AAA"},
+            {"instrument_id": A, "session": D2, "cls": "ok", "ticker": "AAA"},
+            {"instrument_id": B, "session": D1, "cls": "ok", "ticker": "BBB"},
+        ],  # B left the index before D2: its move on D2 is not a member's
+        schema=CELLS_SCHEMA,
+    )
+    v = decide(cells, issues, [], 0, False)
+    assert (v.outcome, v.reasons) == ("degraded", ("jump_without_action",))
+    assert v.issues.to_pylist() == [
+        {"instrument_id": A, "session": D2, "issue": "jump_without_action", "ticker": "AAA"}
+    ]
+    only_b = cells.filter(pa.compute.equal(cells["instrument_id"], B))
+    assert decide(only_b, issues, [], 0, False).outcome == "ok"
+
+
+def test_decide_counts_by_session():
+    cells = pa.Table.from_pylist(
+        [
+            {"instrument_id": A, "session": D1, "cls": "ok", "ticker": None},
+            {"instrument_id": B, "session": D1, "cls": "missing", "ticker": None},
+            {"instrument_id": A, "session": D2, "cls": "ok", "ticker": None},
+        ],
+        schema=CELLS_SCHEMA,
+    )
+    v = decide(cells, NO_ISSUES, [], 0, False)
+    zero = {c: 0 for c in CELL_CLASSES}
+    assert v.counts_by_session == {
+        D1.isoformat(): zero | {"ok": 1, "missing": 1},
+        D2.isoformat(): zero | {"ok": 1},
+    }
+
+
+def test_decide_unresolved_members_degrade():
+    v = decide(cells_of("ok"), NO_ISSUES, [], 0, False, unresolved=2)
+    assert (v.outcome, v.reasons, v.unresolved) == ("degraded", ("members_unresolved",), 2)
+    assert decide(cells_of("ok"), NO_ISSUES, [], 0, False).unresolved == 0

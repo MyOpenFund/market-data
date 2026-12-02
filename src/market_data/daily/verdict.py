@@ -15,16 +15,16 @@ when it belongs to several indices) gets exactly one class, the first that appli
    new listing). Unexplained.
 6. ``missing``: anything else. Unexplained.
 
-The outcome is ``ok`` iff no cell is unexplained, no quality issue on a member, no guard and no
-exceeded grace; otherwise ``degraded``. Thresholds and source codes are parameters. Inputs are
-already limited to the checked members and sessions by the caller; every step is a vectorised
-pyarrow/numpy operation (joins and masks), no Python loop per cell.
+The outcome is ``ok`` iff no cell is unexplained, no quality issue on a member cell, no guard,
+no unresolved member and no exceeded grace; otherwise ``degraded``. Thresholds and source codes
+are parameters. Inputs are already limited to the checked members and sessions by the caller;
+every step is a vectorised pyarrow/numpy operation (joins and masks), no Python loop per cell.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 
 import numpy as np
@@ -45,6 +45,7 @@ EXPLAINED = ("ok", "explained_provider", "explained_exception", "session_not_pub
 UNCLASSIFIED = "unclassified"  # reason for a cell with a null class (never produced here)
 ISSUES = ("jump_without_action", "junction_gap")
 GUARDS = ("composition_stale", "no_members")
+UNRESOLVED = "members_unresolved"  # reason: a member symbol that maps to no instrument
 
 CELLS_SCHEMA = pa.schema(
     [
@@ -57,6 +58,8 @@ CELLS_SCHEMA = pa.schema(
 ISSUES_SCHEMA = pa.schema(
     [("instrument_id", pa.string()), ("session", pa.date32()), ("issue", pa.string())]
 )
+# the degrading issues a verdict keeps: those on member cells, with the cell's public ticker
+MEMBER_ISSUES_SCHEMA = ISSUES_SCHEMA.append(pa.field("ticker", pa.string()))
 
 _OPEN = np.iinfo(np.int32).max  # a null valid_to (open interval), in days since the epoch
 _EPOCH = date(1970, 1, 1)
@@ -423,6 +426,35 @@ class Verdict:
     counts: dict[str, int]  # every class of CELL_CLASSES, zeros included
     gaps: pa.Table  # the non-ok cells, CELLS_SCHEMA
     to_recheck: int  # exceptions rows past recheck_by: reported, never degrading
+    # the degrading quality issues (on member cells), MEMBER_ISSUES_SCHEMA
+    issues: pa.Table = field(default_factory=MEMBER_ISSUES_SCHEMA.empty_table)
+    unresolved: int = 0  # (unresolved member symbol, checked session) pairs
+    # ISO session -> class -> cells (every class of CELL_CLASSES, zeros included)
+    counts_by_session: dict[str, dict[str, int]] = field(default_factory=dict)
+
+
+def _member_issues(cells: pa.Table, issues: pa.Table) -> pa.Table:
+    """The issues whose (instrument, session) is a member cell, with that cell's ticker; a
+    former member's move after it left the index is not a member's."""
+    keyed = cells.select(["instrument_id", "session", "ticker"])
+    joined = issues.select(ISSUES_SCHEMA.names).join(
+        keyed, keys=["instrument_id", "session"], join_type="inner"
+    )
+    joined = joined.select(MEMBER_ISSUES_SCHEMA.names).cast(MEMBER_ISSUES_SCHEMA)
+    return joined.sort_by(
+        [("instrument_id", "ascending"), ("session", "ascending"), ("issue", "ascending")]
+    )
+
+
+def _counts_by_session(cells: pa.Table) -> dict[str, dict[str, int]]:
+    out: dict[str, dict[str, int]] = {}
+    rows = cells.group_by(["session", "cls"]).aggregate([([], "count_all")]).to_pylist()
+    for row in rows:
+        day = row["session"].isoformat()
+        out.setdefault(day, {c: 0 for c in CELL_CLASSES})
+        if row["cls"] in out[day]:
+            out[day][row["cls"]] = row["count_all"]
+    return dict(sorted(out.items()))
 
 
 def decide(
@@ -431,13 +463,17 @@ def decide(
     guards: Sequence[str],
     to_recheck: int,
     grace_exceeded: bool,
+    *,
+    unresolved: int = 0,
 ) -> Verdict:
     """The binary outcome, fail-closed: ``ok`` iff there is at least one cell, every cell's class
-    is in ``EXPLAINED``, no issue, no guard and the publication grace not exceeded; else
-    ``degraded`` with the reasons (the unexplained classes present, ``unclassified`` for a null
-    class, ``no_members`` for zero cells, ``session_not_published`` when the grace is exceeded,
-    the guards, the issue kinds). A non-null class outside ``CELL_CLASSES`` is a ``ValueError``
-    (a bug upstream, never a silent pass)."""
+    is in ``EXPLAINED``, no issue on a member cell, no guard, no unresolved member
+    (``unresolved``: member symbols mapping to no instrument, counted per checked session) and
+    the publication grace not exceeded; else ``degraded`` with the reasons (the unexplained
+    classes present, ``unclassified`` for a null class, ``no_members`` for zero cells,
+    ``session_not_published`` when the grace is exceeded, ``members_unresolved``, the guards,
+    the issue kinds). Only the issues whose (instrument, session) is a cell count. A non-null
+    class outside ``CELL_CLASSES`` is a ``ValueError`` (a bug upstream, never a silent pass)."""
     counts = {c: 0 for c in CELL_CLASSES}
     nulls = cells["cls"].null_count
     for row in pc.value_counts(cells["cls"].drop_null()).to_pylist():
@@ -451,12 +487,18 @@ def decide(
         reasons.add("no_members")
     if grace_exceeded:
         reasons.add("session_not_published")
+    if unresolved:
+        reasons.add(UNRESOLVED)
     reasons.update(guards)
-    reasons.update(pc.unique(issues["issue"]).to_pylist())
+    kept = _member_issues(cells, issues)
+    reasons.update(pc.unique(kept["issue"]).to_pylist())
     return Verdict(
         outcome="degraded" if reasons else "ok",
         reasons=tuple(sorted(reasons)),
         counts=counts,
         gaps=cells.filter(pc.fill_null(pc.not_equal(cells["cls"], "ok"), True)),
         to_recheck=to_recheck,
+        issues=kept,
+        unresolved=unresolved,
+        counts_by_session=_counts_by_session(cells),
     )

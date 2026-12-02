@@ -868,12 +868,16 @@ def map_identifiers(
     # series (``mapping.LISTED_NOT_PRICED``)
     span = _mapping.combine_spans(*spans)
     figi = None
-    asked = 0
+    asked = offered = 0
     if figi_client is not None:
         series = openfigi_series(obs, span, sources=sources)
-        asked = len(series)
+        offered = len(series)
         if series:
+            # a client that sends only part of the jobs (a per-run cap) says how many it sent
+            before = getattr(figi_client, "asked", None)
             answers = figi_client.map([us_ticker_job(sym) for _, sym in series])
+            after = getattr(figi_client, "asked", None)
+            asked = offered if before is None or after is None else after - before
             figi = figi_results(series, answers)
     result = _mapping.build_mapping(
         obs,
@@ -930,7 +934,8 @@ def map_identifiers(
         "ambiguous": result.ambiguous.num_rows,
         "changed": result.changed.num_rows,
         "listed_not_priced": result.listed_not_priced.num_rows,
-        "openfigi_jobs": asked,
+        "openfigi_jobs": asked,  # jobs sent
+        "openfigi_offered": offered,  # jobs the map had for OpenFIGI (sent or not)
         **listed,
     }
     return StepResult("map", summary, write, None, counts, run)

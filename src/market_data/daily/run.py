@@ -20,24 +20,32 @@
    ``openfigi_max_jobs`` jobs: a bounded share for members' unmapped tickers, then one rotated
    pool, ``CappedFigi``), only when this run fetched something.
    Then dump (once a run, before its first publish) and publish.
-6. Build the daily source over the fetched sessions only (``max_batch_rows`` split); publish.
+6. Build the daily source over the fetched sessions only, or over every checked session when the
+   map changed the published daily-source mapping (a symbol mapped late: its archived sessions
+   are built; identical rows are skipped by the publisher) (``max_batch_rows`` split); publish.
 7. Verdict, first pass; the fallback source for the unexplained gaps (``plan_tiingo``, a
    request dropped when its symbol is already published for another instrument over
    overlapping dates); its mapping rows (answered requests only) landed and published; build
    it over the requested sessions; publish.
-8. Verdict, final pass; old dumps pruned (only after this run's dump); ntfy; the report.
+8. Verdict, final pass (the fallback's absence proofs read again, the daily source's lists not);
+   old dumps pruned (only after this run's dump); ntfy; the report.
 
 Store reads are windowed (``_steps.read_window``: prices and actions dated from
 ``max_catchup_sessions + gap_retry_sessions + 2`` sessions back to today; the snapshots of the
 checked indices; the identifiers latest) and done once per phase: the store is read again only
 after a publish. A step whose outcome is ``error`` fails the run (``StepError``); the grace of an
 empty session counts the later DUE sessions, published or not (a dead feed degrades).
+A provider call that fails (``PROVIDER_ERRORS``: an HTTP error, a 429 or transport error after the
+adapter's retries, an unusable answer, the fallback's own quota refusal; OpenFIGI through
+``CappedFigi``) is recorded and the run goes on with what is archived: the run ends ``degraded``
+with ``provider_error`` (spec D8). A refused key (``KEY_ERRORS``) stays an error.
 
 A dry run (``write=False``) stops before the first network call: it prints the plan (sessions,
 requests, quota) and the verdict on what is stored, and writes nothing (no report file).
 Any exception (the clock and closing the adapters included) ends the run as ``error``: a report
 naming its type only, an urgent ntfy, exit 2. The report data is validated before the ntfy is
-sent; invalid data turns the run into an error with a bare report.
+sent; invalid data turns the run into an error with a bare report. A report that cannot be
+written after the ntfy sends a second, urgent ntfy (the error type only).
 The publication is the only writer of the store; reports and ntfy happen once, at the end.
 """
 
@@ -45,10 +53,12 @@ from __future__ import annotations
 
 import math
 import os
+import resource
 import sys
 import time
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -64,6 +74,8 @@ from market_data.adapters import massive as _massive_module
 from market_data.adapters import tiingo as _tiingo_module
 from market_data.adapters._quota import QuotaState, default_state_dir
 from market_data.adapters.base import allowed_adapters
+from market_data.adapters.massive import MassiveError, MassiveKeyError
+from market_data.adapters.tiingo import TiingoError, TiingoKeyError
 from market_data.archive import ARCHIVE_ENV, RawArchive
 from market_data.daily import _steps
 from market_data.daily._check import check
@@ -90,10 +102,17 @@ from market_data.daily.tiingo_gaps import (
 from market_data.reports import REPORTS_ENV
 from market_data.resolve.mapping import MANUAL_MAPPING_ENV, load_manual_mapping
 
-__all__ = ["DailyDeps", "DailyResult", "PreconditionError", "check", "run_daily"]
+__all__ = ["DailyDeps", "DailyResult", "PreconditionError", "alert_error", "check", "run_daily"]
 
 EXIT = {"ok": 0, "degraded": 1, "error": 2}
 OPENFIGI_CALLS = "openfigi_jobs"  # the ``calls`` key of the OpenFIGI jobs sent
+OPENFIGI = "openfigi"  # the OpenFIGI client's name in a provider-error note
+PROVIDER_ERROR = "provider_error"  # reason: a provider call failed this run (spec D8)
+# A provider call that fails (an HTTP error, a 429 or a transport error still failing after the
+# adapter's retries, an unusable answer) degrades the run; a refused key stays an error.
+PROVIDER_ERRORS: tuple[type[Exception], ...] = (MassiveError, TiingoError)
+KEY_ERRORS: tuple[type[Exception], ...] = (MassiveKeyError, TiingoKeyError)
+_STORE_ENV_PREFIX = "OPEN_DATA_STORE_"  # the store's own variables (``StoreConfig.from_env``)
 
 
 @dataclass
@@ -121,7 +140,7 @@ class DailyDeps:
         from market_data.resolve.openfigi import OpenFigiClient
 
         source = os.environ if env is None else env
-        store = StoreConfig.from_env()
+        store = _store_config(env)
         paths = {}
         for var in (REPORTS_ENV, ARCHIVE_ENV):
             raw = source.get(var, "").strip()
@@ -142,6 +161,30 @@ class DailyDeps:
             state_dir=state_dir,
             manual_mapping=Path(manual) if manual else None,
         )
+
+
+@contextmanager
+def _store_env(env: Mapping[str, str]) -> Iterator[None]:
+    """``os.environ``'s store variables replaced by ``env``'s for the block (the store reads
+    ``os.environ`` only), then restored."""
+    saved = {k: v for k, v in os.environ.items() if k.startswith(_STORE_ENV_PREFIX)}
+    try:
+        for k in saved:
+            del os.environ[k]
+        os.environ.update({k: v for k, v in env.items() if k.startswith(_STORE_ENV_PREFIX)})
+        yield
+    finally:
+        for k in [k for k in os.environ if k.startswith(_STORE_ENV_PREFIX)]:
+            del os.environ[k]
+        os.environ.update(saved)
+
+
+def _store_config(env: Mapping[str, str] | None) -> StoreConfig:
+    """``StoreConfig.from_env`` over ``env`` (the process environment when None)."""
+    if env is None or env is os.environ:
+        return StoreConfig.from_env()
+    with _store_env(env):
+        return StoreConfig.from_env()
 
 
 class StepError(RuntimeError):
@@ -178,9 +221,19 @@ class _Record:
     precedence: dict[str, list[str]] = field(
         default_factory=lambda: {"prices": [], "snapshots": []}
     )
+    provider_errors: set[str] = field(default_factory=set)  # <source>_<step> of failed calls
+    started: float = field(default_factory=time.monotonic)
 
     def call(self, key: str, n: int) -> None:
         self.calls[key] = self.calls.get(key, 0) + n
+
+    def provider_error(self, source: str, step: str, error_type: str, line: str) -> None:
+        """A failed provider call (spec D8): noted as ``provider_error_<source>_<step>``, its
+        step ``line`` (counts and the exception type only) kept; the run goes on."""
+        name = "".join(c if c.isalnum() else "_" for c in f"{source}_{step}")
+        self.provider_errors.add(name)
+        self.notes.add(f"{PROVIDER_ERROR}_{name}")
+        self.steps.append(f"{line} error={error_type} reasons={PROVIDER_ERROR}")
 
     def step(self, result: pipeline.StepResult) -> pipeline.StepResult:
         """Keep the step's line; a step whose outcome is ``error`` fails the run."""
@@ -264,6 +317,19 @@ class _Night:
         self.rec.published(rep)
 
     def fetch(self, adapter: Any, kind: str, symbols: list[str], start, end) -> dict[str, int]:
+        """One fetch step; a provider failure (``PROVIDER_ERRORS``, never a refused key) is
+        recorded and answers ``{}``: what the archive already holds is used (spec D8)."""
+        try:
+            return self._fetch(adapter, kind, symbols, start, end)
+        except KEY_ERRORS:
+            raise
+        except PROVIDER_ERRORS as exc:
+            code = adapter.source_code
+            line = f"fetch: degraded source={code} kind={kind}"
+            self.rec.provider_error(code, kind, type(exc).__name__, line)
+            return {}
+
+    def _fetch(self, adapter: Any, kind: str, symbols: list[str], start, end) -> dict[str, int]:
         step = self.rec.step(
             pipeline.fetch(
                 adapter,
@@ -411,11 +477,19 @@ class _Night:
             self.fetch(self.daily, "symbols", [], None, None)
             self._evidence = None  # new lists: new delisting and aliveness proofs
             fetched = True
+        remapped = False
         if fetched:
+            before = _mapping_keys(view, code)
             self.map(view, ctx, plan.fetch)
             self.publish()
             view = self.view()
-        if plan.fetch:
+            # a mapping that changed (a symbol mapped late) reaches back over the checked window:
+            # its archived sessions are built too (identical re-landed rows are skipped at publish)
+            remapped = _mapping_keys(view, code) != before
+        if plan.fetch or remapped:
+            sessions = (
+                (plan.checked[0], plan.checked[-1]) if remapped else (plan.fetch[0], plan.fetch[-1])
+            )
             self.rec.step(
                 pipeline.build(
                     self.daily,
@@ -426,7 +500,7 @@ class _Night:
                     write=True,
                     landing=self.cfg.landing,
                     published=view.published,
-                    sessions=(plan.fetch[0], plan.fetch[-1]),
+                    sessions=sessions,
                     actions_window=actions_window,
                     max_batch_rows=config.max_batch_rows,
                 )
@@ -440,8 +514,8 @@ class _Night:
             for r in requests
             if self.fetch(self.fallback, "prices", [r.symbol], r.start, r.end).get("ok")
         ]
-        if requests:
-            self._evidence = None  # the fallback's answers are absence proofs
+        if requests:  # the fallback's answers are absence proofs (the daily lists unchanged)
+            self._evidence = _steps.refresh_absent(ctx, self.evidence(ctx))
         if not answered:
             return self.evaluate(ctx, plan.checked) if requests else first
         fcode = self.fallback.source_code
@@ -486,12 +560,10 @@ class _Night:
                 for v in _steps.mapping_rows(view.identifiers, code)["id_value"].to_pylist()
             }
             today = self.now.astimezone(UTC).date()
-            members = _steps.member_tickers(view, self.members(view, ctx), today)
-            spelled = {_steps.spelling(t) for t in mapped}
             capped = _steps.CappedFigi(
                 client,
                 self.config.openfigi_max_jobs,
-                members_unmapped={t for t in members if _steps.spelling(t) not in spelled},
+                members=_steps.member_tickers(view, self.members(view, ctx), today),
                 mapped=mapped,
                 priced=_steps.priced_in(spans, code, fetched),
                 night=_steps.session_index(max(fetched) if fetched else today),
@@ -521,6 +593,9 @@ class _Night:
                 client.close()
         if capped is not None:
             self.rec.call(OPENFIGI_CALLS, capped.asked)
+            if capped.failed is not None:
+                line = f"map: degraded {OPENFIGI}_jobs={capped.asked}"
+                self.rec.provider_error(OPENFIGI, "map", capped.failed, line)
 
     def dry(self) -> tuple[_steps.Evaluation, str]:
         view, ctx = self.setup()
@@ -543,6 +618,13 @@ class _Night:
             if callable(closer):
                 closer()
         self.daily = self.fallback = None
+
+
+def _mapping_keys(view: StoreView, code: str) -> set[tuple]:
+    """The published daily-source mapping rows, as comparable keys."""
+    rows = _steps.mapping_rows(view.identifiers, code)
+    cols = ["instrument_id", "id_value", "valid_date", "valid_to"]
+    return set(zip(*(rows[c].to_pylist() for c in cols), strict=True))
 
 
 def _published_elsewhere(view: StoreView, code: str, r: TiingoRequest) -> bool:
@@ -592,7 +674,7 @@ def run_daily(config: DailyConfig, deps: DailyDeps, *, write: bool) -> DailyResu
             )
             dry = DailyResult(outcome, EXIT[outcome], (), line)
         else:
-            ev = night.write()
+            ev = _with_provider_errors(night.write(), rec)
             if night.dump is not None:
                 prune_dumps(deps.backups, config.dump_retention_days, now)
     except Exception as exc:  # noqa: BLE001 - doctrine: every failure ends in an error report
@@ -613,11 +695,34 @@ def run_daily(config: DailyConfig, deps: DailyDeps, *, write: bool) -> DailyResu
     return _finish(config, deps, rec, run_id, ev, error)
 
 
+def _with_provider_errors(ev: _steps.Evaluation, rec: _Record) -> _steps.Evaluation:
+    """The final evaluation degraded by ``provider_error`` when a provider call failed."""
+    if not rec.provider_errors:
+        return ev
+    reasons = tuple(sorted({*ev.verdict.reasons, PROVIDER_ERROR}))
+    return replace(ev, verdict=replace(ev.verdict, outcome="degraded", reasons=reasons))
+
+
+def peak_rss_mib() -> int:
+    """This process's peak resident set size, in MiB (``getrusage``: KiB on Linux, bytes on
+    macOS)."""
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return int(peak / (1024 * 1024 if sys.platform == "darwin" else 1024))
+
+
+def _run_stats(rec: _Record) -> dict[str, Any]:
+    return {
+        "seconds": round(max(time.monotonic() - rec.started, 0.0), 1),
+        "peak_rss_mib": peak_rss_mib(),
+    }
+
+
 def _report_data(
     rec: _Record, ev: _steps.Evaluation | None, outcome: str, error_type: str | None
 ) -> dict[str, Any]:
     verdict = None if ev is None else ev.verdict
     gaps = [] if verdict is None else verdict.gaps.to_pylist()
+    issues = [] if verdict is None else verdict.issues.to_pylist()
     return {
         "outcome": outcome,
         "reasons": [] if verdict is None else list(verdict.reasons),
@@ -635,6 +740,10 @@ def _report_data(
         "fallback": rec.fallback,
         "notes": sorted(rec.notes),
         "steps": rec.steps,
+        "issues": [{**i, "session": i["session"].isoformat()} for i in issues],
+        "counts_by_session": {} if verdict is None else verdict.counts_by_session,
+        "members_unresolved": 0 if verdict is None else verdict.unresolved,
+        "run": _run_stats(rec),
     }
 
 
@@ -646,13 +755,21 @@ def _bare_report(rec: _Record, error_type: str) -> dict[str, Any]:
         publish=dict(rec.publish),
         sessions_done=list(rec.sessions_done),
         calls=dict(rec.calls),
+        started=rec.started,
     )
     data = _report_data(kept, None, "error", error_type)
     try:
         validate_daily_report(data)
     except ValueError:
-        data = _report_data(_Record(), None, "error", error_type)
+        data = _report_data(_Record(started=rec.started), None, "error", error_type)
     return data
+
+
+def alert_error(url: str | None, error_type: str, *, client: httpx.Client | None = None) -> str:
+    """A best-effort urgent ntfy naming the error type only (a failure outside the run's own
+    report: the configuration, the job lock, the report write); never raises."""
+    title, body, priority = ntfy_message("error", None, error_type, 0)
+    return send_ntfy(url, title, body, priority, client=client)
 
 
 def _finish(
@@ -689,5 +806,7 @@ def _finish(
     except Exception as exc:  # noqa: BLE001 - the run's record is lost: say so, exit 2
         print(f"daily: report not written ({type(exc).__name__})", file=sys.stderr)
         paths, code = (), EXIT["error"]
+        # the alert already sent did not know: a second, urgent one (the error type only)
+        alert_error(config.ntfy_url, f"{type(exc).__name__} (report not written)", client=deps.http)
     parts.append(f"run={run_id}")
     return DailyResult(outcome, code, paths, " ".join(parts))

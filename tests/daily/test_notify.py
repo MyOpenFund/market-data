@@ -134,3 +134,32 @@ def test_owned_client_uses_10s_timeout(monkeypatch) -> None:
     monkeypatch.setattr(mod.httpx, "Client", factory)
     assert send_ntfy(URL, "t", "b", "min") == "sent"
     assert seen["timeout"] == 10.0
+
+
+def test_names_unexplained_cells_first() -> None:
+    rows = [
+        ("i1", date(2026, 1, 5), "explained_provider", "OLD1"),
+        ("i2", date(2026, 1, 5), "session_not_published", "WAIT"),
+        ("i3", date(2026, 1, 6), "missing", "MISS"),
+        ("i4", date(2026, 1, 6), "unmapped", "UNMP"),
+    ]
+    _, body, _ = ntfy_message("degraded", _verdict(rows), None, 5)
+    assert "MISS" in body and "UNMP" in body
+    assert "OLD1" not in body and "WAIT" not in body
+
+
+def test_names_other_cells_when_none_is_unexplained() -> None:
+    rows = [
+        ("i1", date(2026, 1, 5), "explained_provider", "OLD1"),
+        ("i2", date(2026, 1, 6), "session_not_published", "WAIT"),
+    ]
+    _, body, _ = ntfy_message("degraded", _verdict(rows), None, 5)
+    assert "OLD1" in body and "WAIT" in body
+
+
+def test_unresolved_members_counted() -> None:
+    from dataclasses import replace
+
+    verdict = replace(_verdict([]), reasons=("members_unresolved",), unresolved=3)
+    _, body, _ = ntfy_message("degraded", verdict, None, 5)
+    assert "members_unresolved 3" in body
