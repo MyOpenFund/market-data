@@ -1,3 +1,3 @@
 instrument_id,session_from,session_to,reason,evidence,verified_by,verified_at,recheck_by
-mof:test-001,2026-01-05,2026-01-09,halted,https://example.com/notice/1,marc,2026-01-12,2026-06-30
+mof:test-001,2026-01-05,2026-01-09,halted,https://example.com/notice/1,reviewer-a,2026-01-12,2026-06-30
 mof:test-002,2026-02-02,2026-02-02,not_traded,https://example.com/notice/2,agent-x,2026-02-03,2027-01-01

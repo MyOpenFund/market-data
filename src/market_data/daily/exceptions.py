@@ -1,7 +1,10 @@
 """Reviewed exceptions file: a private CSV that explains missing index-member prices.
 
 The job only reads it. A malformed file is an error listing every problem by row and column,
-never the cell content (the file is private).
+never the cell content (the file is private). Problem shapes: `file: not valid UTF-8`,
+`header: missing column <name>`, `header: unexpected column at position <k>`,
+`header: duplicate column at position <k>` (1-based; header text is never echoed),
+`row <n>: wrong number of cells`, `row <n>: <column>: <rule>`.
 """
 
 from __future__ import annotations
@@ -56,17 +59,19 @@ def load_exceptions(path: Path | None) -> pa.Table:
     if path is None:
         return _SCHEMA.empty_table()
     try:
-        text = Path(path).read_text(encoding="utf-8", newline="")
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.reader(f))
     except UnicodeDecodeError:
         raise ExceptionsFileError(["file: not valid UTF-8"]) from None
-    if text.startswith("﻿"):
-        text = text[1:]
-    rows = list(csv.reader(text.splitlines()))
-    header = rows[0] if rows else []
+    header = [c.strip() for c in rows[0]] if rows else []
     problems = [f"header: missing column {c}" for c in EXCEPTION_COLUMNS if c not in header]
-    problems += [f"header: unexpected column {c}" for c in header if c not in EXCEPTION_COLUMNS]
-    if len(set(header)) != len(header):
-        problems.append("header: duplicate column")
+    seen: set[str] = set()
+    for k, c in enumerate(header, start=1):
+        if c not in EXCEPTION_COLUMNS:
+            problems.append(f"header: unexpected column at position {k}")
+        elif c in seen:
+            problems.append(f"header: duplicate column at position {k}")
+        seen.add(c)
     if problems:
         raise ExceptionsFileError(problems)
 

@@ -1,6 +1,6 @@
 instrument_id,session_from,session_to,reason,evidence,verified_by,verified_at,recheck_by
-mof:test-001,2026-01-05,2026-01-09,bogus-reason,https://example.com/n,marc,2026-01-12,2026-06-30
-mof:test-002,2026-01-09,2026-01-05,halted,https://example.com/n,marc,2026-01-12,2026-06-30
-mof:test-003,2026-13-45,2026-01-05,halted,https://example.com/n,marc,2026-01-12,2026-06-30
-mof:test-004,2026-01-05,2026-01-09,halted,,marc,2026-01-12,2026-06-30
+mof:test-001,2026-01-05,2026-01-09,bogus-reason,https://example.com/n,reviewer-a,2026-01-12,2026-06-30
+mof:test-002,2026-01-09,2026-01-05,halted,https://example.com/n,reviewer-a,2026-01-12,2026-06-30
+mof:test-003,2026-13-45,2026-01-05,halted,https://example.com/n,reviewer-a,2026-01-12,2026-06-30
+mof:test-004,2026-01-05,2026-01-09,halted,,reviewer-a,2026-01-12,2026-06-30
 ,2026-01-05,2026-01-09,halted,https://example.com/n,,2026-01-12,2026-06-30

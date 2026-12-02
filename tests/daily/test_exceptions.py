@@ -50,7 +50,9 @@ def test_missing_column():
 def test_extra_column_named_by_header():
     with pytest.raises(ExceptionsFileError) as ei:
         load_exceptions(FIX / "exceptions_extra_column.csv")
-    assert ei.value.problems == ["header: unexpected column note"]
+    assert ei.value.problems == ["header: unexpected column at position 9"]
+    assert "secret-note" not in str(ei.value)
+    assert "note" not in " ".join(ei.value.problems)
 
 
 def test_every_problem_listed_without_cell_text():
@@ -66,7 +68,7 @@ def test_every_problem_listed_without_cell_text():
         "row 5: verified_by: empty",
     ]
     text = str(ei.value) + " ".join(p)
-    for leak in ("bogus", "test-00", "2026-13", "example.com", "marc"):
+    for leak in ("bogus", "test-00", "2026-13", "example.com", "reviewer-a"):
         assert leak not in text
 
 
@@ -92,3 +94,67 @@ def test_past_recheck_still_covers_and_is_returned():
     assert r.column("instrument_id").to_pylist() == ["mof:test-001"]
     assert to_recheck(t, date(2026, 6, 30)).num_rows == 0
     assert to_recheck(load_exceptions(None), today).num_rows == 0
+
+
+VALID_HEADER = ",".join(EXCEPTION_COLUMNS)
+VALID_ROW = "mof:test-001,2026-01-05,2026-01-09,halted,ev,reviewer-a,2026-01-12,2026-06-30"
+
+
+def _write(tmp_path, content: bytes):
+    p = tmp_path / "exc.csv"
+    p.write_bytes(content)
+    return p
+
+
+def test_headerless_file_leaks_no_cell_text(tmp_path):
+    p = _write(tmp_path, (VALID_ROW + "\n" + VALID_ROW + "\n").encode())
+    with pytest.raises(ExceptionsFileError) as ei:
+        load_exceptions(p)
+    text = str(ei.value) + " ".join(ei.value.problems)
+    for leak in ("mof:test-001", "2026-01-05", "halted", "reviewer-a"):
+        assert leak not in text
+    assert "header: unexpected column at position 1" in ei.value.problems
+
+
+def test_invalid_utf8(tmp_path):
+    p = _write(tmp_path, VALID_HEADER.encode() + b"\n\xff\xfe\n")
+    with pytest.raises(ExceptionsFileError) as ei:
+        load_exceptions(p)
+    assert ei.value.problems == ["file: not valid UTF-8"]
+
+
+def test_bom_is_ignored(tmp_path):
+    p = _write(tmp_path, b"\xef\xbb\xbf" + (VALID_HEADER + "\n" + VALID_ROW + "\n").encode())
+    assert load_exceptions(p).num_rows == 1
+
+
+def test_duplicate_header_by_position(tmp_path):
+    p = _write(tmp_path, (VALID_HEADER + ",reason\n").encode())
+    with pytest.raises(ExceptionsFileError) as ei:
+        load_exceptions(p)
+    assert ei.value.problems == ["header: duplicate column at position 9"]
+
+
+def test_wrong_cell_count(tmp_path):
+    p = _write(tmp_path, (VALID_HEADER + "\n" + VALID_ROW + ",extra\n").encode())
+    with pytest.raises(ExceptionsFileError) as ei:
+        load_exceptions(p)
+    assert ei.value.problems == ["row 1: wrong number of cells"]
+
+
+def test_blank_lines_skipped_and_cells_stripped(tmp_path):
+    row = " mof:test-001 , 2026-01-05 ,2026-01-09,halted, ev ,reviewer-a,2026-01-12,2026-06-30"
+    p = _write(tmp_path, (VALID_HEADER + "\n\n" + row + "\n\n").encode())
+    t = load_exceptions(p)
+    assert t.num_rows == 1
+    assert t.column("instrument_id").to_pylist() == ["mof:test-001"]
+    assert t.column("evidence").to_pylist() == ["ev"]
+
+
+def test_quoted_multiline_cell_loads_intact(tmp_path):
+    cell = '"line one\nline two\u2028x"'
+    row = f"mof:test-001,2026-01-05,2026-01-09,halted,{cell},reviewer-a,2026-01-12,2026-06-30"
+    p = _write(tmp_path, (VALID_HEADER + "\n" + row + "\n").encode())
+    t = load_exceptions(p)
+    assert t.num_rows == 1
+    assert t.column("evidence").to_pylist() == ["line one\nline two\u2028x"]
