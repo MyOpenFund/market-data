@@ -6,7 +6,8 @@ notebook call; the profile is configuration.
 Profile ``none`` (default: the README "Try it")
     A live fetch with the caller's own key (``api_key``, else ``TIINGO_API_KEY`` /
     ``MASSIVE_API_KEY``) through the chosen adapter (``source``: ``tiingo`` by default, the deep
-    free history; ``massive`` allowed, inside its plan's history window). Inputs are the
+    free history; ``massive`` allowed, inside its plan's history window; a decimal volume is
+    rounded by ``MOF_MARKET_VOLUME_ROUNDING``, as on the store path). Inputs are the
     adapter's own symbols (tickers, e.g. ``BRK-B`` on Tiingo), used as given. The payloads are
     parsed and built in memory (``archive.MemoryArchive`` read by the same builder as the store
     path, so ``known_at`` follows spec §7.3); nothing is archived, catalogued or written, except
@@ -91,7 +92,12 @@ from open_data_store.market.asof import latest, sessions
 from open_data_store.market.returns import resolve_actions, resolve_prices, total_return
 from open_data_store.sources import SourceInfo, describe_sources
 
-from market_data.adapters.base import Adapter, Secret, allowed_adapters
+from market_data.adapters.base import (
+    Adapter,
+    Secret,
+    allowed_adapters,
+    volume_rounding_from_env,
+)
 from market_data.archive import MemoryArchive
 from market_data.build import build_actions, build_prices
 
@@ -278,10 +284,10 @@ def _live_adapter(source: str, api_key: str | Secret | None) -> Adapter:
     if source == "tiingo":
         from market_data.adapters.tiingo import TiingoAdapter
 
-        return TiingoAdapter(key)
+        return TiingoAdapter(key, volume_rounding=volume_rounding_from_env())
     from market_data.adapters.massive import MassiveAdapter
 
-    return MassiveAdapter(key)
+    return MassiveAdapter(key, volume_rounding=volume_rounding_from_env())
 
 
 def _inputs(instruments: Sequence[str]) -> list[str]:

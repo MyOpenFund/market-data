@@ -69,7 +69,8 @@ Key and quota (spec §8.3: respected, never worked around)
 Parse (``parse`` / ``parse_report``)
     prices → ``RAW_PRICE_SCHEMA``: ``T`` (per-symbol fetch: the fetch's symbol) → source_symbol;
     valid_date = the requested session for a grouped fetch, else the bar timestamp ``t`` (ms UTC)
-    as a calendar date in ``exchange_tz``; o/h/l/c as floats; ``v`` → int64 (missing → null);
+    as a calendar date in ``exchange_tz``; o/h/l/c as floats; ``v`` → int64 (missing → null;
+    a decimal volume rounded by ``volume_rounding``, see ``base.round_volume``);
     currency ``USD``.
     dividends → ``RAW_ACTION_SCHEMA``: ``ex_dividend_date`` → valid_date, ``declaration_date`` →
     announce_date, ``record_date``, ``pay_date``, raw ``cash_amount`` (never
@@ -103,7 +104,8 @@ wrong type or not a valid date: ``T``/``t``/``c``, ``ticker``, the ex-date, a di
 currency that is not text, a ``list_date``/``delisted_utc``, including one out of the
 calendar's range);
 ``non_finite`` (NaN, infinite, or beyond the float range); ``non_positive_close``;
-``bad_volume`` (not an integer in ``0..MAX_VOLUME``, the int64 column); ``bad_timestamp`` (a bar
+``bad_volume`` (not a number in ``0..MAX_VOLUME``, the int64 column, or a decimal under
+``volume_rounding="reject"``); ``bad_timestamp`` (a bar
 ``t`` outside ``TIMESTAMP_RANGE``); ``bad_ratio`` (a split ratio null, zero or negative);
 ``null_amount`` (a dividend without ``cash_amount``); ``non_positive_amount`` (zero or negative);
 ``bad_currency``; ``cash_without_currency`` (a dividend with no or an empty currency: the
@@ -142,6 +144,7 @@ from open_data_store.market.asof import sessions
 from open_data_store.sources import SourceInfo
 
 from market_data.adapters.base import (
+    DEFAULT_VOLUME_ROUNDING,
     FETCH_KINDS,
     RAW_ACTION_SCHEMA,
     RAW_PRICE_SCHEMA,
@@ -149,6 +152,9 @@ from market_data.adapters.base import (
     WHOLE_MARKET_SYMBOL,
     FetchResult,
     Secret,
+    check_volume_rounding,
+    round_volume,
+    volume_rounding_from_env,
 )
 from market_data.sources import sources
 
@@ -398,6 +404,7 @@ class MassiveAdapter:
         backoff_s: float = DEFAULT_BACKOFF_S,
         max_wait_s: float = DEFAULT_MAX_WAIT_S,
         timeout_s: float = DEFAULT_TIMEOUT_S,
+        volume_rounding: str = DEFAULT_VOLUME_ROUNDING,
     ) -> None:
         raw = api_key.reveal() if isinstance(api_key, Secret) else (api_key or "")
         self._key = Secret(raw.strip()) if raw.strip() else None
@@ -409,6 +416,7 @@ class MassiveAdapter:
             raise ValueError(f"max_pages must be > 0, got {max_pages}")
         if max_history_days is not None and max_history_days <= 0:
             raise ValueError(f"max_history_days must be > 0 or None, got {max_history_days}")
+        self.volume_rounding = check_volume_rounding(volume_rounding)
         self.info = _info()
         self.rpm = rpm
         self.include_otc = include_otc
@@ -430,8 +438,11 @@ class MassiveAdapter:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None, **kw: Any) -> MassiveAdapter:
-        """An adapter keyed from ``MASSIVE_API_KEY`` (unset: ``fetch`` raises, ``parse`` works)."""
-        raw = (os.environ if env is None else env).get(API_KEY_ENV, "")
+        """An adapter keyed from ``MASSIVE_API_KEY`` (unset: ``fetch`` raises, ``parse`` works), its
+        ``volume_rounding`` from ``MOF_MARKET_VOLUME_ROUNDING`` unless passed."""
+        env = os.environ if env is None else env
+        raw = env.get(API_KEY_ENV, "")
+        kw.setdefault("volume_rounding", volume_rounding_from_env(env))
         return cls(Secret(raw.strip()) if raw.strip() else None, **kw)
 
     def __repr__(self) -> str:
@@ -796,7 +807,7 @@ class MassiveAdapter:
             "high": _number(row.get("h"), symbol, day),
             "low": _number(row.get("l"), symbol, day),
             "close": close,
-            "volume": _volume(row.get("v"), symbol, day),
+            "volume": _volume(row.get("v"), symbol, day, self.volume_rounding),
             "currency": CURRENCY,
         }
 
@@ -1026,19 +1037,22 @@ def _number(value: Any, symbol: str, day: date | None) -> float | None:
     return number
 
 
-def _volume(value: Any, symbol: str, day: date | None) -> int | None:
+def _volume(value: Any, symbol: str, day: date | None, rounding: str) -> int | None:
+    """Shares traded: an int as sent, a decimal by ``rounding`` (``base.round_volume``)."""
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise _KeptOut(BAD_VOLUME, symbol, day)
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise _KeptOut(NON_FINITE, symbol, day)
-        if not value.is_integer():
-            raise _KeptOut(BAD_VOLUME, symbol, day)
-    if not 0 <= value <= MAX_VOLUME:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise _KeptOut(NON_FINITE, symbol, day)
+    if not 0 <= value <= MAX_VOLUME:  # on the value as sent: a negative decimal stays out
         raise _KeptOut(BAD_VOLUME, symbol, day)
-    return int(value)
+    if isinstance(value, int):
+        return value
+    shares = round_volume(value, rounding)
+    if shares is None or not 0 <= shares <= MAX_VOLUME:
+        raise _KeptOut(BAD_VOLUME, symbol, day)
+    return shares
 
 
 def _date(value: Any, symbol: str) -> date | None:

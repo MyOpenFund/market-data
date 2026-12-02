@@ -134,7 +134,13 @@ from open_data_store.sources import (
 )
 from open_data_store.writer.batch import write_batch
 
-from market_data.adapters.base import FETCH_KINDS, WHOLE_MARKET_SYMBOL, Adapter, FetchResult
+from market_data.adapters.base import (
+    FETCH_KINDS,
+    VOLUME_ROUNDINGS,
+    WHOLE_MARKET_SYMBOL,
+    Adapter,
+    FetchResult,
+)
 from market_data.archive import MemoryArchive, RawArchive
 from market_data.build import ROW_STATUSES, build_actions, build_fetch_log, build_prices
 from market_data.index_calendar import DEFAULT_HORIZON_YEARS, RULES, calendar_table
@@ -244,6 +250,9 @@ class StepResult:
     kind: str | None = None  # a fetch's kind (pieces are keyed by step, source and kind)
     # step-level reasons outside the summary's vocabulary (a fetch that recorded nothing)
     extra_reasons: tuple[str, ...] = ()
+    # settings that shape the rows (a build's ``volume_rounding``): on the line and the record, so
+    # a rebuild under another setting can be told apart (it conflicts with published rows)
+    parameters: Mapping[str, str] = field(default_factory=dict)
 
     @property
     def reasons(self) -> tuple[str, ...]:
@@ -262,6 +271,7 @@ class StepResult:
         if self.source:
             parts.append(f"source={self.source}")
         parts += [f"{k}={v}" for k, v in self.counts.items()]
+        parts += [f"{k}={v}" for k, v in self.parameters.items()]
         if self.summary.error:
             parts.append(f"error={self.summary.error}")
         if self.reasons:
@@ -308,6 +318,7 @@ def save_piece(reports: Path | str, result: StepResult) -> Path:
         "step": result.step,
         "source": result.source,
         "kind": result.kind,
+        "parameters": dict(result.parameters),
         "summary": result.summary.to_dict(),
     }
     tmp = path.with_suffix(".tmp")
@@ -1114,7 +1125,10 @@ def build(
     if vendor is not None and quality is not None:
         flagged = pc.equal(quality["check"], "vendor_divergence")
         counts["vendor_divergence"] = int(pc.sum(pc.cast(flagged, pa.int64())).as_py() or 0)
-    return StepResult("build", summary, write, code, counts)
+    rounding = getattr(adapter, "volume_rounding", None)  # a third-party adapter may have none
+    # only a known rule goes on the label-free line (a third-party value is not trusted)
+    parameters = {"volume_rounding": rounding} if rounding in VOLUME_ROUNDINGS else {}
+    return StepResult("build", summary, write, code, counts, parameters=parameters)
 
 
 def vendor_adjusted(

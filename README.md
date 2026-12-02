@@ -79,6 +79,7 @@ source only. Errors are `ApiError` subclasses (`MissingKeyError`, `UnknownInstru
 | `MOF_MARKET_REPORTS` | CLI | Private directory for run records and reports (default for `--reports`). Required by every `--write` and by `report`. Must not be inside a git checkout. |
 | `MOF_MARKET_TOKEN_SALT` | `load-history` | Secret salt (at least 16 bytes) for the opaque tokens of a history file. Keep it on the store host. |
 | `MOF_MARKET_MANUAL_MAPPING` | `map` | Optional path to a reviewed CSV (`source_code`, `source_symbol`, `instrument_id` or `composite_figi`, `valid_date`, `valid_to`, `link_reason`) that overrides the automatic mapping for the series it names. Private. |
+| `MOF_MARKET_VOLUME_ROUNDING` | Massive and Tiingo adapters | How a decimal (fractional-share) volume becomes the store's whole-share `volume`: `nearest` (default, ties to even), `floor`, or `reject` (the row is kept out as `bad_volume`, the behaviour before 0.1.2). The raw archive keeps the exact value. Pick it once per store: a rebuild under another rule conflicts with published rows. |
 | `MOF_MARKET_STATE_DIR` | Tiingo adapter | Where the provider quota state is kept across runs (`off` disables it). Default: the user cache directory + `myopenfund/market-data`. |
 | `OPEN_DATA_STORE_DATA_ROOT` | CLI, `prices(profile="server")` | The store's data root; batches are dropped in its `landing/` (default for `--landing`). |
 | `OPEN_DATA_STORE_CATALOG` | CLI, `prices(profile="server")` | The store's catalogue (published identifiers, coverage reads). |

@@ -613,7 +613,7 @@ def test_context_manager_closes_the_client():
         ({"close": 0.0}, NON_POSITIVE_CLOSE),
         ({"close": -1.0}, NON_POSITIVE_CLOSE),
         ({"volume": -1}, BAD_VOLUME),
-        ({"volume": 1.5}, BAD_VOLUME),
+        ({"volume": -0.4}, BAD_VOLUME),
         ({"volume": 2**63}, BAD_VOLUME),
         ({"volume": "1"}, BAD_VOLUME),
         ({"open": "x"}, MISSING_FIELD),
@@ -1093,3 +1093,39 @@ def test_simultaneous_requests_stay_two_in_the_state(tmp_path):
     assert again.requests == [1000.0, 1000.0]
     again.refresh(1000.0, "2026-12")  # re-reading never double counts
     assert again.requests == [1000.0, 1000.0]
+
+
+# --- decimal volumes: the same rule as Massive --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("volume", "rounding", "expected"),
+    [(100.6, "nearest", 101), (2.5, "nearest", 2), (100.9, "floor", 100), (100.0, "reject", 100)],
+)
+def test_decimal_volume_is_rounded_by_the_rule(volume, rounding, expected):
+    report = make(volume_rounding=rounding).parse_report(result([row("2026-11-20", volume=volume)]))
+    assert report.table["volume"].to_pylist() == [expected]
+    assert nonzero(report) == {}
+
+
+def test_reject_rule_and_out_of_range_decimals():
+    report = make(volume_rounding="reject").parse_report(result([row("2026-11-20", volume=1.5)]))
+    assert nonzero(report) == {BAD_VOLUME: (("AAA", DAY),)}
+    for volume in (-0.4, 1e30):
+        report = make().parse_report(result([row("2026-11-20", volume=volume)]))
+        assert nonzero(report) == {BAD_VOLUME: (("AAA", DAY),)}
+
+
+def test_volume_rounding_from_env():
+    adapter = tiingo_module.TiingoAdapter
+    assert adapter.from_env({}, state_dir=None).volume_rounding == "nearest"
+    env = {"MOF_MARKET_VOLUME_ROUNDING": "floor"}
+    assert adapter.from_env(env, state_dir=None).volume_rounding == "floor"
+    with pytest.raises(ValueError, match="volume_rounding"):
+        adapter.from_env({"MOF_MARKET_VOLUME_ROUNDING": "ceil"}, state_dir=None)
+
+
+def test_volume_rounding_argument_wins_over_env():
+    env = {"MOF_MARKET_VOLUME_ROUNDING": "floor"}
+    adapter = tiingo_module.TiingoAdapter.from_env(env, state_dir=None, volume_rounding="reject")
+    assert adapter.volume_rounding == "reject"

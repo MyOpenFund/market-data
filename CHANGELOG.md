@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.1.2 (2026-12-02)
+
+Decimal volumes.
+
+- **Massive and Tiingo:** a decimal (fractional-share) volume is no longer a `bad_volume`.
+  Massive now sends one on nearly every liquid ticker, so 0.1.1 kept out 80-94 % of a grouped
+  day.
+- **New setting `volume_rounding`** (adapter argument, or `MOF_MARKET_VOLUME_ROUNDING`):
+  - `nearest` (default): nearest whole share, ties to even;
+  - `floor`;
+  - `reject`: the 0.1.1 behaviour.
+- **Range check first:** the range is checked on the value as sent, before rounding, so a
+  negative decimal stays out. The raw archive keeps the exact value.
+
+- **On record:** a build's line and its run record (`summary.json`, `parameters`) name the rule,
+  and the live API (`prices`, `none` profile) follows the same variable.
+- **History files stay strict:** a decimal volume there still keeps the row out. A fraction in an
+  export more likely means a damaged file.
+- **Duplicates:** the rule applies before duplicate bars are compared. Two bars of one key that
+  differ only in the decimals of their volume can become one row (`duplicate_row`) instead of a
+  conflict.
+
+Upgrading: no contract change, no re-fetch. A Massive archive fetched under 0.1.1 builds its
+missing rows on the next `build`. Choose the rule once per store: rebuilding published sessions
+under another rule conflicts with the published rows. Sessions that 0.1.1 kept out now publish with their session close as
+`known_at`. That is not look-ahead (the data was fetched then), but an as-of backtest run before
+the upgrade will not match one run after it.
+
 ## 0.1.1 (2026-12-01)
 
 Instrument lookup (MyOpenFund chantier 4).
