@@ -1123,3 +1123,9 @@ def test_volume_rounding_from_env():
     assert adapter.from_env(env, state_dir=None).volume_rounding == "floor"
     with pytest.raises(ValueError, match="volume_rounding"):
         adapter.from_env({"MOF_MARKET_VOLUME_ROUNDING": "ceil"}, state_dir=None)
+
+
+def test_volume_rounding_argument_wins_over_env():
+    env = {"MOF_MARKET_VOLUME_ROUNDING": "floor"}
+    adapter = tiingo_module.TiingoAdapter.from_env(env, state_dir=None, volume_rounding="reject")
+    assert adapter.volume_rounding == "reject"

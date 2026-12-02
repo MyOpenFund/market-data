@@ -1253,3 +1253,65 @@ def test_volume_rounding_from_env_and_refused_values():
         MassiveAdapter.from_env({"MOF_MARKET_VOLUME_ROUNDING": "ceil"})
     with pytest.raises(ValueError, match="volume_rounding"):
         make(volume_rounding="up")
+
+
+@pytest.mark.parametrize("rounding", ["nearest", "floor", "reject"])
+def test_negative_zero_volume_is_zero(rounding):
+    body = fixture("grouped_daily.json")
+    body["results"][1]["v"] = -0.0
+    report = make(volume_rounding=rounding).parse_report(result("prices", body, frm=DAY, to=DAY))
+    assert report.table["volume"].to_pylist() == [120000, 0]
+
+
+# --- review of 0.1.2: decimal volumes end to end, the rule on record ----------------------------
+
+
+def _decimal_archive():
+    from market_data.archive import MemoryArchive
+
+    day = date(2025, 6, 2)  # a session
+    raw = json.dumps(
+        {"adjusted": False, "results": [{"T": "AAA", "c": 10.0, "v": 1500.5},
+                                        {"T": "BBB", "c": 20.0, "v": 7.6}]}
+    ).encode()  # fmt: skip
+    memory = MemoryArchive()
+    memory.put(FetchResult("massive", "*", "prices", day, day, NOW, "ok", raw, "application/json"))
+    return memory
+
+
+def test_build_publishes_rounded_decimal_volumes_and_records_the_rule(tmp_path):
+    from market_data import pipeline
+
+    def build(adapter):
+        return pipeline.build(
+            adapter, archive=_decimal_archive(), symbols=None, run_id="b", started_at=NOW,
+            write=False,
+        )  # fmt: skip
+
+    first = build(make())
+    prices = pipeline.build_prices(_decimal_archive(), make(), None).table
+    pairs = zip(prices["source_symbol"].to_pylist(), prices["volume"].to_pylist(), strict=True)
+    assert sorted(pairs) == [
+        ("AAA", 1500),
+        ("BBB", 8),
+    ]
+    assert first.parameters == {"volume_rounding": "nearest"}
+    assert "volume_rounding=nearest" in first.line()
+    saved = json.loads(pipeline.save_piece(tmp_path, first).read_text())
+    assert saved["parameters"] == {"volume_rounding": "nearest"}
+    # the same rule rebuilds the same rows; another rule names itself on the run
+    again = pipeline.build_prices(_decimal_archive(), make(), None).table
+    assert again.equals(prices)
+    assert build(make(volume_rounding="floor")).parameters == {"volume_rounding": "floor"}
+
+
+def test_live_adapter_follows_the_volume_rule(monkeypatch):
+    from market_data import api
+
+    monkeypatch.setenv("MOF_MARKET_VOLUME_ROUNDING", "floor")
+    for source in ("massive", "tiingo"):
+        adapter = api._live_adapter(source, "k")
+        try:
+            assert adapter.volume_rounding == "floor"
+        finally:
+            adapter.close()
