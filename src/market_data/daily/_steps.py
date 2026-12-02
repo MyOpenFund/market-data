@@ -507,20 +507,18 @@ def session_index(day: date, mic: str = DEFAULT_MIC) -> int:
     return _sessions(mic, _INDEX_EPOCH, day).num_rows
 
 
-def needing_extension(identifiers: pa.Table, code: str, fetched: Sequence[date]) -> set[str]:
-    """The daily source's mapped tickers whose published windows leave one of ``fetched`` (the
-    sessions fetched this run) uncovered: an OpenFIGI answer is what extends them."""
-    rows = mapping_rows(identifiers, code).to_pylist()
-    windows: dict[str, list[tuple[date, date | None]]] = {}
-    for r in rows:
-        windows.setdefault(r["id_value"].partition(":")[2], []).append(
-            (r["valid_date"], r["valid_to"])
-        )
-    return {
-        ticker
-        for ticker, spans in windows.items()
-        if any(not any(a <= d and (b is None or d < b) for a, b in spans) for d in fetched)
-    }
+def priced_in(spans: Sequence[pa.Table], code: str, fetched: Sequence[date]) -> set[str]:
+    """The daily source's symbols priced on or after the first session fetched this run (their
+    span's ``last_date``): the series still alive tonight."""
+    if not fetched:
+        return set()
+    first = min(fetched)
+    out: set[str] = set()
+    for table in spans:
+        for r in table.select(["source_code", "source_symbol", "last_date"]).to_pylist():
+            if r["source_code"] == code and r["last_date"] is not None and r["last_date"] >= first:
+                out.add(r["source_symbol"])
+    return out
 
 
 def _rotate(items: list[int], step: int) -> list[int]:
@@ -531,21 +529,21 @@ def _rotate(items: list[int], step: int) -> list[int]:
 
 
 class CappedFigi:
-    """An OpenFIGI client asking at most ``max_jobs`` jobs a run (spec §6.2.6), in this order:
+    """An OpenFIGI client asking at most ``max_jobs`` jobs a run (spec §6.2.6).
 
-    1. the plain tickers of the verdict's current members that have no daily-source mapping
-       (a member's gap is what the night must close first);
-    2. the mapped tickers whose published window does not cover the sessions fetched this run
-       (``needing_extension``: a present-time answer is what extends them);
-    3. every other ticker.
+    - Group 1, the plain tickers of the verdict's current members that have no daily-source
+      mapping, gets at most ``max(1, max_jobs // 2)`` slots a night, rotated by ``night`` times
+      those slots (a member OpenFIGI keeps refusing holds no slot for good).
+    - Every remaining slot goes to ONE pool: the mapped tickers priced in a session fetched this
+      run (``priced``; a mapped series whose span ended is never asked) and every other
+      unmapped ticker, rotated by ``night`` times the pool's slots.
+    - Slots the pool leaves unused go back to the rest of group 1.
 
-    Tickers are compared by ``spelling`` (a class share stays in its group whatever its
-    punctuation). Inside each group the jobs are rotated by ``night`` (the run's session
-    ordinal, ``session_index``) times the slots that group gets this run, so consecutive nights
-    ask consecutive slices: a group of N jobs given s slots is covered in about N / s nights,
-    never starved behind the same leading jobs. A later group only gets the slots the earlier
-    ones leave. Jobs not sent read as "no identifier found" (``NOT_ASKED``): the series stays
-    unresolved this night, as without OpenFIGI. ``asked`` counts the jobs sent."""
+    ``night`` is the run's session ordinal (``session_index``): consecutive nights ask
+    consecutive slices, so with stable groups a pool of N jobs given s slots is covered in
+    ceil(N / s) nights. Tickers are compared by ``spelling``. Jobs not sent read as "no
+    identifier found" (``NOT_ASKED``): the series stays unresolved this night, as without
+    OpenFIGI. ``asked`` counts the jobs sent."""
 
     NOT_ASKED = {"warning": "not asked this run (per-run cap)"}
 
@@ -555,29 +553,36 @@ class CappedFigi:
         max_jobs: int,
         *,
         members_unmapped: set[str],
-        needing: set[str],
+        mapped: set[str],
+        priced: set[str],
         night: int,
     ) -> None:
         self._client, self._max, self._night = client, max_jobs, night
         self._first = {spelling(t) for t in members_unmapped}
-        self._needing = {spelling(t) for t in needing}
+        self._mapped = {spelling(t) for t in mapped}
+        self._priced = {spelling(t) for t in priced}
         self.asked = 0
 
     def order(self, jobs: Sequence[Mapping[str, Any]]) -> list[int]:
-        """Job positions in asking order (see the class docstring)."""
-        groups: tuple[list[int], list[int], list[int]] = ([], [], [])
+        """The positions of the jobs this call sends, in sending order (at most the slots
+        left: ``max_jobs - asked``)."""
+        members: list[int] = []
+        pool: list[int] = []
         for i, job in enumerate(jobs):
             ticker = spelling(str(job.get("idValue", "")))
-            groups[0 if ticker in self._first else 1 if ticker in self._needing else 2].append(i)
+            if ticker in self._first:
+                members.append(i)
+            elif ticker not in self._mapped or ticker in self._priced:
+                pool.append(i)
         slots = max(0, self._max - self.asked)
-        out: list[int] = []
-        for group in groups:
-            out += _rotate(group, self._night * slots)
-            slots = max(0, slots - len(group))
-        return out
+        share = min(len(members), max(1, self._max // 2), slots)
+        members = _rotate(members, self._night * share)
+        pool_slots = slots - share
+        chosen = members[:share] + _rotate(pool, self._night * pool_slots)[:pool_slots]
+        return chosen + members[share : share + slots - len(chosen)]
 
     def map(self, jobs: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-        chosen = self.order(jobs)[: max(0, self._max - self.asked)]
+        chosen = self.order(jobs)
         answers = self._client.map([jobs[i] for i in chosen]) if chosen else []
         self.asked += len(chosen)
         out: list[dict[str, Any]] = [dict(self.NOT_ASKED) for _ in jobs]

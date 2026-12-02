@@ -576,27 +576,40 @@ def test_failing_clock_is_an_error_report(daily_world):
 # --- fix round 2: OpenFIGI through the run, manual mapping through the deps -----------------------
 
 
-def test_openfigi_through_the_run_never_starves(daily_world, fake_figi):
+def test_openfigi_member_share_and_one_rotated_pool(daily_world, fake_figi):
+    import math
+
     w = daily_world
-    extra = [f"X{i:02d}" for i in range(1, 7)]
-    w.massive.extra = extra  # priced, in no tickers list: only OpenFIGI maps them
-    w.massive.no_figi = {"DDD"}  # a member listed without its composite FIGI
-    w.catch_up(w.cal.due[-6], figi=fake_figi(refuse={"DDD"}))  # X01..X06 mapped, DDD not
+    mapped = [f"X{i:02d}" for i in range(1, 7)]
+    w.massive.extra = list(mapped)  # priced, in no tickers list: only OpenFIGI maps them
+    w.massive.no_figi = {"CCC", "DDD"}  # members listed without their composite FIGI
+    refused = {"CCC", "DDD"}  # refused every night: the groups stay stable
+    w.catch_up(w.cal.due[-8], figi=fake_figi(refuse=refused))
     ids = w.read("instrument_identifiers")
-    mapped = {v for v in ids["id_value"].to_pylist() if v.startswith("massive:X")}
-    assert mapped == {f"massive:{t}" for t in extra}
-    asked: list[str] = []
-    for night in w.cal.due[-5:-2]:
-        client = fake_figi(refuse={"DDD"})  # DDD stays unmapped: the groups stay stable
+    assert {v for v in ids["id_value"].to_pylist() if v.startswith("massive:X")} == {
+        f"massive:{t}" for t in mapped
+    }
+    nights = w.cal.due[-7:-1]
+    w.massive.absent = {"X06": nights[0]}  # a mapped series whose span ends: never asked
+    unmapped = ["Y07", "Y08", "Y09", "Y10"]  # new non-member tickers, unmapped
+    w.massive.extra = [*mapped, *unmapped]
+    pool = [*mapped[:5], *unmapped]  # 9 jobs; cap 3: 1 member slot, 2 pool slots
+    needed = math.ceil(len(pool) / 2) + 1
+    assert len(nights) >= needed
+    members_asked, pool_asked = [], []
+    for night in nights[:needed]:
+        client = fake_figi(refuse=refused)
         deps = w.deps(openfigi=lambda c=client: c)
         result = w.run(deps=deps, openfigi_max_jobs=3, publication_delay=w.cal.delay_until(night))
         assert result.outcome != "error", result.line
         sent = [t for call in client.sent for t in call]
         assert len(sent) == 3 and _report(w)["calls"]["openfigi_jobs"] == 3
-        assert sent[0] == "DDD"  # the member's unmapped ticker comes first, every night
-        asked += sent[1:]
-    # 6 mapped tickers needing extension, 2 slots a night: three nights ask each once
-    assert sorted(asked) == extra
+        assert sent[0] in refused and set(sent[1:]) <= set(pool)  # one member slot only
+        members_asked.append(sent[0])
+        pool_asked += sent[1:]
+        assert "X06" not in sent
+    assert set(pool_asked) == set(pool)  # every pool job asked at least once
+    assert set(members_asked) == refused  # a refused member does not hold the slot for good
 
 
 def test_manual_mapping_through_the_deps(daily_world):

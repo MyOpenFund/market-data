@@ -17,7 +17,8 @@
    older than ``symbols_max_age_days`` (or a list has none).
 5. Map (daily-source observations and spans only, the published identifiers as ``existing``,
    the reviewed manual mapping when ``DailyDeps.manual_mapping`` is set, OpenFIGI capped at
-   ``openfigi_max_jobs`` jobs in ``CappedFigi``'s order), only when this run fetched something.
+   ``openfigi_max_jobs`` jobs: a bounded share for members' unmapped tickers, then one rotated
+   pool, ``CappedFigi``), only when this run fetched something.
    Then dump (once a run, before its first publish) and publish.
 6. Build the daily source over the fetched sessions only (``max_batch_rows`` split); publish.
 7. Verdict, first pass; the fallback source for the unexplained gaps (``plan_tiingo``, a
@@ -491,7 +492,8 @@ class _Night:
                 client,
                 self.config.openfigi_max_jobs,
                 members_unmapped={t for t in members if _steps.spelling(t) not in spelled},
-                needing=_steps.needing_extension(view.identifiers, code, fetched),
+                mapped=mapped,
+                priced=_steps.priced_in(spans, code, fetched),
                 night=_steps.session_index(max(fetched) if fetched else today),
             )
         try:

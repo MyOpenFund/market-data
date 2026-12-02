@@ -19,53 +19,69 @@ def jobs(*tickers: str) -> list[dict]:
     return [us_ticker_job(t) for t in tickers]
 
 
-def capped(client, cap, *, first=(), needing=(), night=0) -> CappedFigi:
-    return CappedFigi(client, cap, members_unmapped=set(first), needing=set(needing), night=night)
+def capped(client, cap, *, first=(), mapped=(), priced=(), night=0) -> CappedFigi:
+    return CappedFigi(
+        client,
+        cap,
+        members_unmapped=set(first),
+        mapped=set(mapped),
+        priced=set(priced),
+        night=night,
+    )
 
 
 def names(figi: CappedFigi, asked: list[dict]) -> list[str]:
     return [asked[i]["idValue"] for i in figi.order(asked)]
 
 
-def test_order_members_then_needing_then_rest():
-    figi = capped(FakeFigi(), 10, first={"M2", "M1"}, needing={"K1"}, night=0)
-    asked = jobs("R1", "K1", "R2", "M1", "R3", "M2")
-    assert names(figi, asked) == ["M1", "M2", "K1", "R1", "R2", "R3"]
+def test_member_share_then_one_pool():
+    # cap 4: members get max(1, 4 // 2) = 2 slots, the pool the other 2
+    figi = capped(FakeFigi(), 4, first={"M1", "M2", "M3"}, mapped={"K1"}, priced={"K1"})
+    asked = jobs("R1", "K1", "M1", "M2", "M3")
+    assert names(figi, asked) == ["M1", "M2", "R1", "K1"]
+
+
+def test_mapped_series_whose_span_ended_is_never_asked():
+    figi = capped(FakeFigi(), 10, mapped={"K1", "K2"}, priced={"K1"})
+    assert names(figi, jobs("K1", "K2", "R1")) == ["K1", "R1"]
+
+
+def test_unused_pool_slots_go_back_to_members():
+    figi = capped(FakeFigi(), 4, first={"M1", "M2", "M3"})
+    assert names(figi, jobs("M1", "M2", "M3", "R1")) == ["M1", "M2", "R1", "M3"]
 
 
 def test_spellings_compare_equal():
     assert spelling("brk.b") == spelling("BRK/B") == spelling("BRK-B") == "BRK-B"
-    figi = capped(FakeFigi(), 10, first={"BRK.B"}, needing={"BF/B"})
-    assert names(figi, jobs("X", "BF-B", "BRK-B")) == ["BRK-B", "BF-B", "X"]
+    figi = capped(FakeFigi(), 10, first={"BRK.B"}, mapped={"BF/B"}, priced={"bf.b"})
+    assert names(figi, jobs("BF-B", "BRK-B")) == ["BRK-B", "BF-B"]
 
 
-def test_rotation_steps_by_the_group_s_slots():
-    tickers = jobs(*(f"K{i}" for i in range(6)))
+def test_pool_rotation_covers_in_ceil_n_over_s_nights():
+    pool = [f"P{i}" for i in range(7)]
     seen = []
-    for night in range(3):  # 6 jobs, 2 slots: three nights cover them all, no repeat
-        figi = capped(FakeFigi(), 2, needing={f"K{i}" for i in range(6)}, night=night)
-        seen += names(figi, tickers)[:2]
-    assert sorted(seen) == [f"K{i}" for i in range(6)]
+    for night in range(4):  # 7 jobs, 2 slots: ceil(7 / 2) = 4 nights
+        seen += names(capped(FakeFigi(), 2, night=night), jobs(*pool))
+    assert set(seen) == set(pool)
 
 
-def test_rest_rotates_with_the_slots_left():
-    tickers = jobs("M1", "R1", "R2", "R3", "R4")
-    seen = []
-    for night in range(2):  # 3 slots, 1 for the member, 2 for the rest: 2 nights cover it
-        figi = capped(FakeFigi(), 3, first={"M1"}, night=night)
-        order = names(figi, tickers)[:3]
-        assert order[0] == "M1"
-        seen += order[1:]
-    assert sorted(seen) == ["R1", "R2", "R3", "R4"]
+def test_member_share_rotates():
+    # cap 3: one member slot a night; three members are each asked within three nights
+    tickers = jobs("M1", "M2", "M3", "R1", "R2")
+    firsts = {
+        names(capped(FakeFigi(), 3, first={"M1", "M2", "M3"}, night=n), tickers)[0]
+        for n in range(3)
+    }
+    assert firsts == {"M1", "M2", "M3"}
 
 
 def test_cap_and_not_asked_answers_aligned():
     client = FakeFigi()
-    figi = capped(client, 2, first={"M1"}, needing={"K1"})
+    figi = capped(client, 2, first={"M1"}, mapped={"K1"}, priced={"K1"})
     answers = figi.map(jobs("R1", "K1", "M1"))
-    assert client.sent == [["M1", "K1"]]
-    assert answers[0] == CappedFigi.NOT_ASKED
-    assert answers[1]["data"][0]["compositeFIGI"] == "F-K1"
+    assert client.sent == [["M1", "R1"]]
+    assert answers[1] == CappedFigi.NOT_ASKED
+    assert answers[0]["data"][0]["compositeFIGI"] == "F-R1"
     assert answers[2]["data"][0]["compositeFIGI"] == "F-M1"
     assert figi.asked == 2
 
@@ -75,9 +91,9 @@ def test_asked_accounting_across_calls():
     figi = capped(client, 3)
     figi.map(jobs("A", "B"))
     answers = figi.map(jobs("C", "D"))
-    assert figi.asked == 3 and len(client.sent[-1]) == 1
-    assert sum(a == CappedFigi.NOT_ASKED for a in answers) == 1
-    assert figi.map(jobs("E")) == [CappedFigi.NOT_ASKED] and len(client.sent) == 2
+    assert client.sent == [["A", "B"], ["C"]] and figi.asked == 3
+    assert answers[1] == CappedFigi.NOT_ASKED
+    assert figi.map(jobs("E")) == [CappedFigi.NOT_ASKED] and client.sent == [["A", "B"], ["C"]]
 
 
 def test_zero_cap_sends_nothing():
