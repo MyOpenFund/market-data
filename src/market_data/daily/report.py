@@ -1,0 +1,146 @@
+"""The daily run report: a validated, complete JSON and a short Markdown summary.
+
+The report lands on the private reports directory but is still kept free of private tokens: any
+string (key or value, at any depth) shaped like a private-symbol token refuses the write. Errors
+name the offending key, never its value.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import tempfile
+from collections.abc import Mapping
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+from market_data.tokens import TOKEN_PREFIX
+
+__all__ = ["write_daily_report"]
+
+MD_MAX_GAPS = 50
+_PRIVATE = re.compile(rf"^{re.escape(TOKEN_PREFIX)}[0-9a-f]{{8,}}$")
+_OUTCOMES = ("ok", "degraded", "error")
+_GAP_KEYS = ("instrument_id", "session", "cls", "ticker")
+
+
+def _is_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _iso(v: Any) -> bool:
+    if not isinstance(v, str):
+        return False
+    try:
+        return date.fromisoformat(v).isoformat() == v
+    except ValueError:
+        return False
+
+
+def _str_list(v: Any) -> bool:
+    return isinstance(v, list) and all(isinstance(x, str) for x in v)
+
+
+def _int_map(v: Any) -> bool:
+    return isinstance(v, dict) and all(isinstance(k, str) and _is_int(n) for k, n in v.items())
+
+
+def _gap(g: Any) -> bool:
+    return (
+        isinstance(g, dict)
+        and set(g) == set(_GAP_KEYS)
+        and isinstance(g["instrument_id"], str)
+        and _iso(g["session"])
+        and isinstance(g["cls"], str)
+        and (g["ticker"] is None or isinstance(g["ticker"], str))
+    )
+
+
+_CHECKS: dict[str, Any] = {
+    "outcome": lambda v: v in _OUTCOMES,
+    "reasons": _str_list,
+    "sessions_done": lambda v: isinstance(v, list) and all(_iso(x) for x in v),
+    "calls": _int_map,
+    "compositions": lambda v: (
+        isinstance(v, dict) and all(isinstance(k, str) and _iso(d) for k, d in v.items())
+    ),
+    "counts": _int_map,
+    "gaps": lambda v: isinstance(v, list) and all(_gap(g) for g in v),
+    "to_recheck": _is_int,
+    "foreign_pending": _is_int,
+    "publish": _int_map,
+    "ntfy": lambda v: isinstance(v, str) and (v in ("sent", "off") or v.startswith("failed:")),
+    "error": lambda v: v is None or isinstance(v, str),
+}
+
+
+def _has_token(v: Any) -> bool:
+    if isinstance(v, str):
+        return bool(_PRIVATE.match(v))
+    if isinstance(v, Mapping):
+        return any(_has_token(k) or _has_token(x) for k, x in v.items())
+    if isinstance(v, (list, tuple)):
+        return any(_has_token(x) for x in v)
+    return False
+
+
+def _validate(data: Mapping[str, Any]) -> None:
+    for key in data:
+        if key not in _CHECKS:
+            raise ValueError(
+                f"report: unknown key {key!r}" if isinstance(key, str) else "report: unknown key"
+            )
+    for key, check in _CHECKS.items():
+        if key not in data:
+            raise ValueError(f"report: missing key {key!r}")
+        if not check(data[key]):
+            raise ValueError(f"report: invalid value for key {key!r}")
+        if _has_token(data[key]):
+            raise ValueError(f"report: private token in key {key!r}")
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _markdown(run_id: str, d: Mapping[str, Any]) -> str:
+    lines = [f"# Daily run {run_id}", "", f"- Outcome: **{d['outcome']}**"]
+    lines.append(f"- Reasons: {', '.join(d['reasons']) or 'none'}")
+    lines.append(f"- Sessions: {', '.join(d['sessions_done']) or 'none'}")
+    lines.append(f"- To recheck: {d['to_recheck']}; foreign pending: {d['foreign_pending']}")
+    lines.append(f"- ntfy: {d['ntfy']}")
+    if d["error"]:
+        lines.append(f"- Error: {d['error']}")
+    lines += ["", "| Class | Cells |", "| --- | ---: |"]
+    lines += [f"| {c} | {n} |" for c, n in d["counts"].items()]
+    gaps = d["gaps"]
+    if gaps:
+        lines += ["", "## Gaps", "", "| Session | Class | Ticker |", "| --- | --- | --- |"]
+        lines += [
+            f"| {g['session']} | {g['cls']} | {g['ticker'] or ''} |" for g in gaps[:MD_MAX_GAPS]
+        ]
+        if len(gaps) > MD_MAX_GAPS:
+            lines += ["", f"and {len(gaps) - MD_MAX_GAPS} more (see the JSON report)"]
+    return "\n".join(lines) + "\n"
+
+
+def write_daily_report(reports: Path, run_id: str, data: Mapping[str, Any]) -> tuple[Path, Path]:
+    """Validate ``data`` then write ``daily-<run_id>-report.json`` and ``.md`` (atomic)."""
+    _validate(data)
+    reports.mkdir(parents=True, exist_ok=True)
+    js = reports / f"daily-{run_id}-report.json"
+    md = reports / f"daily-{run_id}-report.md"
+    _write_atomic(js, json.dumps(dict(data), indent=2, sort_keys=True) + "\n")
+    _write_atomic(md, _markdown(run_id, data))
+    return js, md
