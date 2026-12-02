@@ -4,6 +4,8 @@ Two archived proofs, both reused night after night (a proved delisted member is 
 
 - ``massive_delistings``: the daily source's inactive tickers list (the newest archived fetch of
   that list only, told apart by the adapter's ``symbols_list`` tag), ticker -> delisting date.
+- ``massive_active_figis``: the composite FIGIs of the newest archived active tickers list: an
+  instrument still listed under another ticker (a rename) is alive, never explained as delisted.
 - ``tiingo_absent``: per symbol of the fallback source, the latest session for which an archived
   per-symbol prices answer was ``not_found`` or ``empty``.
 
@@ -18,7 +20,7 @@ from typing import TYPE_CHECKING
 
 import pyarrow.compute as pc
 
-from market_data.adapters.base import WHOLE_MARKET_SYMBOL
+from market_data.adapters.base import WHOLE_MARKET_SYMBOL, FetchResult
 
 if TYPE_CHECKING:
     from market_data.adapters.massive import MassiveAdapter
@@ -27,6 +29,7 @@ if TYPE_CHECKING:
 # The inactive list's tag as ``symbols_list`` returns it (the request parameters the adapter's
 # whole-market symbols fetch keeps under ``SYMBOLS_LIST_KEY``, as canonical JSON).
 INACTIVE_LIST = json.dumps({"market": "stocks", "active": "false"}, sort_keys=True)
+ACTIVE_LIST = json.dumps({"market": "stocks", "active": "true"}, sort_keys=True)
 _ABSENCE_STATUSES = ("not_found", "empty")
 _PROOF_STATUSES = ("ok", "empty")
 
@@ -36,16 +39,22 @@ def _tiingo_symbol(ticker: str) -> str:
     return ticker.replace(".", "-").replace("/", "-")
 
 
+def _newest_list(archive: RawArchive, adapter: MassiveAdapter, tag: str) -> FetchResult | None:
+    """The newest archived whole-market symbols fetch of one list (walked newest-first)."""
+    fetches = list(archive.history(adapter.source_code, WHOLE_MARKET_SYMBOL, "symbols"))
+    for result in reversed(fetches):
+        if result.status in _PROOF_STATUSES and adapter.symbols_list(result) == tag:
+            return result
+    return None
+
+
 def massive_delistings(archive: RawArchive, adapter: MassiveAdapter) -> dict[str, date]:
     """Ticker -> delisting date (``valid_to`` - 1 day), from the newest archived inactive list.
 
     Only the newest fetch of the inactive list counts (an older one is superseded, an active-list
     or untagged fetch is never read). Rows without ``valid_to`` are ignored; a ticker listed more
     than once (a reused ticker) keeps its latest delisting date. No such fetch: ``{}``."""
-    newest = None
-    for result in archive.history(adapter.source_code, WHOLE_MARKET_SYMBOL, "symbols"):
-        if result.status in _PROOF_STATUSES and adapter.symbols_list(result) == INACTIVE_LIST:
-            newest = result
+    newest = _newest_list(archive, adapter, INACTIVE_LIST)
     if newest is None:
         return {}
     table = adapter.parse(newest)
@@ -58,6 +67,16 @@ def massive_delistings(archive: RawArchive, adapter: MassiveAdapter) -> dict[str
         if symbol not in out or delisted > out[symbol]:
             out[symbol] = delisted
     return out
+
+
+def massive_active_figis(archive: RawArchive, adapter: MassiveAdapter) -> set[str]:
+    """Composite FIGIs of the newest archived active tickers list (none archived: empty)."""
+    newest = _newest_list(archive, adapter, ACTIVE_LIST)
+    if newest is None:
+        return set()
+    table = adapter.parse(newest)
+    figis = table.filter(pc.equal(table["id_scheme"], "composite_figi"))["id_value"]
+    return set(figis.to_pylist())
 
 
 def tiingo_absent(archive: RawArchive, tiingo_code: str) -> dict[str, date]:

@@ -8,7 +8,12 @@ from datetime import UTC, date, datetime
 from market_data.adapters.base import FetchResult
 from market_data.adapters.massive import SYMBOLS_LIST_KEY, MassiveAdapter
 from market_data.archive import MemoryArchive, RawArchive
-from market_data.daily.evidence import _tiingo_symbol, massive_delistings, tiingo_absent
+from market_data.daily.evidence import (
+    _tiingo_symbol,
+    massive_active_figis,
+    massive_delistings,
+    tiingo_absent,
+)
 
 LISTS_CODE = "fake_lists"
 EOD_CODE = "fake_eod"
@@ -94,6 +99,33 @@ def test_delistings_on_disk_archive(tmp_path):
     archive = RawArchive(tmp_path)
     archive.put(_symbols([{"ticker": "AAA", "delisted_utc": "2026-11-20"}], active="false", at=2))
     assert massive_delistings(archive, _adapter()) == {"AAA": date(2026, 11, 20)}
+
+
+def test_active_figis_from_newest_active_list_only():
+    archive = MemoryArchive()
+    archive.put(
+        _symbols([{"ticker": "OLD", "composite_figi": "BBG000000OL1"}], active="true", at=1)
+    )
+    archive.put(
+        _symbols(
+            [
+                {
+                    "ticker": "NEW",
+                    "composite_figi": "BBG000000NW1",
+                    "share_class_figi": "BBG000000NW2",
+                },
+                {"ticker": "NOFIGI"},
+            ],
+            active="true",
+            at=3,
+        )
+    )
+    archive.put(
+        _symbols([{"ticker": "GONE", "composite_figi": "BBG000000GN1"}], active="false", at=5)
+    )
+    archive.put(_symbols([], active="true", at=6, status="error"))
+    assert massive_active_figis(archive, _adapter()) == {"BBG000000NW1"}
+    assert massive_active_figis(MemoryArchive(), _adapter()) == set()
 
 
 def test_tiingo_absent_latest_not_found_or_empty():

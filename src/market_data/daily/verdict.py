@@ -8,8 +8,9 @@ when it belongs to several indices) gets exactly one class, the first that appli
    for that session yet (the run task decides whether its grace is exceeded).
 3. ``explained_exception``: a row of the reviewed exceptions file covers it.
 4. ``explained_provider``: the cell's ticker is in the daily source's inactive list with a
-   delisting date on or before the session, and the fallback source answered ``not_found`` or
-   empty for it up to the session or later (both proofs, never one alone).
+   delisting date on or before the session, the fallback source answered ``not_found`` or
+   empty for it up to the session or later, and the instrument's composite FIGI is not in the
+   daily source's active list (a rename with a stale ticker is alive, not delisted).
 5. ``unmapped``: no source-symbol mapping of the daily source covers the session (a rename or a
    new listing). Unexplained.
 6. ``missing``: anything else. Unexplained.
@@ -41,6 +42,8 @@ CELL_CLASSES = (
     "session_not_published",
 )
 UNEXPLAINED = ("unmapped", "missing")
+EXPLAINED = ("ok", "explained_provider", "explained_exception", "session_not_published")
+UNCLASSIFIED = "unclassified"  # reason for a cell with a null class (never produced here)
 ISSUES = ("jump_without_action", "junction_gap")
 GUARDS = ("composition_stale", "no_members")
 
@@ -91,6 +94,11 @@ def _hits(
     return joined.filter(pa.array(covered, type=pa.bool_()))
 
 
+def _usable_close(close: pa.ChunkedArray) -> pa.ChunkedArray:
+    """A close a cell or a move can rest on: present, finite and > 0 (null -> False)."""
+    return pc.fill_null(pc.and_(pc.is_finite(close), pc.greater(close, 0)), False)
+
+
 def _mask(n: int, rows: pa.Table) -> np.ndarray:
     out = np.zeros(n, dtype=bool)
     out[rows["_i"].to_numpy()] = True
@@ -98,6 +106,8 @@ def _mask(n: int, rows: pa.Table) -> np.ndarray:
 
 
 def _member_cells(members: pa.Table, sessions: Sequence[date]) -> pa.Table:
+    if members["valid_from"].null_count:
+        raise ValueError("members: valid_from must not be null")
     days = np.array(sorted({(d - _EPOCH).days for d in sessions}), dtype=np.int64)
     a = _days(members["valid_from"], fill=_OPEN)
     b = _days(members["valid_to"], fill=_OPEN)
@@ -131,6 +141,7 @@ def _provider_proved(
     ticker: pa.Array,
     delistings: Mapping[str, date],
     tiingo_absent: Mapping[str, date],
+    alive: np.ndarray,
 ) -> np.ndarray:
     # Lookup over the distinct tickers of the cells (a few hundred), then a vectorised take.
     names, delisted, proved = [], [], []
@@ -142,11 +153,12 @@ def _provider_proved(
             proved.append((proof - _EPOCH).days)
     if not names:
         return np.zeros(cells.num_rows, dtype=bool)
+    # ``alive``: the instrument's composite FIGI is still in the active list
     pos = pc.index_in(ticker, value_set=pa.array(names, type=pa.string()))
     found = np.asarray(pc.is_valid(pos).to_numpy(zero_copy_only=False), dtype=bool)
     k = np.asarray(pc.fill_null(pos, 0).to_numpy(zero_copy_only=False), dtype=np.int64)
     s = _days(cells["session"])
-    return found & (np.array(delisted)[k] <= s) & (np.array(proved)[k] >= s)
+    return found & ~alive & (np.array(delisted)[k] <= s) & (np.array(proved)[k] >= s)
 
 
 def classify_cells(
@@ -155,6 +167,8 @@ def classify_cells(
     prices: pa.Table,
     massive_mapped: pa.Table,
     member_tickers: pa.Table,
+    member_figis: pa.Table,
+    active_figis: set[str],
     delistings: Mapping[str, date],
     tiingo_absent: Mapping[str, date],
     exceptions: pa.Table,
@@ -167,13 +181,21 @@ def classify_cells(
     - ``members``: ``instrument_id`` (string), ``valid_from`` (date32), ``valid_to`` (date32,
       null = open): half-open membership intervals of the checked indices (as
       ``membership_intervals`` gives them; duplicates across indices allowed, one cell each).
+      A null ``valid_from`` is a ``ValueError``.
     - ``prices``: resolved prices under the explicit precedence (``resolve_prices`` output:
-      ``instrument_id``, ``session_date``, ``close``, ...). A non-null close makes a cell ``ok``.
+      ``instrument_id``, ``session_date``, ``close``, ...). A finite close > 0 makes a cell ``ok``
+      (null, NaN, infinite, zero or negative: not ``ok``).
     - ``massive_mapped``: ``instrument_identifiers`` rows (contract schema); a cell is mapped when
       a row with ``source_code == massive_code`` and ``id_scheme == "source_symbol"`` covers the
       session (``valid_date <= s < valid_to``, null = open).
     - ``member_tickers``: ``instrument_id``, ``ticker`` (string), ``valid_date``, ``valid_to``:
       the plain ticker valid on a session (evidence lookup and report); none gives a null ticker.
+    - ``member_figis``: ``instrument_id``, ``composite_figi`` (string): the instruments' composite
+      FIGIs (several rows per instrument allowed; an instrument without one keeps the two-proof
+      rule).
+    - ``active_figis``: the composite FIGIs of the daily source's newest active list
+      (``evidence.massive_active_figis``); an instrument with one of them is never
+      ``explained_provider``.
     - ``delistings``: ticker -> delisting date (``evidence.massive_delistings``).
     - ``tiingo_absent``: fallback symbol -> latest proved-absent session
       (``evidence.tiingo_absent``); a ticker is looked up under its fallback spelling.
@@ -184,7 +206,7 @@ def classify_cells(
     """
     cells = _member_cells(members, sessions)
     n = cells.num_rows
-    priced = prices.filter(pc.is_valid(prices["close"])).select(["instrument_id", "session_date"])
+    priced = prices.filter(_usable_close(prices["close"])).select(["instrument_id", "session_date"])
     ok = _mask(
         n,
         cells.join(
@@ -210,7 +232,19 @@ def classify_cells(
     ticker = _cell_tickers(
         cells, member_tickers.select(["instrument_id", "ticker", "valid_date", "valid_to"])
     )
-    provider = _provider_proved(cells, ticker, delistings, tiingo_absent)
+    alive_ids = member_figis.filter(
+        pc.is_in(
+            member_figis["composite_figi"],
+            value_set=pa.array(sorted(active_figis), type=pa.string()),
+        )
+    )["instrument_id"]
+    alive = np.asarray(
+        pc.is_in(cells["instrument_id"], value_set=pc.unique(alive_ids)).to_numpy(
+            zero_copy_only=False
+        ),
+        dtype=bool,
+    )
+    provider = _provider_proved(cells, ticker, delistings, tiingo_absent, alive)
     links = massive_mapped.filter(
         pc.and_(
             pc.equal(massive_mapped["source_code"], massive_code),
@@ -249,25 +283,26 @@ def quality_issues(
     ``prices`` is ``resolve_prices`` output (``instrument_id``, ``session_date``, ``close``,
     ``source_code``), including the session before the first checked one so the first move is
     seen; ``actions`` is ``resolve_actions`` output (``instrument_id``, ``ex_date``,
-    ``action_type``, ``ratio_old``, ``ratio_new``). Over consecutive available sessions of a
-    member:
+    ``action_type``, ``ratio_old``, ``ratio_new``). Closes that are null, non-finite or not > 0
+    are ignored. Per member:
 
-    - ``jump_without_action``: ``|close_t / close_prev - 1| > jump_threshold`` and no action of
-      that instrument (any type) with ex-date t.
-    - ``junction_gap``: the prices switch from ``junction_sources[0]`` to ``junction_sources[1]``
-      and ``|first * F / last - 1| > junction_max_gap``, F the product of ``ratio_new /
-      ratio_old`` of the actions with both ratios and an ex-date in (last session, first].
+    - ``jump_without_action``: over consecutive available sessions, ``|close_t / close_prev - 1|
+      > jump_threshold`` and no action of that instrument (any type) with ex-date t.
+    - ``junction_gap``: ``last`` = the latest ``junction_sources[0]`` close, ``first`` = the
+      earliest ``junction_sources[1]`` close after it (whatever lies between), and
+      ``|first * F / last - 1| > junction_max_gap``, F the product of ``ratio_new / ratio_old``
+      of the actions with both ratios > 0 and an ex-date in (last session, first session]. The
+      issue is dated on the first session.
     """
     member_ids = pa.array(sorted(members), type=pa.string())
     p = prices.filter(
         pc.and_(
-            pc.is_in(prices["instrument_id"], value_set=member_ids), pc.is_valid(prices["close"])
+            pc.is_in(prices["instrument_id"], value_set=member_ids), _usable_close(prices["close"])
         )
     ).sort_by([("instrument_id", "ascending"), ("session_date", "ascending")])
     ids = np.asarray(p["instrument_id"].to_numpy(zero_copy_only=False), dtype=object)
     days = _days(p["session_date"])
     close = np.asarray(p["close"].to_numpy(zero_copy_only=False), dtype=np.float64)
-    src = np.asarray(p["source_code"].to_numpy(zero_copy_only=False), dtype=object)
     same = ids[1:] == ids[:-1]
     with np.errstate(divide="ignore", invalid="ignore"):
         move = close[1:] / close[:-1]
@@ -285,30 +320,7 @@ def quality_issues(
     ex = actions.select(["instrument_id", "ex_date"]).rename_columns(["instrument_id", "session"])
     jumps = jumps.join(ex, keys=["instrument_id", "session"], join_type="left anti")
 
-    # junction: last close of the first source, first close of the second
-    first_src, second_src = junction_sources
-    k = np.nonzero(same & (src[:-1] == first_src) & (src[1:] == second_src))[0]
-    switches = at(k + 1).append_column("_last", pa.array(days[k], type=pa.int64()))
-    switches = switches.append_column("_k", pa.array(np.arange(len(k)), type=pa.int64()))
-    log_factor = np.zeros(len(k))
-    splits = actions.filter(
-        pc.and_(pc.greater(actions["ratio_old"], 0), pc.greater(actions["ratio_new"], 0))
-    )
-    if len(k) and splits.num_rows:
-        joined = switches.join(
-            splits.select(["instrument_id", "ex_date", "ratio_old", "ratio_new"]),
-            keys="instrument_id",
-            join_type="inner",
-        )
-        e = _days(joined["ex_date"])
-        within = (joined["_last"].to_numpy() < e) & (e <= _days(joined["session"]))
-        joined = joined.filter(pa.array(within, type=pa.bool_()))
-        ratio = np.asarray(joined["ratio_new"].to_numpy(), dtype=np.float64) / np.asarray(
-            joined["ratio_old"].to_numpy(), dtype=np.float64
-        )
-        np.add.at(log_factor, joined["_k"].to_numpy(), np.log(ratio))
-    gap = np.abs(move[k] * np.exp(log_factor) - 1) > junction_max_gap
-    junctions = switches.filter(pa.array(gap, type=pa.bool_())).select(["instrument_id", "session"])
+    junctions = _junctions(p, actions, junction_max_gap, junction_sources)
 
     out = pa.concat_tables(
         [
@@ -325,6 +337,61 @@ def quality_issues(
     )
 
 
+def _junctions(
+    p: pa.Table, actions: pa.Table, junction_max_gap: float, junction_sources: tuple[str, str]
+) -> pa.Table:
+    """``(instrument_id, session)`` of the junctions beyond the gap (see ``quality_issues``)."""
+    first_src, second_src = junction_sources
+    rows = p.select(["instrument_id", "session_date", "close", "source_code"])
+    old = rows.filter(pc.equal(rows["source_code"], first_src))
+    last = old.group_by("instrument_id").aggregate([("session_date", "max")])
+    last = last.rename_columns(["instrument_id", "_last"])
+    new = rows.filter(pc.equal(rows["source_code"], second_src)).join(
+        last, keys="instrument_id", join_type="inner"
+    )
+    new = new.filter(pc.greater(new["session_date"], new["_last"]))
+    first = new.group_by(["instrument_id", "_last"]).aggregate([("session_date", "min")])
+    first = first.rename_columns(["instrument_id", "_last", "session"])
+    if first.num_rows == 0:
+        return first.select(["instrument_id", "session"])
+    # the two closes
+    old_close = old.select(["instrument_id", "session_date", "close"]).rename_columns(
+        ["instrument_id", "_last", "_last_close"]
+    )
+    new_close = rows.filter(pc.equal(rows["source_code"], second_src))
+    new_close = new_close.select(["instrument_id", "session_date", "close"]).rename_columns(
+        ["instrument_id", "session", "_first_close"]
+    )
+    pairs = first.join(old_close, keys=["instrument_id", "_last"], join_type="inner")
+    pairs = pairs.join(new_close, keys=["instrument_id", "session"], join_type="inner")
+    pairs = pairs.append_column("_k", pa.array(np.arange(pairs.num_rows), type=pa.int64()))
+    log_factor = np.zeros(pairs.num_rows)
+    splits = actions.filter(
+        pc.fill_null(
+            pc.and_(pc.greater(actions["ratio_old"], 0), pc.greater(actions["ratio_new"], 0)),
+            False,
+        )
+    )
+    if splits.num_rows:
+        joined = pairs.select(["_k", "instrument_id", "_last", "session"]).join(
+            splits.select(["instrument_id", "ex_date", "ratio_old", "ratio_new"]),
+            keys="instrument_id",
+            join_type="inner",
+        )
+        e = _days(joined["ex_date"])
+        within = (_days(joined["_last"]) < e) & (e <= _days(joined["session"]))
+        joined = joined.filter(pa.array(within, type=pa.bool_()))
+        ratio = np.asarray(joined["ratio_new"].to_numpy(), dtype=np.float64) / np.asarray(
+            joined["ratio_old"].to_numpy(), dtype=np.float64
+        )
+        np.add.at(log_factor, joined["_k"].to_numpy(), np.log(ratio))
+    move = np.asarray(pairs["_first_close"].to_numpy(), dtype=np.float64) / np.asarray(
+        pairs["_last_close"].to_numpy(), dtype=np.float64
+    )
+    gap = np.abs(move * np.exp(log_factor) - 1) > junction_max_gap
+    return pairs.filter(pa.array(gap, type=pa.bool_())).select(["instrument_id", "session"])
+
+
 def guards(
     snapshots: pa.Table,
     indices: Sequence[str],
@@ -336,14 +403,16 @@ def guards(
 
     ``composition_stale``: for an index of ``indices``, the newest ``index_snapshots`` row (any
     source) is more than ``max_age_days`` days before ``today``, or there is none.
-    ``no_members``: some (index, session) of ``member_counts`` has 0 members."""
+    ``no_members``: some (index, session) of ``member_counts`` has 0 members, or an index of
+    ``indices`` has no entry in ``member_counts`` at all."""
     fired = set()
     for index in indices:
         dates = snapshots.filter(pc.equal(snapshots["index_code"], index))["valid_date"]
         newest = pc.max(dates).as_py()
         if newest is None or (today - newest).days > max_age_days:
             fired.add("composition_stale")
-    if any(count == 0 for count in member_counts.values()):
+    counted = {index for index, _ in member_counts}
+    if any(count == 0 for count in member_counts.values()) or set(indices) - counted:
         fired.add("no_members")
     return sorted(fired)
 
@@ -364,15 +433,23 @@ def decide(
     to_recheck: int,
     grace_exceeded: bool,
 ) -> Verdict:
-    """The binary outcome: ``ok`` iff no ``unmapped``/``missing`` cell, no issue, no guard and
-    the publication grace not exceeded; else ``degraded`` with the reasons (the unexplained
-    classes present, ``session_not_published`` when the grace is exceeded, the guards, the
-    issue kinds)."""
-    counted = pc.value_counts(cells["cls"]).to_pylist() if cells.num_rows else []
+    """The binary outcome, fail-closed: ``ok`` iff there is at least one cell, every cell's class
+    is in ``EXPLAINED``, no issue, no guard and the publication grace not exceeded; else
+    ``degraded`` with the reasons (the unexplained classes present, ``unclassified`` for a null
+    class, ``no_members`` for zero cells, ``session_not_published`` when the grace is exceeded,
+    the guards, the issue kinds). A non-null class outside ``CELL_CLASSES`` is a ``ValueError``
+    (a bug upstream, never a silent pass)."""
     counts = {c: 0 for c in CELL_CLASSES}
-    for row in counted:
+    nulls = cells["cls"].null_count
+    for row in pc.value_counts(cells["cls"].drop_null()).to_pylist():
+        if row["values"] not in counts:
+            raise ValueError("cells: unknown class (not in CELL_CLASSES)")
         counts[row["values"]] = row["counts"]
-    reasons = {c for c in UNEXPLAINED if counts[c]}
+    reasons = {c for c in CELL_CLASSES if c not in EXPLAINED and counts[c]}
+    if nulls:
+        reasons.add(UNCLASSIFIED)
+    if cells.num_rows == 0:
+        reasons.add("no_members")
     if grace_exceeded:
         reasons.add("session_not_published")
     reasons.update(guards)
@@ -381,6 +458,6 @@ def decide(
         outcome="degraded" if reasons else "ok",
         reasons=tuple(sorted(reasons)),
         counts=counts,
-        gaps=cells.filter(pc.not_equal(cells["cls"], "ok")),
+        gaps=cells.filter(pc.fill_null(pc.not_equal(cells["cls"], "ok"), True)),
         to_recheck=to_recheck,
     )

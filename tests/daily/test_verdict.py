@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, timedelta
 
 import pyarrow as pa
+import pytest
 from open_data_store.contracts.standard.market import INDEX_SNAPSHOTS, INSTRUMENT_IDENTIFIERS
 from open_data_store.market.returns import RESOLVED_ACTIONS_SCHEMA, RESOLVED_PRICES_SCHEMA
 
@@ -100,6 +101,13 @@ def tickers(*rows: tuple[str, str, date, date | None]) -> pa.Table:
     )
 
 
+def figis(*rows: tuple[str, str]) -> pa.Table:
+    return pa.Table.from_pylist(
+        [{"instrument_id": i, "composite_figi": f} for i, f in rows],
+        schema=pa.schema([("instrument_id", pa.string()), ("composite_figi", pa.string())]),
+    )
+
+
 def exceptions(*rows: tuple[str, date, date]) -> pa.Table:
     schema = pa.schema(
         [
@@ -156,6 +164,8 @@ def classify(**kw) -> pa.Table:
         "prices": prices(),
         "massive_mapped": mapped((A, D1, None)),
         "member_tickers": tickers((A, "AAA", D1, None)),
+        "member_figis": figis(),
+        "active_figis": set(),
         "delistings": {},
         "tiingo_absent": {},
         "exceptions": exceptions(),
@@ -297,6 +307,43 @@ def test_delisted_with_tiingo_proof_explained():
     }
 
 
+def test_stale_ticker_alive_figi_is_not_provider():
+    # the ticker table is stale (OLD), OLD is in the inactive list and absent from the fallback,
+    # but the instrument's FIGI is still in the active list: a rename, never a delisting
+    stale = {
+        "member_tickers": tickers((A, "OLD", D1 - timedelta(days=30), None)),
+        "delistings": {"OLD": D1 - timedelta(days=1)},
+        "tiingo_absent": {"OLD": D1},
+        "member_figis": figis((A, "BBG000000AA1")),
+    }
+    alive = {"BBG000000AA1", "BBG000000ZZ9"}
+    unmapped = classify(**stale, active_figis=alive, massive_mapped=mapped())
+    assert classes(unmapped) == {(A, D1): "unmapped"}
+    assert classes(classify(**stale, active_figis=alive)) == {(A, D1): "missing"}
+    gone = classify(**stale, active_figis={"BBG000000ZZ9"})
+    assert classes(gone) == {(A, D1): "explained_provider"}
+
+
+def test_instrument_without_figi_keeps_two_proof_rule():
+    cells = classify(
+        delistings={"AAA": D1},
+        tiingo_absent={"AAA": D1},
+        member_figis=figis((B, "BBG000000AA1")),
+        active_figis={"BBG000000AA1"},
+    )
+    assert classes(cells) == {(A, D1): "explained_provider"}
+
+
+def test_unusable_close_is_not_ok():
+    for bad in (float("nan"), 0.0, -1.0, float("inf")):
+        assert classes(classify(prices=prices((A, D1, bad)))) == {(A, D1): "missing"}
+
+
+def test_null_valid_from_raises():
+    with pytest.raises(ValueError, match="valid_from"):
+        classify(members=members((A, None, None)))
+
+
 def test_delisted_without_tiingo_proof_missing():
     cells = classify(delistings={"AAA": D1})
     assert classes(cells) == {(A, D1): "missing"}
@@ -384,6 +431,20 @@ def test_junction_split_outside_window_not_applied():
     assert quality(p, actions((A, D1, "split", 1.0, 2.0)), {A}).num_rows == 0
 
 
+def test_junction_across_other_source_between():
+    p = prices((A, D1, 100.0, EXPORT), (A, D2, 100.0, "fake_other"), (A, D3, 140.0, LIVE))
+    issues = quality(p, actions(), {A})
+    assert issues.to_pylist() == [{"instrument_id": A, "session": D3, "issue": "junction_gap"}]
+    # split-adjusted across the gap: a 2:1 split on D2 (in (last, first]) explains 100 -> 50
+    p = prices((A, D1, 100.0, EXPORT), (A, D2, 50.0, "fake_other"), (A, D3, 50.0, LIVE))
+    assert quality(p, actions((A, D2, "split", 1.0, 2.0)), {A}).num_rows == 0
+
+
+def test_quality_ignores_unusable_closes():
+    p = prices((A, D1, 10.0), (A, D2, float("nan")), (A, D3, 10.5), (B, D1, 0.0), (B, D2, 10.0))
+    assert quality(p, actions(), {A, B}).num_rows == 0
+
+
 def test_junction_within_gap_and_reverse_switch_ignored():
     p = prices((A, D1, 100.0, EXPORT), (A, D2, 110.0, LIVE), (A, D3, 109.0, EXPORT))
     assert quality(p, actions(), {A}).num_rows == 0
@@ -421,11 +482,13 @@ def test_composition_stale_guard_at_36_days():
     fresh = snapshots(("IDX1", TODAY - timedelta(days=60)), ("IDX1", TODAY - timedelta(days=35)))
     assert guards(fresh, ["IDX1"], TODAY, 35, {("IDX1", D1): 3}) == []
     stale = snapshots(("IDX1", TODAY - timedelta(days=36)), ("IDX2", TODAY))
-    assert guards(stale, ["IDX1", "IDX2"], TODAY, 35, {}) == ["composition_stale"]
+    counts = {("IDX1", D1): 3, ("IDX2", D1): 3}
+    assert guards(stale, ["IDX1", "IDX2"], TODAY, 35, counts) == ["composition_stale"]
 
 
 def test_composition_absent_is_stale():
-    assert guards(snapshots(("IDX1", TODAY)), ["IDX1", "IDX2"], TODAY, 35, {}) == [
+    counts = {("IDX1", D1): 3, ("IDX2", D1): 3}
+    assert guards(snapshots(("IDX1", TODAY)), ["IDX1", "IDX2"], TODAY, 35, counts) == [
         "composition_stale"
     ]
 
@@ -434,6 +497,9 @@ def test_zero_members_guard():
     snaps = snapshots(("IDX1", TODAY))
     counts = {("IDX1", D1): 500, ("IDX1", D2): 0}
     assert guards(snaps, ["IDX1"], TODAY, 35, counts) == ["no_members"]
+    # an index with no entry at all counts as zero members
+    both = snapshots(("IDX1", TODAY), ("IDX2", TODAY))
+    assert guards(both, ["IDX1", "IDX2"], TODAY, 35, {("IDX1", D1): 500}) == ["no_members"]
     assert guards(snapshots(), ["IDX1"], TODAY, 35, counts) == ["composition_stale", "no_members"]
 
 
@@ -504,6 +570,27 @@ def test_decide_reasons_sorted_unique():
         "session_not_published",
         "unmapped",
     )
+
+
+def test_decide_null_class_degrades_and_is_a_gap():
+    cells = cells_of("ok", "ok").set_column(2, "cls", pa.array(["ok", None], type=pa.string()))
+    v = decide(cells, NO_ISSUES, [], 0, False)
+    assert (v.outcome, v.reasons) == ("degraded", ("unclassified",))
+    assert v.gaps.to_pylist() == [
+        {"instrument_id": "mof:test-0001", "session": D1, "cls": None, "ticker": None}
+    ]
+
+
+def test_decide_unknown_class_raises():
+    for weird in ("weird", "Missing"):
+        with pytest.raises(ValueError, match="unknown class"):
+            decide(cells_of("ok", weird), NO_ISSUES, [], 0, False)
+
+
+def test_decide_zero_cells_degrades():
+    v = decide(cells_of(), NO_ISSUES, [], 0, False)
+    assert (v.outcome, v.reasons) == ("degraded", ("no_members",))
+    assert v.counts == {c: 0 for c in CELL_CLASSES}
 
 
 def test_decide_guard_alone_degrades():
