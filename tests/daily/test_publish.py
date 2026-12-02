@@ -19,6 +19,7 @@ from market_data.daily.publish import (
     MARKET_CONTRACTS,
     MARKET_TABLES,
     DumpError,
+    FingerprintCheck,
     PublishError,
     dump_catalog,
     fingerprint_mismatches,
@@ -74,8 +75,8 @@ def test_dump_postgres_password_in_env_only(tmp_path):
     assert out.read_bytes() == b"dump"
     assert seen["env"] == {"PGPASSWORD": "s3cret-pw"}
     assert not any("s3cret-pw" in a for a in seen["argv"])
-    assert seen["argv"][:2] == ["pg_dump", "-Fc"]
-    assert ["-h", "db.example", "-U", "u", "-d", "lake_catalog"] == seen["argv"][2:8]
+    assert seen["argv"][:3] == ["pg_dump", "-Fc", "-w"]
+    assert ["-h", "db.example", "-U", "u", "-d", "lake_catalog"] == seen["argv"][3:9]
     assert not list((tmp_path / "bk").glob("*.part"))
 
 
@@ -160,22 +161,100 @@ def test_foreign_batches_left(cfg):
 
 def test_fingerprint_all_approved(cfg):
     with Store(cfg) as store:
-        assert fingerprint_mismatches(store) == []
+        assert fingerprint_mismatches(store) == FingerprintCheck([], [])
 
 
-def test_fingerprint_mismatch_detected(cfg, monkeypatch):
+def test_fingerprint_differs_detected(cfg, monkeypatch):
     changed = dataclasses.replace(pub.PRICES, licence="other terms")
     monkeypatch.setattr(
         pub, "MARKET_CONTRACTS", (changed, *[c for c in MARKET_CONTRACTS if c is not pub.PRICES])
     )
     with Store(cfg) as store:
-        assert fingerprint_mismatches(store) == [pub.PRICES.table_name]
+        assert fingerprint_mismatches(store) == FingerprintCheck([], [pub.PRICES.table_name])
 
 
 def test_fingerprint_not_approved_listed(tmp_path):
     cfg = StoreConfig(data_root=tmp_path / "s", catalog=str(tmp_path / "m.ducklake"))
     approve_contract(cfg, pub.PRICES, "test")
     with Store(cfg) as store:
-        assert fingerprint_mismatches(store) == [
-            c.table_name for c in MARKET_CONTRACTS if c is not pub.PRICES
-        ]
+        assert fingerprint_mismatches(store) == FingerprintCheck(
+            [c.table_name for c in MARKET_CONTRACTS if c is not pub.PRICES], []
+        )
+
+
+def test_quarantine_raises_with_counts(cfg):
+    bad = cfg.landing / "prices_v1" / "batch-bad"
+    bad.mkdir(parents=True)
+    (bad / "manifest.json").write_text("{}")
+    with pytest.raises(PublishError, match="1 quarantined") as e:
+        publish_market(cfg, retries=0, wait_s=0)
+    assert len(e.value.report.quarantined) == 1
+
+
+def test_valid_market_batch_published(cfg):
+    from open_data_store.sources import SourceInfo, sources_table
+    from open_data_store.writer.batch import write_batch
+
+    t0 = datetime(2026, 3, 1, 12, tzinfo=UTC)
+    table = sources_table([SourceInfo("synthetic_src", "synthetic terms")], known_at=t0)
+    write_batch(pub.SOURCES, table, landing_root=cfg.landing, run_id="r", producer="test", now=t0)
+    rep = publish_market(cfg, retries=0, wait_s=0)
+    assert rep.published
+
+
+def test_naive_now_rejected(cfg, tmp_path):
+    naive = datetime(2026, 12, 2, 6, 30)
+    with pytest.raises(ValueError):
+        dump_catalog(cfg, tmp_path / "bk", naive)
+    with pytest.raises(ValueError):
+        prune_dumps(tmp_path, 30, naive)
+
+
+def _pg(tmp_path, catalog):
+    return StoreConfig(data_root=tmp_path, catalog=catalog)
+
+
+def test_dump_quoted_password_with_spaces(tmp_path):
+    cfg = _pg(tmp_path, "postgres:dbname=d user=u password='p w x'")
+    seen = {}
+
+    def run(argv, env):
+        seen["argv"], seen["env"] = list(argv), dict(env)
+        Path(argv[argv.index("-f") + 1]).write_bytes(b"d")
+        return 0
+
+    dump_catalog(cfg, tmp_path / "bk", NOW, run=run)
+    assert seen["env"] == {"PGPASSWORD": "p w x"}
+    assert not any("p w x" in a for a in seen["argv"])
+    assert "-w" in seen["argv"]
+
+
+@pytest.mark.parametrize(
+    "catalog",
+    [
+        "postgres:host=h user=u password=s3cret",  # no dbname
+        "postgres:dbname=d password='s3cret user=u",  # unbalanced quote
+    ],
+)
+def test_dump_bad_catalogue_string(tmp_path, catalog):
+    called = []
+    with pytest.raises(DumpError) as e:
+        dump_catalog(_pg(tmp_path, catalog), tmp_path / "bk", NOW, run=lambda *a: called.append(a))
+    assert "s3cret" not in str(e.value) and e.value.__context__ is None
+    assert not called
+    assert list((tmp_path / "bk").iterdir()) == []
+
+
+def test_dump_runner_raising_hides_secret(tmp_path):
+    cfg = _pg(tmp_path, "postgres:dbname=d user=u password=s3cret")
+
+    def run(argv, env):
+        Path(argv[argv.index("-f") + 1]).write_bytes(b"half")
+        raise RuntimeError("boom password=s3cret")
+
+    with pytest.raises(DumpError) as e:
+        dump_catalog(cfg, tmp_path / "bk", NOW, run=run)
+    assert "s3cret" not in str(e.value)
+    assert "RuntimeError" in str(e.value)
+    assert e.value.__context__ is None
+    assert list((tmp_path / "bk").iterdir()) == []
