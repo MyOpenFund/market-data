@@ -513,7 +513,16 @@ pytest -q -W error
 Releases: the `release` workflow publishes to PyPI by trusted publishing (tag `vX.Y.Z`, or Run
 workflow with target `pypi` or `testpypi`) once the `pypi` environment's reviewer approves. Its
 guard (`scripts/check-no-direct-references.sh`) fails the build while `pyproject.toml` pins a
-dependency by git URL, and checks the built wheel's `Requires-Dist` again: the first release
-waits for open-data-store 0.2.0 on PyPI.
+dependency by git URL, and checks the built wheel's `Requires-Dist` again.
+The workflow then creates the tag `vX.Y.Z` and the GitHub Release with the repository secret
+`RELEASE_TOKEN`, a fine-grained personal access token with Contents and Workflows read/write on
+this repository: the workflow's own token may not create a tag once `main` changed a file under
+`.github/workflows/` (an automated GitHub Actions bump, for instance). Without the secret, or when it cannot read
+the repository, the run stops before publishing; there is no fallback to the workflow's token. A
+tag pushed with that token starts the workflow again; the release writes a mark in the tag
+annotation and that second run skips every job. The PyPI upload skips files already there: if
+PyPI got the package but the tag is missing, re-run the failed job or run the workflow again; if
+the tag exists but the Release is missing, re-run only the failed `github-release` job (a new run
+stops at the existing tag).
 
 MIT licensed.
