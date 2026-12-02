@@ -124,3 +124,27 @@ def test_check_precondition_and_fingerprints(daily_world, monkeypatch):
     monkeypatch.setenv("MASSIVE_API_KEY", SECRET)
     problems = check(w.config(), w.deps())
     assert any("catch-up" in p for p in problems)
+
+
+def test_check_guards_the_adapter_and_notes_differs(wired, monkeypatch, capsys):
+    from market_data.daily import _steps
+    from market_data.daily.publish import FingerprintCheck
+
+    w = wired
+    w.catch_up(w.cal.due[-2])
+    monkeypatch.setenv("TIINGO_API_KEY", SECRET)
+    monkeypatch.setenv("MASSIVE_API_KEY", SECRET)
+
+    def broken():
+        raise OSError("synthetic /private/path")
+
+    notes: list[str] = []
+    problems = check(w.config(), w.deps(massive=broken), notes=notes)
+    assert problems == ["daily-source adapter: unavailable (OSError)"]
+    monkeypatch.setattr(
+        _steps, "fingerprint_mismatches", lambda store: FingerprintCheck(differs=["prices_v1"])
+    )
+    capsys.readouterr()
+    assert main(["daily", "--check"]) == EXIT_OK  # information only
+    out = capsys.readouterr().out
+    assert "note: contract fingerprints differ" in out and "prices_v1" in out

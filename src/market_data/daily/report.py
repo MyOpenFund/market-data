@@ -18,7 +18,7 @@ from typing import Any
 
 from market_data.daily.tokenguard import contains_token
 
-__all__ = ["write_daily_report"]
+__all__ = ["validate_daily_report", "write_daily_report"]
 
 MD_MAX_GAPS = 50
 _RUN_ID = re.compile(r"[0-9A-Za-z_.-]+")
@@ -113,6 +113,11 @@ def _validate(data: Mapping[str, Any]) -> None:
             raise ValueError(f"report: invalid value for key {key!r}")
         if _has_token(data[key]):
             raise ValueError(f"report: private token in key {key!r}")
+
+
+def validate_daily_report(data: Mapping[str, Any]) -> None:
+    """Raise ``ValueError`` (naming a key, never a value) unless ``data`` is a valid report."""
+    _validate(data)
 
 
 def _write_atomic(path: Path, text: str) -> None:

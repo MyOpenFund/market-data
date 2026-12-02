@@ -146,7 +146,10 @@ def dump_catalog(
     except Exception as exc:  # noqa: BLE001 — report the type only: messages may hold secrets
         failure = f"dump failed: {type(exc).__name__}"
     if failure is not None:
-        part.unlink(missing_ok=True)
+        try:
+            part.unlink(missing_ok=True)
+        except OSError:  # backups is no directory: there is no .part to remove
+            pass
         raise DumpError(failure)
     return dest
 

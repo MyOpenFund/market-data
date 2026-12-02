@@ -8,23 +8,37 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
 import pyarrow.compute as pc
 from open_data_store.config import StoreConfig
+from open_data_store.contracts.base import Contract
+from open_data_store.contracts.standard.market import (
+    CORPORATE_ACTIONS,
+    INDEX_SNAPSHOTS,
+    INSTRUMENT_IDENTIFIERS,
+    PRICES,
+)
 from open_data_store.market.asof import sessions as _sessions
 from open_data_store.market.membership import membership_intervals
 from open_data_store.market.returns import resolve_actions, resolve_prices
-from open_data_store.market.store import MarketInputs, load_market_inputs
 from open_data_store.reader import Store
+from open_data_store.reader.api import UnknownDataset
 from open_data_store.sources import SourceInfo, published_sources
 
+from market_data.adapters.base import WHOLE_MARKET_SYMBOL
 from market_data.archive import RawArchive
 from market_data.daily.config import DailyConfig
-from market_data.daily.evidence import massive_active_figis, massive_delistings, tiingo_absent
+from market_data.daily.evidence import (
+    ACTIVE_LIST,
+    INACTIVE_LIST,
+    massive_active_figis,
+    massive_delistings,
+    tiingo_absent,
+)
 from market_data.daily.exceptions import to_recheck
 from market_data.daily.publish import MARKET_TABLES, FingerprintCheck, fingerprint_mismatches
 from market_data.daily.verdict import Verdict, classify_cells, decide, guards, quality_issues
@@ -41,27 +55,83 @@ class PreconditionError(RuntimeError):
 # --- the store ----------------------------------------------------------------------------------
 
 
+_PUBLISHER_COLUMNS = ("entity_id", "batch_id")
+
+
+@dataclass(frozen=True)
+class Inputs:
+    """The store rows one phase of the run reads: prices and actions of the read window only,
+    the snapshots of the checked indices, the identifiers (latest). Contract schemas."""
+
+    prices: pa.Table
+    actions: pa.Table
+    snapshots: pa.Table
+    identifiers: pa.Table
+
+
 @dataclass(frozen=True)
 class StoreView:
     """What one read of the store gives the run (the store is closed again right after)."""
 
     published: dict[str, SourceInfo]
-    inputs: MarketInputs
+    inputs: Inputs
     fingerprints: FingerprintCheck
+    window: tuple[date, date]
 
     @property
     def identifiers(self) -> pa.Table:
         return self.inputs.identifiers
 
 
-def read_store(cfg: StoreConfig, as_of: datetime) -> StoreView:
-    """One read of the store as known at ``as_of`` (identifiers latest), then closed: a file
-    catalogue admits one process at a time, and the publisher runs between two reads."""
+def read_window(config: DailyConfig, as_of: datetime, mic: str = DEFAULT_MIC) -> tuple[date, date]:
+    """The dates every price and action read of the run covers: from the session
+    ``max_catchup_sessions + gap_retry_sessions + 2`` sessions back to today. Every session the
+    run can check (to do, retried, and the one before them for the first move) lies inside;
+    no priced session inside means more than the catch-up bound to do."""
+    today = as_of.astimezone(UTC).date()
+    count = config.max_catchup_sessions + config.gap_retry_sessions + 2
+    return sessions_before(today + timedelta(days=1), count, floor=None, mic=mic)[0], today
+
+
+def _read(store: Store, contract: Contract, as_of: datetime, filters: dict | None) -> pa.Table:
+    """``contract``'s rows as known at ``as_of`` (``filters`` inside the as-of window when on
+    natural-key columns), in its schema; not published: empty."""
+    try:
+        published = store.is_published(contract.table_name)
+    except UnknownDataset:
+        published = False
+    if not published:
+        return contract.schema.empty_table()
+    table = store.read_asof(contract.table_name, as_of, filters=filters)
+    table = table.drop_columns([c for c in _PUBLISHER_COLUMNS if c in table.column_names])
+    return table.select(contract.schema.names).cast(contract.schema)
+
+
+def read_store(
+    cfg: StoreConfig,
+    as_of: datetime,
+    window: tuple[date, date],
+    indices: Sequence[str],
+) -> StoreView:
+    """One read of the store, then closed (a file catalogue admits one process at a time, and the
+    publisher runs between two reads): prices and actions dated in ``window`` only, the
+    snapshots of ``indices``, the identifiers latest (as ``load_market_inputs`` reads them)."""
+    lo, hi = window
+    days = [lo + timedelta(days=i) for i in range((hi - lo).days + 1)]
     with Store.open(cfg) as store:
+        inputs = Inputs(
+            prices=_read(store, PRICES, as_of, {"valid_date": days}),
+            actions=_read(store, CORPORATE_ACTIONS, as_of, {"valid_date": days}),
+            snapshots=_read(
+                store, INDEX_SNAPSHOTS, as_of, {"index_code": list(indices)} if indices else None
+            ),
+            identifiers=_read(store, INSTRUMENT_IDENTIFIERS, datetime.now(UTC), None),
+        )
         return StoreView(
             published=published_sources(store),
-            inputs=load_market_inputs(store, as_of=as_of),
+            inputs=inputs,
             fingerprints=fingerprint_mismatches(store),
+            window=window,
         )
 
 
@@ -145,6 +215,18 @@ def next_session(day: date, mic: str = DEFAULT_MIC) -> date:
     return days.to_pylist()[0]
 
 
+def due_sessions(lo: date, as_of: datetime, delay: timedelta, mic: str = DEFAULT_MIC) -> list[date]:
+    """Sessions of ``mic`` from ``lo`` whose close plus ``delay`` is not after ``as_of``."""
+    cal = _sessions(mic, lo, as_of.astimezone(UTC).date())
+    return [
+        d
+        for d, close in zip(
+            cal["session_date"].to_pylist(), cal["close_utc"].to_pylist(), strict=True
+        )
+        if close + delay <= as_of
+    ]
+
+
 # --- members ------------------------------------------------------------------------------------
 
 
@@ -213,6 +295,23 @@ def label_rows(identifiers: pa.Table, scheme: str, column: str) -> pa.Table:
     )
 
 
+def member_tickers(view: StoreView, member_table: pa.Table, today: date) -> set[str]:
+    """The plain tickers valid ``today`` of the instruments that are members ``today``."""
+    current = {
+        r["instrument_id"]
+        for r in member_table.to_pylist()
+        if r["valid_from"] <= today and (r["valid_to"] is None or today < r["valid_to"])
+    }
+    labels = label_rows(view.identifiers, "ticker", "ticker").to_pylist()
+    return {
+        r["ticker"]
+        for r in labels
+        if r["instrument_id"] in current
+        and r["valid_date"] <= today
+        and (r["valid_to"] is None or today < r["valid_to"])
+    }
+
+
 # --- the verdict --------------------------------------------------------------------------------
 
 
@@ -232,6 +331,23 @@ class Context:
 
 
 @dataclass(frozen=True)
+class Evidence:
+    """The archived provider proofs (read once, refreshed only after a fetch that adds some)."""
+
+    active_figis: set[str] | None
+    delistings: dict[str, date]
+    absent: dict[str, date]
+
+
+def read_evidence(ctx: Context) -> Evidence:
+    return Evidence(
+        massive_active_figis(ctx.archive, ctx.daily),
+        massive_delistings(ctx.archive, ctx.daily),
+        tiingo_absent(ctx.archive, ctx.fallback_code),
+    )
+
+
+@dataclass(frozen=True)
 class Evaluation:
     verdict: Verdict
     compositions: dict[str, str]
@@ -244,10 +360,19 @@ def _between(table: pa.Table, column: str, lo: date, hi: date) -> pa.Table:
 
 
 def evaluate(
-    view: StoreView, ctx: Context, member_table: pa.Table, checked: Sequence[date]
+    view: StoreView,
+    ctx: Context,
+    member_table: pa.Table,
+    checked: Sequence[date],
+    evidence: Evidence,
 ) -> Evaluation:
     """The verdict (spec §6.3) over ``checked`` sessions, the inputs limited to those sessions
-    (plus the one before, for the first move) and the members."""
+    (plus the one before, for the first move) and the members.
+
+    The publication grace (spec §6.2.3) is exceeded when a session still holds
+    ``session_not_published`` cells while at least ``publication_grace_sessions`` LATER sessions
+    are due (close + ``publication_delay`` not after ``as_of``), published or not: a feed that
+    answers empty for every session degrades, it never reads as a quiet pass."""
     config, inputs, code = ctx.config, view.inputs, ctx.daily.source_code
     days = sorted(set(checked))
     published = priced_sessions(inputs.prices, [code])
@@ -287,9 +412,9 @@ def evaluate(
         massive_mapped=inputs.identifiers,
         member_tickers=label_rows(inputs.identifiers, "ticker", "ticker"),
         member_figis=label_rows(inputs.identifiers, "composite_figi", "composite_figi"),
-        active_figis=massive_active_figis(ctx.archive, ctx.daily),
-        delistings=massive_delistings(ctx.archive, ctx.daily),
-        tiingo_absent=tiingo_absent(ctx.archive, ctx.fallback_code),
+        active_figis=evidence.active_figis,
+        delistings=evidence.delistings,
+        tiingo_absent=evidence.absent,
         exceptions=ctx.exceptions,
         sessions=days,
         published_sessions=published,
@@ -309,16 +434,19 @@ def evaluate(
         fired = guards(
             inputs.snapshots,
             config.verdict_indices,
-            ctx.as_of.date(),
+            ctx.as_of.astimezone(UTC).date(),
             config.max_snapshot_age_days,
             member_counts(member_table, days),
         )
     not_published = cells.filter(pc.equal(cells["cls"], "session_not_published"))
     waiting = set(not_published["session"].to_pylist())
-    exceeded = any(
-        sum(1 for p in published if p > s) >= config.publication_grace_sessions for s in waiting
-    )
-    recheck = to_recheck(ctx.exceptions, ctx.as_of.date()).num_rows
+    exceeded = False
+    if waiting:
+        due = due_sessions(min(waiting), ctx.as_of, config.publication_delay)
+        exceeded = any(
+            sum(1 for d in due if d > s) >= config.publication_grace_sessions for s in waiting
+        )
+    recheck = to_recheck(ctx.exceptions, ctx.as_of.astimezone(UTC).date()).num_rows
     verdict = decide(cells, issues, fired, recheck, exceeded)
     return Evaluation(verdict, compositions, exceeded)
 
@@ -330,6 +458,19 @@ def _compositions(snapshots: pa.Table, indices: Sequence[str]) -> dict[str, str]
         if newest.as_py() is not None:
             out[index] = newest.as_py().isoformat()
     return out
+
+
+def symbols_due(archive: RawArchive, daily: Any, now: datetime, max_age: timedelta) -> bool:
+    """Both symbols lists are fetched again when the OLDER of the two lists' newest archived
+    fetches (``ok`` or ``empty``) is more than ``max_age`` before ``now``, or one list has none."""
+    newest: dict[str | None, datetime] = {}
+    for r in archive.history(daily.source_code, WHOLE_MARKET_SYMBOL, "symbols"):
+        if r.status in ("ok", "empty"):
+            tag = daily.symbols_list(r)
+            if tag not in newest or r.fetched_at > newest[tag]:
+                newest[tag] = r.fetched_at
+    lists = [newest.get(ACTIVE_LIST), newest.get(INACTIVE_LIST)]
+    return any(t is None or now - t > max_age for t in lists)
 
 
 # --- landing and OpenFIGI -----------------------------------------------------------------------
@@ -348,22 +489,47 @@ def market_pending(landing: Path) -> int:
 
 
 class CappedFigi:
-    """An OpenFIGI client asking at most ``max_jobs`` jobs a run: first the tickers that already
-    have a published daily-source mapping (a present-time answer is what extends their window),
-    then the others; the jobs not sent read as "no identifier found" (the series stays
-    unresolved this night, as without OpenFIGI)."""
+    """An OpenFIGI client asking at most ``max_jobs`` jobs a run (spec §6.2.6), in this order:
+
+    1. the plain tickers of the verdict's current members that have no daily-source mapping
+       (a member's gap is what the night must close first);
+    2. the tickers that already have a published daily-source mapping (a present-time answer
+       is what extends their window to tonight's sessions);
+    3. the rest, rotated by ``offset`` (the night's ordinal): each night starts further along
+       the list, so no ticker waits forever behind the same first ones.
+
+    Jobs not sent read as "no identifier found" (``NOT_ASKED``): the series stays unresolved
+    this night, as without OpenFIGI. ``asked`` counts the jobs sent."""
 
     NOT_ASKED = {"warning": "not asked this run (per-run cap)"}
 
-    def __init__(self, client: Any, max_jobs: int, mapped: set[str]) -> None:
-        self._client, self._max, self._mapped = client, max_jobs, mapped
+    def __init__(
+        self,
+        client: Any,
+        max_jobs: int,
+        *,
+        members_unmapped: set[str],
+        mapped: set[str],
+        offset: int,
+    ) -> None:
+        self._client, self._max = client, max_jobs
+        self._first, self._mapped, self._offset = members_unmapped, mapped, offset
         self.asked = 0
 
+    def order(self, jobs: Sequence[Mapping[str, Any]]) -> list[int]:
+        """Job positions in asking order."""
+        groups: tuple[list[int], list[int], list[int]] = ([], [], [])
+        for i, job in enumerate(jobs):
+            ticker = job.get("idValue")
+            groups[0 if ticker in self._first else 1 if ticker in self._mapped else 2].append(i)
+        rest = groups[2]
+        if rest:
+            k = self._offset % len(rest)
+            rest = rest[k:] + rest[:k]
+        return [*groups[0], *groups[1], *rest]
+
     def map(self, jobs: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-        order = sorted(
-            range(len(jobs)), key=lambda i: (jobs[i].get("idValue") not in self._mapped, i)
-        )
-        chosen = order[: max(0, self._max - self.asked)]
+        chosen = self.order(jobs)[: max(0, self._max - self.asked)]
         answers = self._client.map([jobs[i] for i in chosen]) if chosen else []
         self.asked += len(chosen)
         out: list[dict[str, Any]] = [dict(self.NOT_ASKED) for _ in jobs]

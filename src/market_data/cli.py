@@ -94,7 +94,7 @@ from market_data.archive import ARCHIVE_ENV, RawArchive
 from market_data.index_calendar import DEFAULT_HORIZON_YEARS
 from market_data.index_changes import PUBLIC_CHANGES_COLUMNS
 from market_data.reports import REPORTS_ENV, write_report
-from market_data.resolve.mapping import MANUAL_MAPPING_ENV, load_manual_mapping
+from market_data.resolve.mapping import load_manual_mapping
 
 __all__ = ["EXIT_DEGRADED", "EXIT_ERROR", "EXIT_OK", "main", "make_adapter"]
 
@@ -699,13 +699,12 @@ def _daily(args: argparse.Namespace) -> int:
         print(f"daily: usage: {exc}", file=sys.stderr)
         return EXIT_ERROR
     if args.check:
-        problems = daily.check(config, deps)
+        notes: list[str] = []
+        problems = daily.check(config, deps, notes=notes)
         for problem in problems:
             print(f"  {problem}")
-        if not os.environ.get(MANUAL_MAPPING_ENV, "").strip():  # optional: information only
-            print(
-                f"  note: {MANUAL_MAPPING_ENV} not set (optional; the nightly map runs without it)"
-            )
+        for note in notes:  # information only, never a failure
+            print(f"  note: {note}")
         print("daily --check: " + (f"{len(problems)} problem(s)" if problems else "ok"))
         return EXIT_ERROR if problems else EXIT_OK
     lock = None

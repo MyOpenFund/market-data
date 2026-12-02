@@ -371,3 +371,203 @@ def test_fallback_conflict_with_a_manual_row(daily_world, monkeypatch):
     assert report["fallback"]["skipped_conflict"] == 1 and report["fallback"]["requested"] == 0
     ids = w.read("instrument_identifiers")
     assert not ids.filter(pc.equal(ids["source_code"], "tiingo")).num_rows
+
+
+# --- fix round 1: dead feed, step errors, windowed reads, run-level paths -------------------------
+
+
+def test_dead_feed_degrades(daily_world):
+    w = daily_world
+    s1, s2 = w.cal.due[-2], w.cal.due[-1]
+    w.catch_up(w.cal.due[-3])
+    w.massive.empty_days = {s1, s2}  # 200 + empty for every session
+    result = w.run()
+    assert (result.outcome, result.exit_code) == ("degraded", 1)
+    report = _report(w)
+    assert "session_not_published" in report["reasons"]
+    assert report["counts"]["session_not_published"] == 8
+    assert w.ntfy.sent[-1]["priority"] == "high"
+
+
+def test_one_empty_session_without_a_later_due_one_is_within_grace(daily_world):
+    w = daily_world
+    s1 = w.cal.due[-1]
+    w.catch_up(w.cal.due[-2])
+    w.massive.empty_days = {s1}
+    assert w.run().exit_code == 0
+    assert _report(w)["counts"]["session_not_published"] == 4
+
+
+def test_step_error_fails_the_run(daily_world, monkeypatch):
+    from market_data import pipeline
+
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+    real = pipeline.build
+
+    def broken(adapter, **kw):
+        real(adapter, **{**kw, "write": False})
+        summary = pipeline.summarize_safely("r", started_at=kw["started_at"], error=KeyError("x"))
+        return pipeline.StepResult("build", summary, True, adapter.source_code)
+
+    monkeypatch.setattr(pipeline, "build", broken)
+    result = w.run()
+    assert (result.outcome, result.exit_code) == ("error", 2)
+    report = _report(w)
+    assert report["error"] == "StepError"
+    assert any(line.startswith("build: error") for line in report["steps"])
+    assert w.ntfy.sent[-1]["priority"] == "urgent"
+
+
+def test_reads_are_windowed_and_once_per_phase(daily_world, monkeypatch):
+    from market_data.daily import _steps
+
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+    seen = []
+    real = _steps.read_store
+
+    def spy(cfg, as_of, window, indices):
+        view = real(cfg, as_of, window, indices)
+        seen.append((window, view))
+        return view
+
+    monkeypatch.setattr(_steps, "read_store", spy)
+    assert w.run().exit_code == 0
+    # setup, then once after each publish that changed the store (map, build): never more
+    assert len(seen) == 3
+    window, view = seen[0]
+    assert window[0] > w.cal.history[0]  # the history's oldest prices are never read
+    days = view.inputs.prices["valid_date"].to_pylist()
+    assert min(days) >= window[0] and max(days) <= window[1]
+    assert view.inputs.prices.num_rows < w.read("prices").num_rows
+
+
+def _symbol_requests(world) -> list[str]:
+    return [p for p in world.massive.requests if p.endswith("/reference/tickers")]
+
+
+def test_symbols_fresh_are_not_fetched_again(daily_world):
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+    assert w.run().exit_code == 0
+    assert _symbol_requests(w) == []
+
+
+def test_symbols_due_when_one_list_is_missing(daily_world):
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+    # the inactive list was never archived: the older of the two lists is "never"
+    for sidecar in w.paths["archive"].rglob("symbols/*.json"):
+        payload = sidecar.with_suffix(".bin")
+        if b'"active": "false"' in payload.read_bytes():
+            payload.unlink()
+            sidecar.unlink()
+    assert w.run().exit_code == 0
+    assert len(_symbol_requests(w)) == 2  # both lists fetched again
+
+
+def test_composition_stale_guard(daily_world):
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+    result = w.run(max_snapshot_age_days=1)
+    assert (result.outcome, result.exit_code) == ("degraded", 1)
+    assert "composition_stale" in _report(w)["reasons"]
+
+
+def test_no_members_guard(daily_world):
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+    result = w.run(verdict_indices=("IDX1", "IDX2"))  # IDX2: no member at all
+    assert result.exit_code == 1
+    assert "no_members" in _report(w)["reasons"]
+
+
+def test_catchup_too_large_is_an_error(daily_world):
+    w = daily_world
+    w.catch_up(w.cal.due[-3])
+    result = w.run(max_catchup_sessions=1)  # two sessions to do
+    assert (result.outcome, result.exit_code) == ("error", 2)
+    assert _report(w)["error"] == "CatchupTooLargeError"
+    assert "manual catch-up" in result.line
+    assert w.massive.grouped() == [] and not w.landed()
+
+
+def test_dump_failure_blocks_publish(daily_world):
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+    rows = w.rows()
+    blocker = w.paths["store"] / "not-a-dir"
+    blocker.write_text("x")
+    result = w.run(deps=w.deps(backups=blocker))
+    assert (result.outcome, result.exit_code) == ("error", 2)
+    assert _report(w)["error"] == "DumpError"
+    assert w.rows() == rows  # nothing published
+    assert w.landed()  # the landed batches wait for the next run
+
+
+def _quota_file(world, body: str):
+    state = world.paths["store"].parent / "state"
+    state.mkdir()
+    (state / "tiingo-quota.json").write_text(body)
+    return state
+
+
+def test_fallback_budget_spent_is_noted(daily_world):
+    import json as _json
+
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+    w.massive.absent = {"DDD": w.cal.due[-1]}
+    month = datetime.now(UTC).strftime("%Y-%m")
+    body = {"version": 1, "requests": [], "month": month, "symbols": [f"S{i}" for i in range(500)]}
+    state = _quota_file(w, _json.dumps(body))
+    result = w.run(deps=w.deps(state_dir=state))
+    assert result.exit_code == 1  # the gap stays unexplained
+    report = _report(w)
+    assert "tiingo_budget" in report["notes"]
+    assert "tiingo_state_unreadable" not in report["notes"]
+    assert report["fallback"]["skipped_budget"] == 1 and w.tiingo.requests == []
+
+
+def test_fallback_state_unreadable_is_noted(daily_world):
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+    w.massive.absent = {"DDD": w.cal.due[-1]}
+    state = _quota_file(w, "not json")
+    assert w.run(deps=w.deps(state_dir=state)).exit_code == 1
+    notes = _report(w)["notes"]
+    assert {"tiingo_state_unreadable", "tiingo_budget"} <= set(notes)
+    assert "tiingo_quota_persistence_off" not in notes
+    assert w.tiingo.requests == []
+
+
+def test_invalid_report_data_is_an_error_before_ntfy(daily_world, monkeypatch):
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+    real = run_module.validate_daily_report
+    calls = []
+
+    def first_fails(data):
+        calls.append(1)
+        if len(calls) == 1:
+            raise ValueError("report: invalid value for key 'gaps'")
+        real(data)
+
+    monkeypatch.setattr(run_module, "validate_daily_report", first_fails)
+    result = w.run()
+    assert (result.outcome, result.exit_code) == ("error", 2)
+    assert [m["priority"] for m in w.ntfy.sent] == ["urgent"]  # never the invalid content
+    report = _report(w)
+    assert report["error"] == "ValueError" and report["gaps"] == []
+
+
+def test_failing_clock_is_an_error_report(daily_world):
+    w = daily_world
+
+    def broken():
+        raise RuntimeError("clock")
+
+    result = w.run(deps=w.deps(now=broken))
+    assert (result.outcome, result.exit_code) == ("error", 2)
+    assert _report(w)["error"] == "RuntimeError"

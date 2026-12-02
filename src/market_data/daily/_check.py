@@ -16,6 +16,7 @@ from market_data.daily import _steps
 from market_data.daily._steps import PreconditionError
 from market_data.daily.config import DailyConfig
 from market_data.daily.exceptions import ExceptionsFileError, load_exceptions
+from market_data.resolve.mapping import MANUAL_MAPPING_ENV
 
 if TYPE_CHECKING:
     from market_data.daily.run import DailyDeps
@@ -43,14 +44,25 @@ def _hard_links(path: Path) -> bool:
         return False
 
 
-def check(config: DailyConfig, deps: DailyDeps, env: Mapping[str, str] | None = None) -> list[str]:
+def check(
+    config: DailyConfig,
+    deps: DailyDeps,
+    env: Mapping[str, str] | None = None,
+    *,
+    notes: list[str] | None = None,
+) -> list[str]:
     """The deploy preflight (spec §6.7): the problems found, never a value (keys by name only,
-    directories by role, the catalogue by error type); empty means it passes."""
+    directories by role, the catalogue and the adapter by error type); empty means it passes.
+    ``notes`` (when given) receives information that never fails the check: market contracts
+    whose installed fingerprint differs from the approved one (the publisher decides), and an
+    unset manual mapping (optional)."""
     source = os.environ if env is None else env
+    notes = [] if notes is None else notes
     problems: list[str] = []
     for role, path in (
         ("reports directory", deps.reports),
         ("backups directory", deps.backups),
+        ("landing directory", deps.store_config.landing),
         ("archive directory", deps.archive.root),
         ("quota state directory", deps.state_dir),
     ):
@@ -63,22 +75,37 @@ def check(config: DailyConfig, deps: DailyDeps, env: Mapping[str, str] | None = 
             problems.append(f"{var}: not set")
     if deps.store_config.catalog.startswith("postgres:") and shutil.which("pg_dump") is None:
         problems.append("pg_dump: not on PATH")
-    adapter = deps.massive()
+    if deps.manual_mapping is None:
+        notes.append(f"{MANUAL_MAPPING_ENV} not set (optional; the nightly map runs without it)")
+    code = None
     try:
-        code = adapter.source_code
-    finally:
-        closer = getattr(adapter, "close", None)
-        if callable(closer):
-            closer()
+        adapter = deps.massive()
+        try:
+            code = adapter.source_code
+        finally:
+            closer = getattr(adapter, "close", None)
+            if callable(closer):
+                closer()
+    except Exception as exc:  # noqa: BLE001 - the type only
+        problems.append(f"daily-source adapter: unavailable ({type(exc).__name__})")
     try:
-        view = _steps.read_store(deps.store_config, deps.now())
+        now = deps.now()
+        view = _steps.read_store(
+            deps.store_config, now, _steps.read_window(config, now), config.verdict_indices
+        )
     except Exception as exc:  # noqa: BLE001 - the type only: a message may hold the catalogue
         problems.append(f"catalogue: unreachable ({type(exc).__name__})")
     else:
-        try:
-            _steps.check_preconditions(view, code)
-        except PreconditionError as exc:
-            problems.append(f"preconditions: {exc}")
+        if view.fingerprints.differs:
+            notes.append(
+                "contract fingerprints differ from the approved ones (the publisher decides): "
+                + ", ".join(view.fingerprints.differs)
+            )
+        if code is not None:
+            try:
+                _steps.check_preconditions(view, code)
+            except PreconditionError as exc:
+                problems.append(f"preconditions: {exc}")
     try:
         load_exceptions(config.exceptions_path)
     except ExceptionsFileError as exc:
