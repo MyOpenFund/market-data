@@ -18,7 +18,7 @@ services:
       HOME: /tmp
       TZ: Europe/Paris
       OPEN_DATA_STORE_DATA_ROOT: /data
-      OPEN_DATA_STORE_CATALOG: postgresql://publisher:${OPEN_DATA_STORE_PUBLISHER_PASSWORD:?set}@postgres:5432/open_data_store
+      OPEN_DATA_STORE_CATALOG: "postgres:dbname=${OPEN_DATA_STORE_CATALOG_DB:?set} host=catalog user=lake_publisher password=${OPEN_DATA_STORE_PUBLISHER_PASSWORD:?set}"
       MOF_MARKET_ARCHIVE: /private/archive
       MOF_MARKET_REPORTS: /private/reports
       MOF_MARKET_STATE_DIR: /private/state

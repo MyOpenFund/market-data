@@ -250,12 +250,19 @@ Exit codes: 0 `ok`, 1 `degraded` (0 with `--allow-degraded`), 2 `error` or a usa
 configuration error refused before any work. The run prints one summary line (counts, never a
 label).
 
-**Run order, in outline.** Sessions to cover are those closed and published (see the publication delay and
-grace below), at most the catch-up limit back. For them: refresh the symbol lists when older than
-their maximum age; fetch prices (and, per run, the corporate actions window and the Tiingo
-per-symbol gaps within their budget); map new symbols (OpenFIGI within its job budget); publish
-pending batches; build prices and corporate actions from the archive, in batches of at most the
-row limit; publish; then compute the coverage verdict, write the report, and notify.
+**Run order, in outline.** Preconditions first (the daily source declared, a published mapping
+for it, the market contracts approved, a readable exceptions file). Batches left by an
+interrupted run are published first, after a catalogue dump (one dump per run, before its first
+publish; old dumps are pruned at the end). Then the sessions to do are worked out from the
+store's prices; more than `MOF_DAILY_MAX_CATCHUP_SESSIONS` is an error (a manual catch-up is
+needed), never a silent quota spend. The daily source is fetched (prices per session, corporate
+actions, symbol lists when stale), mapped, published, built and published. A first verdict is
+computed; Tiingo is then asked for the unexplained gaps within its budget, with its own mapping
+rows, build and publish, and a final verdict closes the run. A second run started while one is
+active exits 2 (job lock).
+
+A dry run (no `--write`) prints one summary line (the plan and the verdict on what is stored) and
+writes nothing: no report, no notification.
 
 **Parameters.** Every setting is an environment variable with a default; leave a variable unset
 to take the default (a variable set but empty is an error for those that have one).
@@ -284,8 +291,8 @@ to take the default (a variable set but empty is an error for those that have on
 | `MOF_DAILY_PUBLISH_LOCK_WAIT_S` | `300` | finite number > 0 | Seconds between those retries. |
 | `MOF_DAILY_DUMP_RETENTION_DAYS` | `30` | integer >= 1 | Days the catalogue dumps are kept. |
 | `MOF_DAILY_NTFY_MAX_NAMES` | `5` | integer >= 0 | Most names listed in a notification (0: counts only). |
-| `MOF_MARKET_EXCEPTIONS` | required | path | Reviewed exceptions file (below). |
-| `NTFY_URL` | required | text | Notification endpoint; treated as a secret and never printed. |
+| `MOF_MARKET_EXCEPTIONS` | unset | path | Reviewed exceptions file (below). Unset: no exceptions. The NAS recipe sets it. |
+| `NTFY_URL` | unset | text | Notification endpoint, treated as a secret and never printed. Unset: no notification. The NAS recipe sets it. |
 
 The precedence variables list source codes, such as `private_history massive tiingo`. Source
 codes are those of your declarations; a deployment sets them explicitly.
@@ -296,14 +303,14 @@ index member. Columns, in order: `instrument_id`, `session_from`, `session_to`, 
 `verified_by`, `verified_at`, `recheck_by`. Dates are ISO (`YYYY-MM-DD`). A malformed file is an
 error that lists each problem by row and column, never the cell content.
 
-**Report.** Each run writes `daily-<run_id>-report.json` (complete) and `daily-<run_id>-report.md`
+**Report.** Each `--write` run writes `daily-<run_id>-report.json` (complete) and `daily-<run_id>-report.md`
 (short summary) into `MOF_MARKET_REPORTS`. They hold no private token.
 
-**Notification.** A short message goes to `NTFY_URL` after each run with its status and counts,
+**Notification.** With `--write`, a short message goes to `NTFY_URL` after each run with its status and counts,
 naming at most `MOF_DAILY_NTFY_MAX_NAMES` instruments.
 
 **Deployment.** The container image and a NAS recipe (compose file, `.env.example`, schedule) are
-under `deploy/nas/`; see its README.
+under `deploy/nas/`; see its README. `OPENFIGI_API_KEY` is optional in the CLI (the NAS recipe requires it).
 
 ## History-file format
 

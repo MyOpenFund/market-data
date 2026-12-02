@@ -1,8 +1,16 @@
 FROM python:3.12-slim-trixie
 
-# pg_dump must be at least the catalogue's major version (16).
+# pg_dump 16 from PGDG (signed key): dumps restore with the store stack's postgres:16 tools.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends postgresql-client tzdata ca-certificates curl \
+    && apt-get install -y --no-install-recommends tzdata ca-certificates curl gnupg \
+    && install -d /usr/share/keyrings \
+    && curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+       | gpg --dearmor -o /usr/share/keyrings/pgdg.gpg \
+    && . /etc/os-release \
+    && echo "deb [signed-by=/usr/share/keyrings/pgdg.gpg] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" \
+       > /etc/apt/sources.list.d/pgdg.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends postgresql-client-16 \
     && rm -rf /var/lib/apt/lists/*
 
 # supercronic: pinned release, SHA-256 checked.
@@ -24,7 +32,10 @@ RUN set -eu; \
 WORKDIR /src
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
-RUN pip install --no-cache-dir . && rm -rf /src
+ARG OPEN_DATA_STORE_VERSION=0.4.1
+RUN echo "myopenfund-open-data-store==${OPEN_DATA_STORE_VERSION}" > /tmp/constraints.txt \
+    && pip install --no-cache-dir -c /tmp/constraints.txt . \
+    && rm -rf /src /tmp/constraints.txt
 
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod 0755 /usr/local/bin/entrypoint.sh

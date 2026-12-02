@@ -130,3 +130,38 @@ def test_image_workflow_actions_are_pinned_by_sha() -> None:
     for u in uses:
         assert re.fullmatch(r"[\w./-]+@[0-9a-f]{40}", u), u
     assert text.count("packages: write") == 1
+
+
+def test_catalog_string_mirrors_the_store_publish_service() -> None:
+    value = _compose()["services"]["daily"]["environment"]["OPEN_DATA_STORE_CATALOG"]
+    assert value.startswith("postgres:")
+    assert "user=lake_publisher" in value
+    assert "host=catalog" in value
+    assert "${OPEN_DATA_STORE_CATALOG_DB:?" in value
+    assert "OPEN_DATA_STORE_CATALOG_DB" in ENV_EXAMPLE.read_text()
+
+
+def test_compose_mounts_and_tmpfs() -> None:
+    svc = _compose()["services"]["daily"]
+    assert svc["tmpfs"] == ["/tmp:exec"]
+    targets = {v.rsplit(":", 1)[1] for v in svc["volumes"]}
+    assert targets == {"/data", "/private"}
+
+
+def test_dockerfile_pg16_and_pinned_store_version() -> None:
+    text = (ROOT / "Dockerfile").read_text()
+    assert "postgresql-client-16" in text
+    assert "signed-by=" in text
+    assert "ARG OPEN_DATA_STORE_VERSION=0.4.1" in text
+    assert "myopenfund-open-data-store==${OPEN_DATA_STORE_VERSION}" in text
+    assert "must equal the store stack's version" in (ROOT / "deploy/nas/README.md").read_text()
+
+
+def test_dockerignore_excludes_nested_env() -> None:
+    assert "**/.env" in (ROOT / ".dockerignore").read_text().splitlines()
+
+
+def test_pr_job_does_not_push() -> None:
+    wf = yaml.safe_load((ROOT / ".github" / "workflows" / "image.yml").read_text())
+    steps = wf["jobs"]["build"]["steps"]
+    assert any(s.get("with", {}).get("push") is False for s in steps)

@@ -7,7 +7,7 @@ a private directory (archive, reports, state, exceptions file).
 ## Set up
 
 1. Copy `.env.example` to `.env` and fill in every empty value (user and group as `uid:gid`, the
-   two host directories, the publisher password, the provider keys, the notification URL).
+   two host directories, the catalogue database name (`OPEN_DATA_STORE_CATALOG_DB`, as in the store stack), the publisher password, the provider keys, the notification URL).
    `.env` is never committed.
 2. Put `exceptions.csv` in the private directory (format: see the main README, "Daily job").
    When a reviewed manual mapping exists, put it there as `manual_mapping.csv` and uncomment
@@ -36,6 +36,11 @@ as an empty value (a setting that is set but empty is an error). They are all li
 in `.env.example` and described in the main README.
 
 ## Image
+
+The store version is a build argument, `OPEN_DATA_STORE_VERSION` (default `0.4.1`), used as a pip
+constraint: it must equal the store stack's version. `pg_dump` is `postgresql-client-16` from the
+PGDG repository, so dumps restore with the store stack's `postgres:16` tools.
+
 
 `ghcr.io/myopenfund/market-data`: `:main`, `:<commit>` and `:vX.Y.Z`, built by the `image`
 workflow. The root file system is read-only; the crontab is generated in `/tmp`.
