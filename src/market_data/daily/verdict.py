@@ -31,7 +31,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from market_data.daily.evidence import _tiingo_symbol
+from market_data.daily.tiingo_gaps import tiingo_symbol
 
 CELL_CLASSES = (
     "ok",
@@ -145,7 +145,7 @@ def _provider_proved(
     # Lookup over the distinct tickers of the cells (a few hundred), then a vectorised take.
     names, delisted, proved = [], [], []
     for t in pc.unique(ticker.drop_null()).to_pylist():
-        proof = tiingo_absent.get(_tiingo_symbol(t))
+        proof = tiingo_absent.get(tiingo_symbol(t))
         if t in delistings and proof is not None:
             names.append(t)
             delisted.append((delistings[t] - _EPOCH).days)

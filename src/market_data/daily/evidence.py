@@ -34,11 +34,6 @@ _ABSENCE_STATUSES = ("not_found", "empty")
 _PROOF_STATUSES = ("ok", "empty")
 
 
-def _tiingo_symbol(ticker: str) -> str:
-    # The fallback source's spelling of a plain ticker (B6 exposes the public helper).
-    return ticker.replace(".", "-").replace("/", "-")
-
-
 def _newest_list(
     archive: RawArchive,
     adapter: MassiveAdapter,

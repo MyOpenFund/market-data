@@ -9,7 +9,6 @@ from market_data.adapters.base import FetchResult
 from market_data.adapters.massive import SYMBOLS_LIST_KEY, MassiveAdapter
 from market_data.archive import MemoryArchive, RawArchive
 from market_data.daily.evidence import (
-    _tiingo_symbol,
     massive_active_figis,
     massive_delistings,
     tiingo_absent,
@@ -153,9 +152,3 @@ def test_tiingo_absent_latest_not_found_or_empty():
         "BRK-B": date(2026, 11, 19),
     }
     assert tiingo_absent(archive, "other") == {}
-
-
-def test_tiingo_symbol_rule():
-    assert _tiingo_symbol("BRK.B") == "BRK-B"
-    assert _tiingo_symbol("BF/B") == "BF-B"
-    assert _tiingo_symbol("AAA") == "AAA"
