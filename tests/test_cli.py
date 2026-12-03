@@ -206,6 +206,49 @@ def test_second_map_reads_the_published_identifiers(env, run):
     assert second == first
 
 
+def _published_ids(env) -> list[str]:
+    with Store.open(env["cfg"]) as store:
+        return sorted(store.read_asof("instrument_identifiers")["instrument_id"].to_pylist())
+
+
+def test_no_existing_on_a_populated_store_is_refused(env, run, capsys):
+    assert run(*HISTORY_ARGS, "--write") == EXIT_OK
+    run("map", "--write", "--no-existing")
+    assert publish_pending(env["cfg"]).exit_code == 0
+    first = _published_ids(env)
+    assert first
+    before = tree(env["root"])
+    capsys.readouterr()
+    assert run("map", "--write", "--no-existing") == EXIT_ERROR
+    err = capsys.readouterr().err
+    assert "--no-existing" in err and "--allow-remint" in err
+    assert tree(env["root"]) == before  # nothing written: no landing, no run record
+    assert _published_ids(env) == first
+
+
+def test_no_existing_on_an_empty_store_still_maps(env, run):
+    assert run(*HISTORY_ARGS, "--write") == EXIT_OK
+    assert run("map", "--write", "--no-existing") in (EXIT_OK, EXIT_DEGRADED)
+    assert publish_pending(env["cfg"]).exit_code == 0
+    assert _published_ids(env)
+
+
+def test_allow_remint_overrides_the_guard(env, run):
+    assert run(*HISTORY_ARGS, "--write") == EXIT_OK
+    run("map", "--write", "--no-existing")
+    assert publish_pending(env["cfg"]).exit_code == 0
+    first = set(_published_ids(env))
+    code = run("map", "--write", "--no-existing", "--allow-remint")
+    assert code in (EXIT_OK, EXIT_DEGRADED)
+    assert publish_pending(env["cfg"]).exit_code == 0
+    assert set(_published_ids(env)) - first  # new ids minted, as asked
+
+
+def test_allow_remint_needs_no_existing(env, run, capsys):
+    assert run("map", "--allow-remint") == EXIT_ERROR
+    assert "--allow-remint" in capsys.readouterr().err
+
+
 def test_map_without_existing_evidence_is_refused(env, run, monkeypatch, capsys):
     monkeypatch.delenv("OPEN_DATA_STORE_CATALOG")
     assert run("map") == EXIT_ERROR

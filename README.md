@@ -29,7 +29,7 @@ From PyPI (Python 3.11 or later):
 pip install myopenfund-market-data
 ```
 
-This pulls `myopenfund-open-data-store[writer,recipes]` 0.4.x.
+This pulls `myopenfund-open-data-store[writer,recipes,publisher]` 0.4.x (0.4.1 or later).
 
 ## Try it: prices in a notebook (`none` profile)
 
@@ -137,7 +137,9 @@ market-data fetch --source massive --kind prices --date 2026-11-20 --write
 
 Map provider symbols to instruments (defaults: the newest history load's observations and spans,
 plus the archived symbols and prices of every allowed adapter, and the identifiers already
-published; `--no-existing` is required for a first mapping, `--openfigi` asks OpenFIGI;
+published; `--no-existing` is required for a first mapping and refused once the store holds
+identifiers, unless `--allow-remint`, which is dangerous: every instrument gets a new id;
+`--openfigi` asks OpenFIGI;
 `--listings` asks OpenFIGI the exchange of each instrument without one, by its composite FIGI, and
 adds its exchange-qualified ticker: once per instrument, a re-run asks nothing more):
 
@@ -166,7 +168,7 @@ coverage of one index (`--as-of`, `--precedence`, `--snapshot-precedence`,
 degraded (`coverage_not_run`):
 
 ```
-market-data report --index sp500 --as-of 2026-11-20T22:00:00+00:00 --write
+market-data report --index SPX --as-of 2026-11-20T22:00:00+00:00 --write
 ```
 
 Publish the index reference data of a history export's indices (`--export DIR`, the export
