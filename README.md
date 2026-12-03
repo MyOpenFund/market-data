@@ -137,7 +137,9 @@ market-data fetch --source massive --kind prices --date 2026-11-20 --write
 
 Map provider symbols to instruments (defaults: the newest history load's observations and spans,
 plus the archived symbols and prices of every allowed adapter, and the identifiers already
-published; `--no-existing` is required for a first mapping, `--openfigi` asks OpenFIGI;
+published; `--no-existing` is required for a first mapping and refused once the store holds
+identifiers, unless `--allow-remint`, which is dangerous: every instrument gets a new id;
+`--openfigi` asks OpenFIGI;
 `--listings` asks OpenFIGI the exchange of each instrument without one, by its composite FIGI, and
 adds its exchange-qualified ticker: once per instrument, a re-run asks nothing more):
 

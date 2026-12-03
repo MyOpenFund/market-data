@@ -17,12 +17,15 @@ Commands:
   history manifest's declaration, or installed ones (``pipeline.declarations``), for rows
   already published (no reload). Without ``--write`` it lists what it would land.
 - ``fetch --source massive|tiingo [--kind K] [--date D | --from D --to D] [--symbols ...]``.
-- ``map [--observations PARQUET ...] [--spans PARQUET ...] [--existing PARQUET | --no-existing]
-  [--openfigi] [--listings]``: ``--listings`` asks OpenFIGI, once per instrument without one, the
-  exchange of its composite FIGI and adds its exchange-qualified ticker (``resolve.listings``).
+- ``map [--observations PARQUET ...] [--spans PARQUET ...] [--existing PARQUET | --no-existing
+  [--allow-remint]] [--openfigi] [--listings]``: ``--listings`` asks OpenFIGI, once per
+  instrument without one, the exchange of its composite FIGI and adds its exchange-qualified
+  ticker (``resolve.listings``).
   Defaults to the newest history load's observations and spans, plus the
   archived symbols and prices of every allowed adapter; ``--no-existing`` is required for a
-  first mapping (no published identifiers), so ids are never re-minted by accident.
+  first mapping (no published identifiers), so ids are never re-minted by accident; on a store
+  that already holds identifiers it is refused unless ``--allow-remint`` (dangerous: every
+  instrument gets a new id).
 - ``build --source massive|tiingo [--identifiers PARQUET] [--all-symbols]``: limited to the
   source's mapped universe (``--all-symbols``: every archived symbol, an explicit choice).
 - ``index-reference --export DIR --public-changes FILE [FILE ...] [--horizon-years N]``: the
@@ -319,6 +322,15 @@ def _fetch(args: argparse.Namespace, run_id: str, started: datetime) -> pipeline
 
 
 def _map(args: argparse.Namespace, run_id: str, started: datetime) -> pipeline.StepResult:
+    if args.allow_remint and not args.no_existing:
+        raise UsageError("--allow-remint only applies with --no-existing")
+    if args.no_existing and not args.allow_remint and _store_configured():
+        if _store_identifiers().num_rows:
+            raise UsageError(
+                "--no-existing on a store that already holds identifiers would mint a new id "
+                "for every instrument: drop --no-existing to map against the store, or pass "
+                "--allow-remint to re-mint on purpose"
+            )
     landing = None
     reports = _reports(args)
     if args.write:
@@ -623,6 +635,12 @@ def _parser() -> argparse.ArgumentParser:
     group = p.add_mutually_exclusive_group()
     group.add_argument("--existing", type=Path)
     group.add_argument("--no-existing", action="store_true")
+    p.add_argument(
+        "--allow-remint",
+        action="store_true",
+        help="DANGEROUS: with --no-existing, map even when the store already holds "
+        "identifiers (every instrument gets a new id)",
+    )
     p.add_argument("--openfigi", action="store_true")
     p.add_argument(
         "--listings",
