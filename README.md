@@ -29,7 +29,7 @@ From PyPI (Python 3.11 or later):
 pip install myopenfund-market-data
 ```
 
-This pulls `myopenfund-open-data-store[writer,recipes]` 0.4.x.
+This pulls `myopenfund-open-data-store[writer,recipes,publisher]` 0.4.x (0.4.1 or later).
 
 ## Try it: prices in a notebook (`none` profile)
 
@@ -168,7 +168,7 @@ coverage of one index (`--as-of`, `--precedence`, `--snapshot-precedence`,
 degraded (`coverage_not_run`):
 
 ```
-market-data report --index sp500 --as-of 2026-11-20T22:00:00+00:00 --write
+market-data report --index SPX --as-of 2026-11-20T22:00:00+00:00 --write
 ```
 
 Publish the index reference data of a history export's indices (`--export DIR`, the export
