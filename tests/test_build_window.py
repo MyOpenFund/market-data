@@ -184,6 +184,6 @@ def test_split_keeps_row_order_and_default_is_one_batch(tmp_path):
 
 def test_cli_build_from_to_requires_both(capsys):
     argv = ["build", "--source", "massive", "--all-symbols", "--from", "2026-01-05"]
-    assert cli.main(argv) == 2
+    assert cli.main(argv) == 1  # a UsageError
     assert "usage:" in capsys.readouterr().err
-    assert cli.main(["build", "--source", "massive", "--all-symbols", "--to", "2026-01-05"]) == 2
+    assert cli.main(["build", "--source", "massive", "--all-symbols", "--to", "2026-01-05"]) == 1

@@ -378,18 +378,18 @@ class DailyWorld:
                 cli.main(["fetch", "--write", "--source", "massive", "--kind", kind, *extra]) == 0
             )
         if figi is None:
-            assert cli.main(["map", "--write"]) in (0, 1)
+            assert cli.main(["map", "--write"]) in (0, 3)  # ok or degraded
         else:
             from market_data.resolve import openfigi
 
             original = openfigi.OpenFigiClient
             openfigi.OpenFigiClient = type("Fake", (), {"from_env": staticmethod(lambda: figi)})
             try:
-                assert cli.main(["map", "--write", "--openfigi"]) in (0, 1)
+                assert cli.main(["map", "--write", "--openfigi"]) in (0, 3)  # ok or degraded
             finally:
                 openfigi.OpenFigiClient = original
         publish(self.cfg)
-        assert cli.main(["build", "--write", "--source", "massive"]) in (0, 1)
+        assert cli.main(["build", "--write", "--source", "massive"]) in (0, 3)  # ok or degraded
         publish(self.cfg)
         self.massive.requests.clear()
 
@@ -472,6 +472,6 @@ def daily_world(tmp_path, monkeypatch) -> DailyWorld:
     monkeypatch.setattr(cli, "make_adapter", lambda source: world.massive.make())
     write_export(paths["export"], cal)
     assert cli.main(["load-history", "--dir", str(paths["export"]), "--write"]) == 0
-    assert cli.main(["map", "--write", "--no-existing"]) in (0, 1)
+    assert cli.main(["map", "--write", "--no-existing"]) in (0, 3)  # ok or degraded
     publish(cfg)
     return world

@@ -256,7 +256,7 @@ def test_dry_run_spends_no_quota(daily_world):
     landed, rows = w.landed(), w.rows()
     archived = sorted(w.paths["archive"].rglob("*"))
     result = w.run(write=False)
-    assert result.exit_code in (0, 1)
+    assert result.exit_code in (0, 3)
     assert "dry run" in result.line and "sessions=2" in result.line
     assert w.massive.requests == [] and w.tiingo.requests == [] and w.ntfy.sent == []
     assert w.landed() == landed and w.rows() == rows
