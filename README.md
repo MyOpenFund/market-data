@@ -92,7 +92,8 @@ Other open-data-store variables (publisher, catalogue tuning) are documented in 
 it computes what it can and writes nothing (`fetch` lists the requests it would make and the quota
 they would spend). Each prints one summary line (counts, never a label) and exits 0 (`ok`), 3
 (`degraded`; 0 with `--allow-degraded`) or 1 (`error`, or a usage error refused before any
-work); argparse's own errors (an unknown option, a missing argument) still exit 2. Common flags: `--write`, `--allow-degraded`, `--archive`, `--reports`, and `--landing` for
+work); argparse's own errors (an unknown option, a missing argument) still exit 2. Common
+flags: `--write`, `--allow-degraded`, `--archive`, `--reports`, and `--landing` for
 the commands that land batches. `--source` takes the adapters shipped here (`massive`,
 `tiingo`); an adapter from your own package is driven through the Python API
 (`market_data.pipeline`).
@@ -249,8 +250,8 @@ market-data daily --write --allow-degraded
 ```
 
 Exit codes: 0 `ok`, 3 `degraded` (0 with `--allow-degraded`, unless the report could not be
-written), 1 `error` or a usage or configuration error refused before any work. The run prints one summary line (counts, never a
-label).
+written), 1 `error` or a usage or configuration error refused before any work. The run prints
+one summary line (counts, never a label).
 
 **Run order, in outline.** Preconditions first (the daily source declared, a published mapping
 for it, the market contracts approved, a readable exceptions file). Batches left by an
