@@ -104,7 +104,7 @@ def test_empty_beyond_grace_degrades(daily_world):
     # night 2: s1 still empty while the later s2 is published: grace (1) exceeded
     w.massive.requests.clear()
     night2 = w.run()
-    assert (night2.outcome, night2.exit_code) == ("degraded", 1)
+    assert (night2.outcome, night2.exit_code) == ("degraded", 3)
     assert s1.isoformat() in {p.rsplit("/", 1)[1] for p in w.massive.grouped()}  # re-asked
     report = _report(w)
     assert "session_not_published" in report["reasons"]
@@ -136,7 +136,7 @@ def test_gap_unexplained_degrades(daily_world):
     w.massive.absent = {"DDD": w.cal.due[-1]}
     w.tiingo.unknown = {"DDD"}
     result = w.run()
-    assert (result.outcome, result.exit_code) == ("degraded", 1)
+    assert (result.outcome, result.exit_code) == ("degraded", 3)
     sent = w.ntfy.sent[-1]
     assert sent["priority"] == "high" and "DDD" in sent["body"]
     report = _report(w)
@@ -153,7 +153,7 @@ def test_allow_degraded_is_the_cli_s_choice(daily_world):
     w.catch_up(w.cal.due[-2])
     w.massive.absent = {"DDD": w.cal.due[-1]}
     w.tiingo.unknown = {"DDD"}
-    assert w.run().exit_code == 1  # the run says degraded; --allow-degraded maps it in the CLI
+    assert w.run().exit_code == 3  # the run says degraded; --allow-degraded maps it in the CLI
 
 
 def test_exception_explains(daily_world):
@@ -193,7 +193,7 @@ def test_interrupted_run_recovers(daily_world, monkeypatch):
 
     monkeypatch.setattr(run_module, "publish_market", flaky)
     first = w.run()
-    assert (first.outcome, first.exit_code) == ("error", 2)
+    assert (first.outcome, first.exit_code) == ("error", 1)
     assert _report(w)["error"] == "PublishError"
     assert w.ntfy.sent[-1]["priority"] == "urgent"
     assert w.landed()  # the built batches stayed in landing/
@@ -240,7 +240,7 @@ def test_small_batches_land_split(daily_world, monkeypatch):
 def test_precondition_no_massive_mapping(daily_world):
     w = daily_world  # history only: no Massive catch-up
     result = w.run()
-    assert (result.outcome, result.exit_code) == ("error", 2)
+    assert (result.outcome, result.exit_code) == ("error", 1)
     assert "massive" in result.line and "catch-up" in result.line
     assert not w.landed() and not w.dumps()
     assert not w.paths["archive"].exists() or not any(w.paths["archive"].rglob("*.bin"))
@@ -297,7 +297,7 @@ def test_exception_in_a_step_is_an_error_report(daily_world):
 
     deps = w.deps(massive=broken)
     result = run_daily(w.config(), deps, write=True)
-    assert (result.outcome, result.exit_code) == ("error", 2)
+    assert (result.outcome, result.exit_code) == ("error", 1)
     report = _report(w)
     assert report["error"] == "OSError"
     assert "/private/path" not in str(report)
@@ -312,7 +312,7 @@ def test_now_must_be_aware(daily_world):
     w = daily_world
     w.catch_up(w.cal.due[-2])
     result = w.run(deps=w.deps(now=lambda: datetime.now(UTC).replace(tzinfo=None)))
-    assert result.exit_code == 2
+    assert result.exit_code == 1
 
 
 def _manual_mapping(world, monkeypatch, rows) -> None:
@@ -365,7 +365,7 @@ def test_fallback_conflict_with_a_manual_row(daily_world, monkeypatch):
     assert [r["id_value"] for r in _manual_rows(w)] == ["tiingo:DDD"]
     w.massive.absent = {"DDD": w.cal.due[-1]}
     result = w.run()
-    assert result.exit_code == 1
+    assert result.exit_code == 3
     assert w.tiingo.requests == []  # never asked, never landed on a second instrument
     report = _report(w)
     assert report["fallback"]["skipped_conflict"] == 1 and report["fallback"]["requested"] == 0
@@ -382,7 +382,7 @@ def test_dead_feed_degrades(daily_world):
     w.catch_up(w.cal.due[-3])
     w.massive.empty_days = {s1, s2}  # 200 + empty for every session
     result = w.run()
-    assert (result.outcome, result.exit_code) == ("degraded", 1)
+    assert (result.outcome, result.exit_code) == ("degraded", 3)
     report = _report(w)
     assert "session_not_published" in report["reasons"]
     assert report["counts"]["session_not_published"] == 8
@@ -412,7 +412,7 @@ def test_step_error_fails_the_run(daily_world, monkeypatch):
 
     monkeypatch.setattr(pipeline, "build", broken)
     result = w.run()
-    assert (result.outcome, result.exit_code) == ("error", 2)
+    assert (result.outcome, result.exit_code) == ("error", 1)
     report = _report(w)
     assert report["error"] == "StepError"
     assert any(line.startswith("build: error") for line in report["steps"])
@@ -471,7 +471,7 @@ def test_composition_stale_guard(daily_world):
     w = daily_world
     w.catch_up(w.cal.due[-2])
     result = w.run(max_snapshot_age_days=1)
-    assert (result.outcome, result.exit_code) == ("degraded", 1)
+    assert (result.outcome, result.exit_code) == ("degraded", 3)
     assert "composition_stale" in _report(w)["reasons"]
 
 
@@ -479,7 +479,7 @@ def test_no_members_guard(daily_world):
     w = daily_world
     w.catch_up(w.cal.due[-2])
     result = w.run(verdict_indices=("IDX1", "IDX2"))  # IDX2: no member at all
-    assert result.exit_code == 1
+    assert result.exit_code == 3
     assert "no_members" in _report(w)["reasons"]
 
 
@@ -487,7 +487,7 @@ def test_catchup_too_large_is_an_error(daily_world):
     w = daily_world
     w.catch_up(w.cal.due[-3])
     result = w.run(max_catchup_sessions=1)  # two sessions to do
-    assert (result.outcome, result.exit_code) == ("error", 2)
+    assert (result.outcome, result.exit_code) == ("error", 1)
     assert _report(w)["error"] == "CatchupTooLargeError"
     assert "manual catch-up" in result.line
     assert w.massive.grouped() == [] and not w.landed()
@@ -500,7 +500,7 @@ def test_dump_failure_blocks_publish(daily_world):
     blocker = w.paths["store"] / "not-a-dir"
     blocker.write_text("x")
     result = w.run(deps=w.deps(backups=blocker))
-    assert (result.outcome, result.exit_code) == ("error", 2)
+    assert (result.outcome, result.exit_code) == ("error", 1)
     assert _report(w)["error"] == "DumpError"
     assert w.rows() == rows  # nothing published
     assert w.landed()  # the landed batches wait for the next run
@@ -523,7 +523,7 @@ def test_fallback_budget_spent_is_noted(daily_world):
     body = {"version": 1, "requests": [], "month": month, "symbols": [f"S{i}" for i in range(500)]}
     state = _quota_file(w, _json.dumps(body))
     result = w.run(deps=w.deps(state_dir=state))
-    assert result.exit_code == 1  # the gap stays unexplained
+    assert result.exit_code == 3  # the gap stays unexplained
     report = _report(w)
     assert "tiingo_budget" in report["notes"]
     assert "tiingo_state_unreadable" not in report["notes"]
@@ -535,7 +535,7 @@ def test_fallback_state_unreadable_is_noted(daily_world):
     w.catch_up(w.cal.due[-2])
     w.massive.absent = {"DDD": w.cal.due[-1]}
     state = _quota_file(w, "not json")
-    assert w.run(deps=w.deps(state_dir=state)).exit_code == 1
+    assert w.run(deps=w.deps(state_dir=state)).exit_code == 3
     notes = _report(w)["notes"]
     assert {"tiingo_state_unreadable", "tiingo_budget"} <= set(notes)
     assert "tiingo_quota_persistence_off" not in notes
@@ -556,7 +556,7 @@ def test_invalid_report_data_is_an_error_before_ntfy(daily_world, monkeypatch):
 
     monkeypatch.setattr(run_module, "validate_daily_report", first_fails)
     result = w.run()
-    assert (result.outcome, result.exit_code) == ("error", 2)
+    assert (result.outcome, result.exit_code) == ("error", 1)
     assert [m["priority"] for m in w.ntfy.sent] == ["urgent"]  # never the invalid content
     report = _report(w)
     assert report["error"] == "ValueError" and report["gaps"] == []
@@ -569,7 +569,7 @@ def test_failing_clock_is_an_error_report(daily_world):
         raise RuntimeError("clock")
 
     result = w.run(deps=w.deps(now=broken))
-    assert (result.outcome, result.exit_code) == ("error", 2)
+    assert (result.outcome, result.exit_code) == ("error", 1)
     assert _report(w)["error"] == "RuntimeError"
 
 
@@ -659,7 +659,7 @@ def test_dry_run_failing_close_is_an_error(daily_world):
         return adapter
 
     result = w.run(write=False, deps=w.deps(massive=make))
-    assert (result.outcome, result.exit_code) == ("error", 2)
+    assert (result.outcome, result.exit_code) == ("error", 1)
     assert "OSError" in result.line and w.reports() == []
 
 
@@ -676,7 +676,7 @@ def test_bare_error_report_keeps_counts(daily_world, monkeypatch):
         real(data)
 
     monkeypatch.setattr(run_module, "validate_daily_report", first_fails)
-    assert w.run().exit_code == 2
+    assert w.run().exit_code == 1
     report = _report(w)
     assert report["sessions_done"] == [w.cal.due[-1].isoformat()]
     assert report["publish"]["batches"] > 0 and report["steps"]
@@ -794,7 +794,7 @@ def test_unresolved_member_degrades(daily_world):
     w.massive.absent = {"DDD": w.cal.due[-1]}
     w.tiingo.unknown = {"DDD"}
     result = w.run()
-    assert (result.outcome, result.exit_code) == ("degraded", 1)
+    assert (result.outcome, result.exit_code) == ("degraded", 3)
     report = _report(w)
     assert "members_unresolved" in report["reasons"]
     assert report["members_unresolved"] > 0
@@ -875,7 +875,7 @@ def test_member_jump_is_reported_as_an_issue(daily_world):
     w.catch_up(w.cal.due[-2])
     w.massive.scale = {"AAA": (w.cal.due[-1], 1.8)}
     result = w.run()
-    assert (result.outcome, result.exit_code) == ("degraded", 1)
+    assert (result.outcome, result.exit_code) == ("degraded", 3)
     report = _report(w)
     assert report["reasons"] == ["jump_without_action"]
     assert report["issues"] == [
@@ -927,7 +927,7 @@ def test_fallback_refresh_reads_only_the_absence_proofs(daily_world, monkeypatch
             return _real(*a, **kw)
 
         monkeypatch.setattr(_steps, name, spy)
-    assert w.run().exit_code == 1
+    assert w.run().exit_code == 3
     assert w.tiingo.requests == ["DDD"]
     assert calls == {"massive_delistings": 1, "massive_active_figis": 1, "tiingo_absent": 2}
 
@@ -941,7 +941,7 @@ def test_fallback_failure_degrades_with_daily_data_published(daily_world):
     w.massive.absent = {"DDD": w.cal.due[-1]}
     w.tiingo.fail = {"DDD": 400}
     result = w.run()
-    assert (result.outcome, result.exit_code) == ("degraded", 1), result.line
+    assert (result.outcome, result.exit_code) == ("degraded", 3), result.line
     report = _report(w)
     assert "provider_error" in report["reasons"] and report["error"] is None
     assert "provider_error_tiingo_prices" in report["notes"]
@@ -956,7 +956,7 @@ def test_symbols_refresh_failure_degrades_prices_still_built(daily_world):
     w.catch_up(w.cal.due[-2])
     w.massive.fail = {"/reference/tickers": 400}
     result = w.run(deps=_aged_symbols(w))
-    assert (result.outcome, result.exit_code) == ("degraded", 1), result.line
+    assert (result.outcome, result.exit_code) == ("degraded", 3), result.line
     report = _report(w)
     assert report["reasons"] == ["provider_error"]
     assert "provider_error_massive_symbols" in report["notes"]
@@ -970,7 +970,7 @@ def test_daily_prices_failure_degrades(daily_world):
     w.catch_up(w.cal.due[-3])
     w.massive.fail = {w.cal.due[-2].isoformat(): 400}  # one grouped session refused
     result = w.run()
-    assert (result.outcome, result.exit_code) == ("degraded", 1), result.line
+    assert (result.outcome, result.exit_code) == ("degraded", 3), result.line
     report = _report(w)
     assert "provider_error" in report["reasons"]
     assert "provider_error_massive_prices" in report["notes"]
@@ -982,7 +982,7 @@ def test_daily_key_refused_stays_an_error(daily_world):
     w.catch_up(w.cal.due[-2])
     w.massive.fail = {"/aggs/grouped/": 401}
     result = w.run()
-    assert (result.outcome, result.exit_code) == ("error", 2)
+    assert (result.outcome, result.exit_code) == ("error", 1)
     assert _report(w)["error"] == "MassiveKeyError"
     assert w.ntfy.sent[-1]["priority"] == "urgent"
 
@@ -999,7 +999,7 @@ def test_openfigi_failure_degrades(daily_world, fake_figi):
             raise OpenFigiError("OpenFIGI still answers HTTP 429 after 3 retries")
 
     result = w.run(deps=w.deps(openfigi=Broken))
-    assert (result.outcome, result.exit_code) == ("degraded", 1), result.line
+    assert (result.outcome, result.exit_code) == ("degraded", 3), result.line
     report = _report(w)
     assert report["reasons"] == ["provider_error"]
     assert "provider_error_openfigi_map" in report["notes"]
@@ -1016,7 +1016,7 @@ def test_report_write_failure_sends_a_second_urgent_alert(daily_world, monkeypat
 
     monkeypatch.setattr(run_module, "write_daily_report", refuse)
     result = w.run()
-    assert result.exit_code == 2
+    assert result.exit_code == 1
     assert [m["priority"] for m in w.ntfy.sent] == ["min", "urgent"]
     assert w.ntfy.sent[-1]["body"].startswith("error: OSError")
     assert "/private" not in w.ntfy.sent[-1]["body"]

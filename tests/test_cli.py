@@ -366,10 +366,16 @@ def test_fetch_argument_errors(env, run):
 
 
 def test_exit_codes(env, run, capsys):
+    assert (EXIT_OK, EXIT_ERROR, EXIT_DEGRADED) == (0, 1, 3)  # the doctrine shared with ods
     assert run(*HISTORY_ARGS) == EXIT_OK
     assert run("build", "--source", "tiingo", "--all-symbols") == EXIT_DEGRADED
     assert run("build", "--source", "tiingo", "--all-symbols", "--allow-degraded") == EXIT_OK
     assert run("load-history", "--dir", "{root}/missing") == EXIT_ERROR
+    usage = ("build", "--source", "tiingo", "--all-symbols", "--from", "2025-06-02")
+    assert run(*usage) == EXIT_ERROR  # a UsageError, refused before any work
+    with pytest.raises(SystemExit) as parsed:
+        run("build", "--no-such-option")
+    assert parsed.value.code == 2  # argparse's own usage error keeps its code
     lines = [x for x in capsys.readouterr().out.splitlines() if x]
     assert lines[1].startswith("build: degraded (dry run)")
     assert "reasons=fetch_logs_not_recorded" in lines[1]

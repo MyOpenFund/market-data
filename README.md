@@ -90,9 +90,9 @@ Other open-data-store variables (publisher, catalogue tuning) are documented in 
 
 `market-data <command>` runs on the store host. Every command is a **dry run** unless `--write`:
 it computes what it can and writes nothing (`fetch` lists the requests it would make and the quota
-they would spend). Each prints one summary line (counts, never a label) and exits 0 (`ok`), 1
-(`degraded`; 0 with `--allow-degraded`) or 2 (`error`, or a usage error refused before any
-work). Common flags: `--write`, `--allow-degraded`, `--archive`, `--reports`, and `--landing` for
+they would spend). Each prints one summary line (counts, never a label) and exits 0 (`ok`), 3
+(`degraded`; 0 with `--allow-degraded`) or 1 (`error`, or a usage error refused before any
+work); argparse's own errors (an unknown option, a missing argument) still exit 2. Common flags: `--write`, `--allow-degraded`, `--archive`, `--reports`, and `--landing` for
 the commands that land batches. `--source` takes the adapters shipped here (`massive`,
 `tiingo`); an adapter from your own package is driven through the Python API
 (`market_data.pipeline`).
@@ -248,8 +248,8 @@ market-data daily --write            # the real run
 market-data daily --write --allow-degraded
 ```
 
-Exit codes: 0 `ok`, 1 `degraded` (0 with `--allow-degraded`), 2 `error` or a usage or
-configuration error refused before any work. The run prints one summary line (counts, never a
+Exit codes: 0 `ok`, 3 `degraded` (0 with `--allow-degraded`, unless the report could not be
+written), 1 `error` or a usage or configuration error refused before any work. The run prints one summary line (counts, never a
 label).
 
 **Run order, in outline.** Preconditions first (the daily source declared, a published mapping
@@ -261,7 +261,7 @@ needed), never a silent quota spend. The daily source is fetched (prices per ses
 actions, symbol lists when stale), mapped, published, built and published. A first verdict is
 computed; Tiingo is then asked for the unexplained gaps within its budget, with its own mapping
 rows, build and publish, and a final verdict closes the run. A `--write` run holds a job lock
-(`<MOF_MARKET_REPORTS>/.daily.lock`): a second `--write` run started while one is active exits 2
+(`<MOF_MARKET_REPORTS>/.daily.lock`): a second `--write` run started while one is active exits 1
 at once (and sends no alert: the active run alerts for itself). A dry run or `--check` takes no
 lock.
 
@@ -285,7 +285,7 @@ or a transport error still failing after the adapter's retries, an unusable answ
 quota refusal, an OpenFIGI failure) does not stop the run: the archived data is used, the run
 goes on and ends `degraded` with the reason `provider_error`; the report's notes name the source
 and step (`provider_error_<source>_<step>`). A refused key, a failed dump, publish or store read,
-and any other exception are errors (exit 2).
+and any other exception are errors (exit 1).
 
 **First watched night.** A member lacking a price before the junction (the export's last session
 to the daily source's first) may make the first dry run show `session_not_published` cells and

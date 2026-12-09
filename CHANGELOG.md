@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Breaking CLI contract: exit codes.** Every command now exits 0 `ok`, 3 `degraded` and 1
+  `error` (was 0, 1 and 2), the codes open-data-store's publisher uses. A usage error refused
+  before any work (`UsageError`, a bad `daily` configuration, the job lock busy) now exits 1;
+  argparse's own errors (an unknown option, a missing argument) still exit 2. A wrapper that
+  reads the exit code must be updated.
+- **`daily --allow-degraded`** maps only a degraded exit code to 0: a degraded run whose report
+  could not be written now exits 1 (error) instead of 0.
+
 ## 0.2.0 (2026-12-02)
 
 The daily job.

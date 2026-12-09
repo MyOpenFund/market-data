@@ -43,7 +43,7 @@ with ``provider_error`` (spec D8). A refused key (``KEY_ERRORS``) stays an error
 A dry run (``write=False``) stops before the first network call: it prints the plan (sessions,
 requests, quota) and the verdict on what is stored, and writes nothing (no report file).
 Any exception (the clock and closing the adapters included) ends the run as ``error``: a report
-naming its type only, an urgent ntfy, exit 2. The report data is validated before the ntfy is
+naming its type only, an urgent ntfy, exit 1. The report data is validated before the ntfy is
 sent; invalid data turns the run into an error with a bare report. A report that cannot be
 written after the ntfy sends a second, urgent ntfy (the error type only).
 The publication is the only writer of the store; reports and ntfy happen once, at the end.
@@ -104,7 +104,7 @@ from market_data.resolve.mapping import MANUAL_MAPPING_ENV, load_manual_mapping
 
 __all__ = ["DailyDeps", "DailyResult", "PreconditionError", "alert_error", "check", "run_daily"]
 
-EXIT = {"ok": 0, "degraded": 1, "error": 2}
+EXIT = {"ok": 0, "degraded": 3, "error": 1}
 OPENFIGI_CALLS = "openfigi_jobs"  # the ``calls`` key of the OpenFIGI jobs sent
 OPENFIGI = "openfigi"  # the OpenFIGI client's name in a provider-error note
 PROVIDER_ERROR = "provider_error"  # reason: a provider call failed this run (spec D8)
@@ -198,7 +198,7 @@ _PLAIN = (PreconditionError, CatchupTooLargeError, ExceptionsFileError, ConfigEr
 @dataclass(frozen=True)
 class DailyResult:
     outcome: str  # ok | degraded | error
-    exit_code: int  # 0 | 1 | 2 (the CLI maps degraded to 0 with --allow-degraded)
+    exit_code: int  # 0 ok | 3 degraded | 1 error (the CLI maps 3 to 0 with --allow-degraded)
     report_paths: tuple[Path, ...]
     line: str  # the one summary line the CLI prints
 
@@ -803,7 +803,7 @@ def _finish(
         parts.append(f"error={_message(error)}")
     try:
         paths: tuple[Path, ...] = write_daily_report(deps.reports, run_id, data)
-    except Exception as exc:  # noqa: BLE001 - the run's record is lost: say so, exit 2
+    except Exception as exc:  # noqa: BLE001 - the run's record is lost: say so, exit 1
         print(f"daily: report not written ({type(exc).__name__})", file=sys.stderr)
         paths, code = (), EXIT["error"]
         # the alert already sent did not know: a second, urgent one (the error type only)
