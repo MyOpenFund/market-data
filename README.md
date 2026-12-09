@@ -353,8 +353,8 @@ written) sends a best-effort urgent message naming the error type only.
 
 **Deployment.** The container image and a NAS recipe (compose file, `.env.example`, schedule) are
 under `deploy/nas/`; see its README. The image runs `market-data daily --write` on
-`DAILY_CRON`, default `30 3 * * 2-6` with `TZ=Europe/Paris` (03:30 Tuesday to Saturday), to
-confirm from the publication probes. `OPENFIGI_API_KEY` is optional in the CLI (the NAS recipe requires it).
+`DAILY_CRON`, default `30 4 * * 2-6` with `TZ=Europe/Paris` (04:30 Tuesday to Saturday, after
+each US session is published). `OPENFIGI_API_KEY` is optional in the CLI (the NAS recipe requires it).
 
 ## History-file format
 

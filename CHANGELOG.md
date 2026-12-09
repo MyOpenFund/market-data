@@ -9,6 +9,9 @@
   reads the exit code must be updated.
 - **`daily --allow-degraded`** maps only a degraded exit code to 0: a degraded run whose report
   could not be written now exits 1 (error) instead of 0.
+- **Image schedule:** `DAILY_CRON` defaults to `30 4 * * 2-6` (04:30 Paris, was 03:30), after the
+  US session is published (probes: 20:01-21:31 ET on the Massive free plan). A `.env` that sets
+  `DAILY_CRON` is unchanged.
 
 ## 0.2.0 (2026-12-02)
 

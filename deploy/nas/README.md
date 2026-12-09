@@ -16,10 +16,10 @@ a private directory (archive, reports, state, exceptions file).
 
 ## Schedule
 
-`DAILY_CRON` (five fields, read by the image entrypoint) defaults to `30 3 * * 2-6` in the
-`Europe/Paris` time zone: 03:30 Tuesday to Saturday, the middle of the night after each US
-session. The default is to confirm from the publication probes; change it in `.env` when they
-say otherwise.
+`DAILY_CRON` (five fields, read by the image entrypoint) defaults to `30 4 * * 2-6` in the
+`Europe/Paris` time zone: 04:30 Tuesday to Saturday, 22:30 ET most of the year. The publication
+probes (2026-12-03) found the Massive free plan serving a session between 20:01 and 21:31 ET.
+Change it in `.env` if needed.
 
 ## Check, manual run (Dockge)
 
