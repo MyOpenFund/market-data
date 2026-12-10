@@ -73,7 +73,7 @@ def _text(raw: str) -> str:
 
 # field name -> (env var, default raw string or None, parser, rule description)
 _SPEC: dict[str, tuple[str, str | None, Callable[[str], Any], str]] = {
-    "publication_delay": ("MOF_DAILY_PUBLICATION_DELAY_MIN", "120", _delay, "integer minutes >= 0"),
+    "publication_delay": ("MOF_DAILY_PUBLICATION_DELAY_MIN", "360", _delay, "integer minutes >= 0"),
     "publication_grace_sessions": (
         "MOF_DAILY_PUBLICATION_GRACE_SESSIONS",
         "1",
