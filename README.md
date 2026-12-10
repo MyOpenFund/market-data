@@ -295,8 +295,8 @@ is still Massive's current trade date (since 23/5 trading, 2026-12-06: from 21:0
 before to 20:00 ET; the New York date, the next day from 21:00 ET), ends the run `degraded` with
 the reason `session_not_published` and the note `massive_not_published_<session>`; the session
 has no price, so the next run asks it again. Any other 401 or 403 stays an error. With the
-default schedule and delay the session is asked after 22:00 ET, when its trade date is over:
-there this 403 cannot happen, and a 403 means a refused key or plan.
+default schedule and delay the session is asked after 22:00 ET, when its trade date is over: a
+403 there, even this one (Massive later than usual), stays an error.
 
 **First watched night.** A member lacking a price before the junction (the export's last session
 to the daily source's first) may make the first dry run show `session_not_published` cells and

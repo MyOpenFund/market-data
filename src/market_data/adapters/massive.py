@@ -217,7 +217,8 @@ BASE_URL = "https://api.massive.com"
 TODAY_REFUSED_STATUS = "NOT_AUTHORIZED"
 TODAY_REFUSED_MESSAGE = "Attempted to request today's data before end of day"
 # Massive's trade date D runs from 21:00 ET on the evening before to 20:00 ET on D (23/5 trading,
-# from 2026-12-06): from this hour, New York time, the current trade date is the next day.
+# from 2026-12-06); the 20:00-21:00 ET pause still counts as D. From this hour, New York time,
+# the current trade date is the next day.
 TRADE_DATE_START_HOUR = 21
 API_KEY_ENV = "MASSIVE_API_KEY"
 FREE_PLAN_RPM = 5
