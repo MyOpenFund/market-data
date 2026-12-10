@@ -58,12 +58,13 @@ them when it reads the published identifiers, and takes the newest history load'
 from its run directory (its rows may not be published yet).
 
 A usage error (arguments, missing paths, an adapter not allowed, an unregistered source code)
-is refused before any work: exit 2, a message on stderr, no run record and no report.
-Otherwise each command prints one summary line (counts, never a label) and exits 0 (``ok``), 1
-(``degraded``; 0 with ``--allow-degraded``) or 2 (``error``). An exception is caught: its type and
+is refused before any work: exit 1, a message on stderr, no run record and no report
+(argparse's own errors, an unknown option or a missing argument, still exit 2).
+Otherwise each command prints one summary line (counts, never a label) and exits 0 (``ok``), 3
+(``degraded``; 0 with ``--allow-degraded``) or 1 (``error``). An exception is caught: its type and
 message go to stderr, and an ``error`` report naming its type only is written to the reports
 directory (dry run included) before the exit. A successful ``--write`` whose run record cannot
-be saved exits 2 ("batches landed but run record not saved", "archive written ..." for a
+be saved exits 1 ("batches landed but run record not saved", "archive written ..." for a
 fetch).
 """
 
@@ -101,13 +102,13 @@ from market_data.resolve.mapping import load_manual_mapping
 
 __all__ = ["EXIT_DEGRADED", "EXIT_ERROR", "EXIT_OK", "main", "make_adapter"]
 
-EXIT_OK, EXIT_DEGRADED, EXIT_ERROR = 0, 1, 2
+EXIT_OK, EXIT_DEGRADED, EXIT_ERROR = 0, 3, 1  # as open-data-store's publisher
 _LISTED = 20  # planned requests printed by a fetch dry run
 PROVIDER_SOURCES = ("massive", "tiingo")
 
 
 class UsageError(ValueError):
-    """A command refused before any work (arguments, paths, allowed adapters): exit 2, no run
+    """A command refused before any work (arguments, paths, allowed adapters): exit 1, no run
     record and no report."""
 
 
@@ -538,7 +539,7 @@ def _record(step: str, args: argparse.Namespace, result: pipeline.StepResult) ->
         try:
             write_report(result.summary, reports)
             report_written = True
-        except Exception as exc:  # noqa: BLE001 - an error run exits 2 whatever happens here
+        except Exception as exc:  # noqa: BLE001 - an error run exits 1 whatever happens here
             print(f"{step}: error report not written ({type(exc).__name__})", file=sys.stderr)
     if not (args.write and step != "report"):
         return True
@@ -704,7 +705,7 @@ DAILY_LOCK = ".daily.lock"  # the job lock, in the reports directory
 def _daily(args: argparse.Namespace) -> int:
     """``daily``: the nightly job (``daily.run``). Its configuration and paths come from the
     environment only; a bad value is a usage error (names, never values). ``--write`` holds the
-    job lock ``<reports>/.daily.lock`` (non-blocking: a second run exits 2 at once, and the
+    job lock ``<reports>/.daily.lock`` (non-blocking: a second run exits 1 at once, and the
     active run alerts for itself). Under ``--write``, a failure before the run (configuration,
     deps, the job lock unavailable) sends a best-effort urgent ntfy naming the error type only
     (``NTFY_URL`` read from the environment when the configuration itself failed)."""
@@ -755,8 +756,8 @@ def _daily(args: argparse.Namespace) -> int:
         if lock is not None:
             lock.close()
     print(result.line)
-    if result.outcome == "degraded" and args.allow_degraded:
-        return EXIT_OK
+    if result.exit_code == EXIT_DEGRADED and args.allow_degraded:
+        return EXIT_OK  # a degraded run only: a report write failure stays an error
     return result.exit_code
 
 

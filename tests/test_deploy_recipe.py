@@ -167,13 +167,21 @@ def test_pr_job_does_not_push() -> None:
     assert any(s.get("with", {}).get("push") is False for s in steps)
 
 
-def test_cron_default_is_the_middle_of_the_night_everywhere() -> None:
-    default = "30 3 * * 2-6"
-    for path in ("Dockerfile", "docker/entrypoint.sh", "deploy/nas/README.md", "README.md"):
+def test_cron_default_follows_the_publication_probes_everywhere() -> None:
+    default = "30 4 * * 2-6"  # 04:30 Paris, after the 20:01-21:31 ET publication window
+    paths = (
+        "Dockerfile",
+        "docker/entrypoint.sh",
+        "deploy/nas/README.md",
+        "deploy/nas/.env.example",
+        "README.md",
+    )
+    for path in paths:
         text = (ROOT / path).read_text()
         assert default in text, path
-        assert "30 6 * * 2-6" not in text, path
-    assert "publication probes" in (ROOT / "deploy/nas/README.md").read_text()
+        for stale in ("30 3 * * 2-6", "30 6 * * 2-6", "to confirm from the publication probes"):
+            assert stale not in " ".join(text.split()), (path, stale)
+    assert "21:31 ET" in (ROOT / "deploy/nas/README.md").read_text()
 
 
 def test_image_home_is_tmp() -> None:

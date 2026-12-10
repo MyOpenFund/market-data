@@ -73,6 +73,20 @@ def test_allow_degraded(wired):
     assert main(["daily", "--write", "--allow-degraded"]) == EXIT_OK  # second run: still degraded
 
 
+def test_allow_degraded_keeps_a_report_write_failure(wired, monkeypatch):
+    w = wired
+    w.catch_up(w.cal.due[-2])
+    w.massive.absent = {"DDD": w.cal.due[-1]}
+    w.tiingo.unknown = {"DDD"}
+
+    def unwritable(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(run_module, "write_daily_report", unwritable)
+    # the verdict says degraded, but the run's record is lost: an error, never masked
+    assert main(["daily", "--write", "--allow-degraded"]) == EXIT_ERROR
+
+
 def test_bad_config_is_a_usage_error(wired, monkeypatch, capsys):
     monkeypatch.setenv("MOF_DAILY_MAX_CATCHUP_SESSIONS", "zero")
     assert main(["daily"]) == EXIT_ERROR

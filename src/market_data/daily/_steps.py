@@ -52,7 +52,7 @@ _MEMBER_COLUMNS = ("instrument_id", "index_code", "valid_from", "valid_to")
 
 
 class PreconditionError(RuntimeError):
-    """The store is not ready for the nightly job (spec §6.1): exit 2, a plain message."""
+    """The store is not ready for the nightly job (spec §6.1): exit 1, a plain message."""
 
 
 # --- the store ----------------------------------------------------------------------------------
