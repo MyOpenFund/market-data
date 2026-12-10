@@ -68,7 +68,8 @@ Key and quota (spec §8.3: respected, never worked around)
 
 Parse (``parse`` / ``parse_report``)
     prices → ``RAW_PRICE_SCHEMA``: ``T`` (per-symbol fetch: the fetch's symbol) → source_symbol;
-    valid_date = the requested session for a grouped fetch, else the bar timestamp ``t`` (ms UTC)
+    valid_date = the requested session for a grouped fetch, else Massive's trade date of the bar
+    timestamp ``t`` (ms UTC; New York date, the next day from 21:00 ET: 23/5 trading)
     as a calendar date in ``exchange_tz``; o/h/l/c as floats; ``v`` → int64 (missing → null;
     a decimal volume rounded by ``volume_rounding``, see ``base.round_volume``);
     currency ``USD``.
@@ -753,8 +754,7 @@ class MassiveAdapter:
 
     def trade_date(self) -> date:
         """Massive's current trade date: the New York date, the next day from 21:00 ET."""
-        local = self._now().astimezone(self.exchange_tz)
-        return local.date() + timedelta(days=1 if local.hour >= TRADE_DATE_START_HOUR else 0)
+        return _trade_date(self._now(), self.exchange_tz)
 
     def _not_published(self, payload: bytes, session: date) -> bool:
         """The captured "today's data before end of day" refusal, on Massive's current trade
@@ -854,7 +854,7 @@ class MassiveAdapter:
             low, high = TIMESTAMP_RANGE
             if not low.timestamp() * 1000 <= stamp < high.timestamp() * 1000:
                 raise _KeptOut(BAD_TIMESTAMP, symbol)
-            day = datetime.fromtimestamp(stamp / 1000, UTC).astimezone(self.exchange_tz).date()
+            day = _trade_date(datetime.fromtimestamp(stamp / 1000, UTC), self.exchange_tz)
         close = _number(row.get("c"), symbol, day)
         if close is None:
             raise _KeptOut(MISSING_FIELD, symbol, day)
@@ -1009,6 +1009,15 @@ def adapter() -> MassiveAdapter:
 def _origin(url: str) -> tuple[str, str]:
     parts = urlsplit(url)
     return parts.scheme.lower(), parts.netloc.lower()
+
+
+def _trade_date(moment: datetime, exchange_tz: ZoneInfo) -> date:
+    """Massive's trade date of ``moment``: its date in ``exchange_tz``, the next day from
+    ``TRADE_DATE_START_HOUR``. A daily bar's ``t`` is midnight ET of its session up to
+    2026-12-04 and 21:00 ET on the evening before from 2026-12-07 (23/5 trading): both give the
+    session."""
+    local = moment.astimezone(exchange_tz)
+    return local.date() + timedelta(days=1 if local.hour >= TRADE_DATE_START_HOUR else 0)
 
 
 def _status_word(payload: bytes) -> str:
