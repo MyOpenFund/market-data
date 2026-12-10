@@ -492,8 +492,9 @@ def test_parse_grouped_prices():
 
 def test_parse_per_symbol_dates_in_new_york():
     body = fixture("aggs_AAA.json")
-    # 2026-11-19T03:00Z is still 2026-11-18 in New York
-    body["results"].append({**body["results"][0], "t": 1795057200000, "c": 11.0})
+    # 2026-11-19T01:00Z is 20:00 ET on 2026-11-18: still that trade date in New York (from
+    # 21:00 ET it would be the next one: see the trade-date tests below)
+    body["results"].append({**body["results"][0], "t": 1795050000000, "c": 11.0})
     table = make().parse(
         result("prices", body, symbol="AAA", frm=date(2026, 11, 19), to=date(2026, 11, 20))
     )
@@ -1432,3 +1433,50 @@ def test_not_published_stops_after_the_sessions_already_served():
     assert next(it).status == "error"
     with pytest.raises(MassiveNotPublishedError):
         next(it)
+
+
+# --- per-ticker daily bars dated by Massive's trade date (23/5 trading, from 2026-12-07) ------
+
+# Real AAPL ``t`` values (ms UTC), grouped answer of 2026-12-10: midnight ET up to 2026-12-04,
+# then 21:00 ET on the evening before (the start of Massive's trade date).
+AAPL_BARS = [
+    (date(2026, 12, 1), 1796101200000),  # 2026-12-01T05:00Z = 00:00 ET
+    (date(2026, 12, 2), 1796187600000),
+    (date(2026, 12, 3), 1796274000000),
+    (date(2026, 12, 4), 1796360400000),
+    (date(2026, 12, 7), 1796608800000),  # 2026-12-07T02:00Z = 2026-12-06 21:00 ET
+    (date(2026, 12, 8), 1796695200000),
+    (date(2026, 12, 9), 1796781600000),
+]
+
+
+def test_aggs_bars_are_dated_by_the_trade_date_across_the_23_5_switch():
+    for session, stamp in AAPL_BARS:  # the fixture is what Massive sent
+        local = datetime.fromtimestamp(stamp / 1000, UTC)
+        assert local.date() == session or local.hour == 2
+    rows = [
+        {"o": 350.0, "h": 351.0, "l": 349.0, "c": 350.5, "v": 1000, "t": stamp}
+        for _, stamp in AAPL_BARS
+    ]
+    body = {"status": "OK", "ticker": "AAPL", "results": rows, "resultsCount": len(rows)}
+    adapter = _at(datetime(2026, 12, 10, 9, 0, tzinfo=UTC), Recorder([ok(body)]))
+    (result,) = adapter.fetch("prices", ["AAPL"], date(2026, 12, 1), date(2026, 12, 9))
+    table = adapter.parse(result)
+    assert table["valid_date"].to_pylist() == [s for s, _ in AAPL_BARS]
+
+
+@pytest.mark.parametrize(
+    ("stamp", "day"),
+    [
+        (datetime(2026, 7, 6, 4, 0, tzinfo=UTC), date(2026, 7, 6)),  # 00:00 EDT, before 23/5
+        (datetime(2027, 7, 6, 1, 0, tzinfo=UTC), date(2027, 7, 6)),  # 21:00 EDT on the 5th
+        (datetime(2027, 1, 5, 2, 0, tzinfo=UTC), date(2027, 1, 5)),  # 21:00 EST on the 4th
+        (datetime(2027, 1, 5, 1, 59, tzinfo=UTC), date(2027, 1, 4)),  # 20:59 EST: still the 4th
+    ],
+)
+def test_aggs_bar_date_turns_at_2100_et_in_summer_and_winter(stamp, day):
+    ms = int(stamp.timestamp() * 1000)
+    body = {"status": "OK", "results": [{"o": 1.0, "h": 1.0, "l": 1.0, "c": 1.0, "v": 1, "t": ms}]}
+    adapter = _at(datetime(2027, 12, 31, tzinfo=UTC), Recorder([ok(body)]))
+    (result,) = adapter.fetch("prices", ["AAA"], day - timedelta(days=3), day + timedelta(days=3))
+    assert adapter.parse(result)["valid_date"].to_pylist() == [day]

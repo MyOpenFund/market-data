@@ -21,6 +21,14 @@
   with `session_not_published` (was an error, as a refused key); the next run asks it again. Any
   other 401/403 stays an error. New `MassiveNotPublishedError` (a `MassiveError`, not a
   `MassiveKeyError`) and `MassiveAdapter.trade_date()`.
+- **Fix: Massive per-symbol daily bars dated one day early from 2026-12-07.** With 23/5 trading
+  Massive stamps a daily bar `t` at 21:00 ET on the evening before (the start of its trade date)
+  instead of midnight ET. A per-symbol `fetch --kind prices` dated each bar by the New York date
+  of `t`, so every bar from 2026-12-07 landed on the previous day. Bars are now dated by Massive's
+  trade date (the New York date, the next day from 21:00 ET); bars stamped at midnight ET keep
+  their date. Grouped fetches (the daily job) were not affected: they are dated by the requested
+  session. A store that already published rows from such a fetch keeps them: look for `massive`
+  prices dated on a non-session day, or one session early, since 2026-12-06.
 
 ## 0.2.0 (2026-12-02)
 
