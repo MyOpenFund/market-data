@@ -197,17 +197,29 @@ __all__ = [
     "SYMBOLS_LIST_KEY",
     "TICKERS_LIMIT",
     "TIMESTAMP_RANGE",
+    "TODAY_REFUSED_MESSAGE",
+    "TODAY_REFUSED_STATUS",
+    "TRADE_DATE_START_HOUR",
     "UNKNOWN_ADJUSTMENT_TYPE",
     "UNKNOWN_DISTRIBUTION_TYPE",
     "MassiveAdapter",
     "MassiveError",
     "MassiveKeyError",
+    "MassiveNotPublishedError",
     "ParseReport",
     "adapter",
 ]
 
 SOURCE_CODE = "massive"
 BASE_URL = "https://api.massive.com"
+# A 403 that says a session is not published yet (probes 2026-12-03 and 2026-12-10): its status
+# word is shared with the history-window refusal, so only this message start tells them apart.
+TODAY_REFUSED_STATUS = "NOT_AUTHORIZED"
+TODAY_REFUSED_MESSAGE = "Attempted to request today's data before end of day"
+# Massive's trade date D runs from 21:00 ET on the evening before to 20:00 ET on D (23/5 trading,
+# from 2026-12-06); the 20:00-21:00 ET pause still counts as D. From this hour, New York time,
+# the current trade date is the next day.
+TRADE_DATE_START_HOUR = 21
 API_KEY_ENV = "MASSIVE_API_KEY"
 FREE_PLAN_RPM = 5
 DEFAULT_MAX_RETRIES = 3
@@ -307,6 +319,18 @@ class MassiveError(RuntimeError):
 
 class MassiveKeyError(MassiveError):
     """No usable key, or a key Massive refuses."""
+
+
+class MassiveNotPublishedError(MassiveError):
+    """Massive refused a grouped session as "today's data before end of day" while that session
+    is still its current trade date: not published yet, never a refused key (``session``)."""
+
+    def __init__(self, session: date) -> None:
+        super().__init__(
+            f"Massive has not published the session {session.isoformat()} yet (HTTP 403, "
+            "today's data before end of day); the next run asks it again"
+        )
+        self.session = session
 
 
 def _no_kept_out() -> dict[str, tuple[Key, ...]]:
@@ -526,7 +550,11 @@ class MassiveAdapter:
         for day in self._closed_sessions(start, end):
             url = f"{self.base_url}/v2/aggs/grouped/locale/us/market/stocks/{day.isoformat()}"
             yield from self._emit(
-                WHOLE_MARKET_SYMBOL, "prices", day, day, lambda u=url: self._get(u, params)
+                WHOLE_MARKET_SYMBOL,
+                "prices",
+                day,
+                day,
+                lambda u=url, d=day: self._get(u, params, session=d),
             )
 
     def _fetch_aggs(self, names: list[str], start: date, end: date) -> Iterator[FetchResult]:
@@ -676,7 +704,12 @@ class MassiveAdapter:
         if self._next is not None and now < self._next:
             self._sleep(self._next - now)
 
-    def _get(self, url: str, params: Mapping[str, str] | None) -> tuple[bytes, Mapping[str, Any]]:
+    def _get(
+        self, url: str, params: Mapping[str, str] | None, *, session: date | None = None
+    ) -> tuple[bytes, Mapping[str, Any]]:
+        """One GET with retries. ``session``: the grouped call's session, the only call whose 403
+        may mean "not published yet" (``MassiveNotPublishedError``); any other 401/403 is a
+        ``MassiveKeyError``."""
         self._check_key()
         assert self._key is not None
         auth = _BearerAuth(self._key)
@@ -692,6 +725,12 @@ class MassiveAdapter:
                 status = response.status_code
                 if status == 200:
                     return response.content, _body(response.content)
+                if (
+                    status == 403
+                    and session is not None
+                    and self._not_published(response.content, session)
+                ):
+                    raise MassiveNotPublishedError(session)
                 if status in (401, 403):
                     raise MassiveKeyError(
                         f"Massive answered HTTP {status} ({_status_word(response.content)}): "
@@ -711,6 +750,28 @@ class MassiveAdapter:
                 )
             self._next = max(self._next, self._clock() + wait)
         raise AssertionError("unreachable")  # pragma: no cover
+
+    def trade_date(self) -> date:
+        """Massive's current trade date: the New York date, the next day from 21:00 ET."""
+        local = self._now().astimezone(self.exchange_tz)
+        return local.date() + timedelta(days=1 if local.hour >= TRADE_DATE_START_HOUR else 0)
+
+    def _not_published(self, payload: bytes, session: date) -> bool:
+        """The captured "today's data before end of day" refusal, on Massive's current trade
+        date (a session of an earlier trade date can never be "today's data")."""
+        try:
+            body = json.loads(payload)
+        except ValueError:
+            return False
+        if not isinstance(body, dict):
+            return False
+        message = body.get("message")
+        return (
+            body.get("status") == TODAY_REFUSED_STATUS
+            and isinstance(message, str)
+            and message.startswith(TODAY_REFUSED_MESSAGE)
+            and session == self.trade_date()
+        )
 
     # --- parse ---------------------------------------------------------------------------------
 

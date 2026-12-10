@@ -977,6 +977,45 @@ def test_daily_prices_failure_degrades(daily_world):
     assert report["sessions_done"] == [w.cal.due[-1].isoformat()]
 
 
+def test_session_not_published_yet_degrades_and_is_asked_again(daily_world):
+    # Massive refuses the newest session as "today's data before end of day" while it is still
+    # its current trade date (17:00 ET after the close): degraded, not a key error
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+    newest = w.cal.due[-1]
+    w.massive.today_refused = {newest}
+    w.massive.now = w.cal.close_utc[newest] + timedelta(hours=1)
+    result = w.run()
+    assert (result.outcome, result.exit_code) == ("degraded", 3), result.line
+    report = _report(w)
+    assert report["error"] is None
+    assert "session_not_published" in report["reasons"]
+    assert "provider_error" not in report["reasons"]
+    assert f"massive_not_published_{newest.isoformat().replace('-', '_')}" in report["notes"]
+    assert newest.isoformat() not in report["sessions_done"]
+    assert w.ntfy.sent[-1]["priority"] == "high"
+    prices = w.read("prices")
+    assert prices.filter(pc.equal(prices["valid_date"], newest)).num_rows == 0
+    # the next night: published, asked again, ok
+    w.massive.today_refused, w.massive.now = set(), None
+    asked = len(w.massive.grouped())
+    result = w.run()
+    assert (result.outcome, result.exit_code) == ("ok", 0), result.line
+    assert w.massive.grouped()[asked:][-1].endswith(newest.isoformat())
+
+
+def test_today_refused_after_the_trade_date_turned_stays_an_error(daily_world):
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+    newest = w.cal.due[-1]
+    w.massive.today_refused = {newest}
+    w.massive.now = w.cal.close_utc[newest] + timedelta(hours=6)  # 22:00 ET: next trade date
+    result = w.run()
+    assert (result.outcome, result.exit_code) == ("error", 1)
+    assert _report(w)["error"] == "MassiveKeyError"
+    assert w.ntfy.sent[-1]["priority"] == "urgent"
+
+
 def test_daily_key_refused_stays_an_error(daily_world):
     w = daily_world
     w.catch_up(w.cal.due[-2])

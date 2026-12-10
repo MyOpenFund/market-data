@@ -41,6 +41,7 @@ from market_data.adapters.massive import (
     MassiveAdapter,
     MassiveError,
     MassiveKeyError,
+    MassiveNotPublishedError,
     adapter,
 )
 from market_data.archive import RawArchive
@@ -1334,3 +1335,100 @@ def test_unknown_rule_of_a_third_party_adapter_is_not_on_the_line():
         write=False,
     )  # fmt: skip
     assert step.parameters == {} and "my label" not in step.line()
+
+
+# --- a session not published yet (403 "today's data", 2026-12-10 probes) --------------------
+
+TODAY_REFUSED = {
+    "status": "NOT_AUTHORIZED",
+    "request_id": "0" * 32,
+    "message": "Attempted to request today's data before end of day. Please upgrade your plan "
+    "at https://polygon.io/pricing",
+}
+HISTORY_REFUSED = {
+    "status": "NOT_AUTHORIZED",
+    "request_id": "0" * 32,
+    "message": "Attempted to request data past historical entitlements. Please upgrade your "
+    "plan at https://polygon.io/pricing",
+}
+SESSION = date(2026, 12, 9)  # a Wednesday, close 16:00 ET = 21:00 UTC
+
+
+def _at(now_utc: datetime, recorder: Recorder) -> MassiveAdapter:
+    return MassiveAdapter(
+        FAKE_KEY,
+        transport=httpx.MockTransport(recorder),
+        clock=FakeClock().clock,
+        sleep=FakeClock().sleep,
+        now=lambda: now_utc,
+    )
+
+
+@pytest.mark.parametrize(
+    "now_utc",
+    [
+        datetime(2026, 12, 9, 23, 0, tzinfo=UTC),  # 18:00 ET
+        datetime(2026, 12, 10, 1, 59, tzinfo=UTC),  # 20:59 ET: the trade date is still the 9th
+    ],
+)
+def test_today_refused_on_the_current_trade_date_is_not_published(now_utc):
+    it = _at(now_utc, Recorder([(403, {}, TODAY_REFUSED)])).fetch("prices", [], SESSION, SESSION)
+    assert next(it).status == "error"  # archived like any failed fetch
+    with pytest.raises(MassiveNotPublishedError) as exc:
+        next(it)
+    assert not isinstance(exc.value, MassiveKeyError)
+    assert isinstance(exc.value, MassiveError)
+    assert exc.value.session == SESSION
+    assert "2026-12-09" in str(exc.value) and "upgrade" not in str(exc.value)
+
+
+def test_today_refused_after_the_next_trade_date_began_is_a_key_error():
+    # 21:00 ET: Massive's trade date is the 10th; the 9th can no longer be "today's data"
+    now_utc = datetime(2026, 12, 10, 2, 0, tzinfo=UTC)
+    it = _at(now_utc, Recorder([(403, {}, TODAY_REFUSED)])).fetch("prices", [], SESSION, SESSION)
+    next(it)
+    with pytest.raises(MassiveKeyError):
+        next(it)
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (403, HISTORY_REFUSED),
+        (403, {"status": "NOT_AUTHORIZED"}),
+        (403, {"status": "ERROR", "message": TODAY_REFUSED["message"]}),
+        (401, TODAY_REFUSED),
+        (401, {"status": "ERROR", "error": "Unknown API Key"}),
+    ],
+)
+def test_other_refusals_on_the_current_trade_date_stay_key_errors(status, body):
+    now_utc = datetime(2026, 12, 9, 23, 0, tzinfo=UTC)
+    it = _at(now_utc, Recorder([(status, {}, body)])).fetch("prices", [], SESSION, SESSION)
+    next(it)
+    with pytest.raises(MassiveKeyError):
+        next(it)
+
+
+def test_today_refused_outside_the_grouped_call_stays_a_key_error():
+    now_utc = datetime(2026, 12, 9, 23, 0, tzinfo=UTC)
+    rec = Recorder([(403, {}, TODAY_REFUSED)])
+    it = _at(now_utc, rec).fetch("prices", ["AAPL"], SESSION, SESSION)  # per-ticker aggs
+    next(it)
+    with pytest.raises(MassiveKeyError):
+        next(it)
+    rec = Recorder([(403, {}, TODAY_REFUSED)])
+    it = _at(now_utc, rec).fetch("symbols", [], None, None)  # a reference endpoint
+    next(it)
+    with pytest.raises(MassiveKeyError):
+        next(it)
+
+
+def test_not_published_stops_after_the_sessions_already_served():
+    # sessions are asked oldest first: the earlier one is served, the current one refused
+    now_utc = datetime(2026, 12, 9, 23, 0, tzinfo=UTC)
+    rec = Recorder([ok({"status": "OK", "results": []}), (403, {}, TODAY_REFUSED)])
+    it = _at(now_utc, rec).fetch("prices", [], date(2026, 12, 8), SESSION)
+    assert next(it).status != "error"
+    assert next(it).status == "error"
+    with pytest.raises(MassiveNotPublishedError):
+        next(it)

@@ -8,7 +8,7 @@ from market_data.daily.config import ConfigError, DailyConfig
 
 def test_defaults_match_spec():
     c = DailyConfig.from_env({})
-    assert c.publication_delay == timedelta(minutes=120)
+    assert c.publication_delay == timedelta(minutes=360)
     assert c.publication_grace_sessions == 1
     assert c.max_catchup_sessions == 20
     assert (c.actions_lookback_days, c.actions_lookahead_days) == (10, 30)

@@ -38,7 +38,10 @@ empty session counts the later DUE sessions, published or not (a dead feed degra
 A provider call that fails (``PROVIDER_ERRORS``: an HTTP error, a 429 or transport error after the
 adapter's retries, an unusable answer, the fallback's own quota refusal; OpenFIGI through
 ``CappedFigi``) is recorded and the run goes on with what is archived: the run ends ``degraded``
-with ``provider_error`` (spec D8). A refused key (``KEY_ERRORS``) stays an error.
+with ``provider_error`` (spec D8). A refused key (``KEY_ERRORS``) stays an error. A session the
+daily source refuses as not published yet (``MassiveNotPublishedError``: a 403 "today's data" on
+Massive's current trade date) ends the run ``degraded`` with ``session_not_published``; it has no
+price, so the next run asks it again.
 
 A dry run (``write=False``) stops before the first network call: it prints the plan (sessions,
 requests, quota) and the verdict on what is stored, and writes nothing (no report file).
@@ -74,7 +77,7 @@ from market_data.adapters import massive as _massive_module
 from market_data.adapters import tiingo as _tiingo_module
 from market_data.adapters._quota import QuotaState, default_state_dir
 from market_data.adapters.base import allowed_adapters
-from market_data.adapters.massive import MassiveError, MassiveKeyError
+from market_data.adapters.massive import MassiveError, MassiveKeyError, MassiveNotPublishedError
 from market_data.adapters.tiingo import TiingoError, TiingoKeyError
 from market_data.archive import ARCHIVE_ENV, RawArchive
 from market_data.daily import _steps
@@ -108,6 +111,8 @@ EXIT = {"ok": 0, "degraded": 3, "error": 1}
 OPENFIGI_CALLS = "openfigi_jobs"  # the ``calls`` key of the OpenFIGI jobs sent
 OPENFIGI = "openfigi"  # the OpenFIGI client's name in a provider-error note
 PROVIDER_ERROR = "provider_error"  # reason: a provider call failed this run (spec D8)
+NOT_PUBLISHED = "session_not_published"  # reason: the daily source refused a session as not yet
+# published (Massive 403 "today's data" on its current trade date): asked again the next run
 # A provider call that fails (an HTTP error, a 429 or a transport error still failing after the
 # adapter's retries, an unusable answer) degrades the run; a refused key stays an error.
 PROVIDER_ERRORS: tuple[type[Exception], ...] = (MassiveError, TiingoError)
@@ -222,6 +227,7 @@ class _Record:
         default_factory=lambda: {"prices": [], "snapshots": []}
     )
     provider_errors: set[str] = field(default_factory=set)  # <source>_<step> of failed calls
+    not_published: set[date] = field(default_factory=set)  # sessions refused as not yet published
     started: float = field(default_factory=time.monotonic)
 
     def call(self, key: str, n: int) -> None:
@@ -234,6 +240,13 @@ class _Record:
         self.provider_errors.add(name)
         self.notes.add(f"{PROVIDER_ERROR}_{name}")
         self.steps.append(f"{line} error={error_type} reasons={PROVIDER_ERROR}")
+
+    def session_not_published(self, source: str, session: date, line: str) -> None:
+        """A session the daily source refused as not yet published: noted as
+        ``<source>_not_published_<session>``; the run goes on and ends degraded."""
+        self.not_published.add(session)
+        self.notes.add(f"{source}_not_published_{session.isoformat().replace('-', '_')}")
+        self.steps.append(f"{line} reasons={NOT_PUBLISHED}")
 
     def step(self, result: pipeline.StepResult) -> pipeline.StepResult:
         """Keep the step's line; a step whose outcome is ``error`` fails the run."""
@@ -323,6 +336,10 @@ class _Night:
             return self._fetch(adapter, kind, symbols, start, end)
         except KEY_ERRORS:
             raise
+        except MassiveNotPublishedError as exc:
+            line = f"fetch: degraded source={adapter.source_code} kind={kind}"
+            self.rec.session_not_published(adapter.source_code, exc.session, line)
+            return {}
         except PROVIDER_ERRORS as exc:
             code = adapter.source_code
             line = f"fetch: degraded source={code} kind={kind}"
@@ -696,10 +713,14 @@ def run_daily(config: DailyConfig, deps: DailyDeps, *, write: bool) -> DailyResu
 
 
 def _with_provider_errors(ev: _steps.Evaluation, rec: _Record) -> _steps.Evaluation:
-    """The final evaluation degraded by ``provider_error`` when a provider call failed."""
-    if not rec.provider_errors:
+    """The final evaluation degraded by ``provider_error`` when a provider call failed, and by
+    ``session_not_published`` when the daily source refused a session as not yet published."""
+    added = {PROVIDER_ERROR} if rec.provider_errors else set()
+    if rec.not_published:
+        added.add(NOT_PUBLISHED)
+    if not added:
         return ev
-    reasons = tuple(sorted({*ev.verdict.reasons, PROVIDER_ERROR}))
+    reasons = tuple(sorted({*ev.verdict.reasons, *added}))
     return replace(ev, verdict=replace(ev.verdict, outcome="degraded", reasons=reasons))
 
 
