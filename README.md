@@ -288,6 +288,16 @@ goes on and ends `degraded` with the reason `provider_error`; the report's notes
 and step (`provider_error_<source>_<step>`). A refused key, a failed dump, publish or store read,
 and any other exception are errors (exit 1).
 
+**A session not published yet.** Massive answers HTTP 403 for both a refused request and a
+session it has not published yet; only the message tells them apart. A 403 on the grouped prices
+call whose message is "Attempted to request today's data before end of day", for a session that
+is still Massive's current trade date (since 23/5 trading, 2026-12-06: from 21:00 ET the evening
+before to 20:00 ET; the New York date, the next day from 21:00 ET), ends the run `degraded` with
+the reason `session_not_published` and the note `massive_not_published_<session>`; the session
+has no price, so the next run asks it again. Any other 401 or 403 stays an error. With the
+default schedule and delay the session is asked after 22:00 ET, when its trade date is over:
+there this 403 cannot happen, and a 403 means a refused key or plan.
+
 **First watched night.** A member lacking a price before the junction (the export's last session
 to the daily source's first) may make the first dry run show `session_not_published` cells and
 the first `--write` ask Massive for a few earlier sessions; this resolves itself.

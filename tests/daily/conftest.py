@@ -172,6 +172,8 @@ class FakeMassive:
         self.no_figi: set[str] = set()
         self.scale: dict[str, tuple[date, float]] = {}
         self.fail: dict[str, int] = {}
+        self.today_refused: set[date] = set()  # grouped sessions answered 403 "today's data"
+        self.now: datetime | None = None  # the adapter's clock (None: the real time)
         self._tick = iter(range(10**9))
 
     def _close(self, t: str, day: date) -> float:
@@ -187,6 +189,9 @@ class FakeMassive:
                 return httpx.Response(status, json={"status": "ERROR"})
         if "/aggs/grouped/" in path:
             day = date.fromisoformat(path.rsplit("/", 1)[1])
+            if day in self.today_refused:
+                message = "Attempted to request today's data before end of day. Please upgrade"
+                return httpx.Response(403, json={"status": "NOT_AUTHORIZED", "message": message})
             stamp = int(datetime(day.year, day.month, day.day, 21, tzinfo=UTC).timestamp() * 1000)
             names = [] if day in self.empty_days else [
                 t for t in [*FIGI, *self.extra] if t not in self.absent or day < self.absent[t]
@@ -221,6 +226,7 @@ class FakeMassive:
             transport=httpx.MockTransport(self.handler),
             sleep=lambda s: None,
             clock=lambda: next(self._tick) * 100.0,
+            **({} if self.now is None else {"now": lambda: self.now}),
         )
 
     def grouped(self) -> list[str]:

@@ -16,6 +16,11 @@
   16:00 ET close is due at 22:00 ET, after the 20:01-21:31 ET publication seen on the Massive free
   plan. A run before 22:00 ET no longer asks the session of the day (Massive answers 403, read as
   an error); the next run takes it. A `.env` that sets the variable is unchanged.
+- **A session Massive has not published yet** (HTTP 403 "today's data before end of day" on the
+  grouped call, for a session that is still Massive's current trade date) ends `daily` degraded
+  with `session_not_published` (was an error, as a refused key); the next run asks it again. Any
+  other 401/403 stays an error. New `MassiveNotPublishedError` (a `MassiveError`, not a
+  `MassiveKeyError`) and `MassiveAdapter.trade_date()`.
 
 ## 0.2.0 (2026-12-02)
 
