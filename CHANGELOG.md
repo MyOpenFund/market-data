@@ -27,8 +27,10 @@
   of `t`, so every bar from 2026-12-07 landed on the previous day. Bars are now dated by Massive's
   trade date (the New York date, the next day from 21:00 ET); bars stamped at midnight ET keep
   their date. Grouped fetches (the daily job) were not affected: they are dated by the requested
-  session. A store that already published rows from such a fetch keeps them: look for `massive`
-  prices dated on a non-session day, or one session early, since 2026-12-06.
+  session. A store that already published rows from such a fetch keeps them: the bar of a Monday
+  sits on the Sunday before (findable by date), the others on the previous session with the next
+  session's values (findable only by comparing with a fresh fetch). Fixing them needs a fresh
+  per-symbol fetch and a correction of those rows.
 
 ## 0.2.0 (2026-12-02)
 

@@ -2,6 +2,7 @@ import json
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -1437,8 +1438,8 @@ def test_not_published_stops_after_the_sessions_already_served():
 
 # --- per-ticker daily bars dated by Massive's trade date (23/5 trading, from 2026-12-07) ------
 
-# Real AAPL ``t`` values (ms UTC), grouped answer of 2026-12-10: midnight ET up to 2026-12-04,
-# then 21:00 ET on the evening before (the start of Massive's trade date).
+# Real AAPL ``t`` values (ms UTC) of a per-ticker call made on 2026-12-10: midnight ET up to
+# 2026-12-04, then 21:00 ET on the evening before (the start of Massive's trade date).
 AAPL_BARS = [
     (date(2026, 12, 1), 1796101200000),  # 2026-12-01T05:00Z = 00:00 ET
     (date(2026, 12, 2), 1796187600000),
@@ -1451,9 +1452,13 @@ AAPL_BARS = [
 
 
 def test_aggs_bars_are_dated_by_the_trade_date_across_the_23_5_switch():
-    for session, stamp in AAPL_BARS:  # the fixture is what Massive sent
-        local = datetime.fromtimestamp(stamp / 1000, UTC)
-        assert local.date() == session or local.hour == 2
+    new_york = ZoneInfo("America/New_York")
+    stamps = [datetime.fromtimestamp(t / 1000, UTC).astimezone(new_york) for _, t in AAPL_BARS]
+    # the switch the fix is about: the New York date of ``t`` alone is the day before
+    assert [(s.date(), s.hour) for s in stamps[3:5]] == [
+        (date(2026, 12, 4), 0),
+        (date(2026, 12, 6), 21),
+    ]
     rows = [
         {"o": 350.0, "h": 351.0, "l": 349.0, "c": 350.5, "v": 1000, "t": stamp}
         for _, stamp in AAPL_BARS
