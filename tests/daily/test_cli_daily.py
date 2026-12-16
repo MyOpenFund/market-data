@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import fcntl
 from pathlib import Path
 
@@ -117,6 +118,21 @@ def test_check_passes(wired, monkeypatch):
     assert check(w.config(), w.deps()) == []
 
 
+def test_check_reports_an_unset_ntfy_url(wired, monkeypatch, capsys):
+    w = wired
+    w.catch_up(w.cal.due[-2])
+    monkeypatch.setenv("TIINGO_API_KEY", SECRET)
+    monkeypatch.setenv("MASSIVE_API_KEY", SECRET)
+    # without it the nightly runs silent: no ok, degraded or error message ever reaches the operator
+    assert check(dataclasses.replace(w.config(), ntfy_url=None), w.deps()) == ["NTFY_URL: not set"]
+    capsys.readouterr()
+    assert main(["daily", "--check"]) == EXIT_ERROR  # the environment leaves it unset
+    assert "NTFY_URL: not set" in capsys.readouterr().out
+    monkeypatch.setenv("NTFY_URL", URL)
+    assert main(["daily", "--check"]) == EXIT_OK
+    assert URL not in capsys.readouterr().out  # a secret: never printed
+
+
 def test_check_exceptions_file_problems(wired, monkeypatch, tmp_path):
     w = wired
     w.catch_up(w.cal.due[-2])
@@ -158,6 +174,7 @@ def test_check_guards_the_adapter_and_notes_differs(wired, monkeypatch, capsys):
     monkeypatch.setattr(
         _steps, "fingerprint_mismatches", lambda store: FingerprintCheck(differs=["prices_v1"])
     )
+    monkeypatch.setenv("NTFY_URL", URL)
     capsys.readouterr()
     assert main(["daily", "--check"]) == EXIT_OK  # information only
     out = capsys.readouterr().out

@@ -73,6 +73,8 @@ def check(
     for var in (_massive_module.API_KEY_ENV, _tiingo_module.API_KEY_ENV):
         if not source.get(var, "").strip():
             problems.append(f"{var}: not set")
+    if not config.ntfy_url:  # without it every run, error or not, is silent
+        problems.append("NTFY_URL: not set")
     if deps.store_config.catalog.startswith("postgres:") and shutil.which("pg_dump") is None:
         problems.append("pg_dump: not on PATH")
     if deps.manual_mapping is None:
