@@ -1,10 +1,11 @@
 """The default schedule against the default publication delay, over two whole years.
 
 The image runs ``30 4 * * 2-6`` in Europe/Paris (04:30, Tuesday to Saturday) and the job treats a
-session as published ``MOF_DAILY_PUBLICATION_DELAY_MIN`` minutes after its close. Massive's free
-plan served the session of the day between 20:01 and 21:31 ET (probes 2026-12-03; HTTP 403
-before). With the 360-minute default a 16:00 ET close is due at 22:00 ET, and 04:30 Paris is
-22:30 ET, or 23:30 ET in the weeks when the US and the EU are not on summer time together.
+session as published ``MOF_DAILY_PUBLICATION_DELAY_MIN`` minutes after its close. Since the 23/5
+extended hours Massive's free plan serves the session of the day by about 20:20 ET (probe
+2026-12-11; HTTP 403 before). With the 360-minute default a 16:00 ET close is due at 22:00 ET,
+and 04:30 Paris is 22:30 ET, or 23:30 ET in the weeks when the US and the EU are not on summer
+time together.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ PARIS = ZoneInfo("Europe/Paris")
 NEW_YORK = ZoneInfo("America/New_York")
 ROOT = Path(__file__).resolve().parents[2]
 FIRST, LAST = date(2026, 1, 1), date(2027, 12, 31)
-LATEST_PUBLICATION_SEEN = (21, 31)  # ET, probes 2026-12-03
+LATEST_PUBLICATION_SEEN = (20, 20)  # ET, probe 2026-12-11 (23/5 extended hours)
 
 
 def _fires(first: date, last: date) -> list[datetime]:
