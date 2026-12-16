@@ -333,7 +333,7 @@ to take the default (a variable set but empty is an error for those that have on
 | `MOF_DAILY_DUMP_RETENTION_DAYS` | `30` | integer >= 1 | Days the catalogue dumps are kept. |
 | `MOF_DAILY_NTFY_MAX_NAMES` | `5` | integer >= 0 | Most names listed in a notification (0: counts only). |
 | `MOF_MARKET_EXCEPTIONS` | unset | path | Reviewed exceptions file (below). Unset: no exceptions. The NAS recipe sets it. |
-| `NTFY_URL` | unset | text | Notification endpoint, treated as a secret and never printed. Unset: no notification (`daily --check` reports it as a problem). The NAS recipe sets it. |
+| `NTFY_URL` | unset | text | Notification endpoint, treated as a secret and never printed. Unset: no notification (`daily --check` prints a note). The NAS recipe sets it. |
 
 The precedence variables list source codes, such as `private_history massive tiingo`. Source
 codes are those of your declarations; a deployment sets them explicitly.
