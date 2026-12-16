@@ -29,8 +29,19 @@
   their date. Grouped fetches (the daily job) were not affected: they are dated by the requested
   session. A store that already published rows from such a fetch keeps them: the bar of a Monday
   sits on the Sunday before (findable by date), the others on the previous session with the next
-  session's values (findable only by comparing with a fresh fetch). Fixing them needs a fresh
-  per-symbol fetch and a correction of those rows.
+  session's values (findable only by comparing with a fresh fetch). A fresh per-symbol fetch
+  alone does not fix them: the store is append-only, and the build emits nothing for a fresh bar
+  that matches a value already stored for its session, so a wrong restated row stays the newest
+  one for its date. Fixing them needs a correction of those rows (there is no correction path
+  for restated closes yet).
+- **Massive per-symbol bars outside the requested range are kept out** under a new reason
+  `outside_requested_range` (reported with the other kept-out reasons): a bar whose trade date
+  falls outside the fetch's `requested_from..requested_to` no longer lands in the store, so a
+  misread stamp cannot put a bar on another session unnoticed.
+- **`daily --check` reports an unset `NTFY_URL`** as a problem (`NTFY_URL: not set`, exit 1): the
+  nightly job would otherwise run silent. The daily job itself still runs without it.
+- **Image entrypoint:** an invalid `DAILY_CRON` now exits 1 (configuration error, the 0/3/1
+  contract) instead of 2.
 
 ## 0.2.0 (2026-12-02)
 
