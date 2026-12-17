@@ -168,7 +168,7 @@ def test_pr_job_does_not_push() -> None:
 
 
 def test_cron_default_follows_the_publication_probes_everywhere() -> None:
-    default = "30 4 * * 2-6"  # 04:30 Paris, after the 20:01-21:31 ET publication window
+    default = "30 4 * * 2-6"  # 04:30 Paris, after the session is published (by 20:20 ET)
     paths = (
         "Dockerfile",
         "docker/entrypoint.sh",
@@ -181,7 +181,18 @@ def test_cron_default_follows_the_publication_probes_everywhere() -> None:
         assert default in text, path
         for stale in ("30 3 * * 2-6", "30 6 * * 2-6", "to confirm from the publication probes"):
             assert stale not in " ".join(text.split()), (path, stale)
-    assert "21:31 ET" in (ROOT / "deploy/nas/README.md").read_text()
+    assert "20:20 ET (probe 2026-12-11)" in (ROOT / "deploy/nas/README.md").read_text()
+
+
+@pytest.mark.parametrize("cron", ["30 4 * * 2-6; reboot", "30 4 * * 2-6\nx", "@daily"])
+def test_entrypoint_refuses_a_bad_cron_as_a_configuration_error(cron, tmp_path) -> None:
+    env = {"PATH": "/usr/bin:/bin", "DAILY_CRON": cron, "CRONTAB_FILE": str(tmp_path / "c")}
+    out = subprocess.run(
+        ["sh", str(ROOT / "docker/entrypoint.sh")], env=env, capture_output=True, text=True
+    )
+    assert out.returncode == 1  # the 0 ok / 3 degraded / 1 error contract: never argparse's 2
+    assert "DAILY_CRON: invalid characters" in out.stderr
+    assert not (tmp_path / "c").exists()
 
 
 def test_image_home_is_tmp() -> None:

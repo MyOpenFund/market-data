@@ -40,8 +40,9 @@ RUN echo "myopenfund-open-data-store==${OPEN_DATA_STORE_VERSION}" > /tmp/constra
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod 0755 /usr/local/bin/entrypoint.sh
 
-# Cron schedule: 04:30 Paris, Tuesday to Saturday, after each US session is published (the
-# publication probes: 20:01-21:31 ET). HOME: the root file system is read-only.
+# Cron schedule: 04:30 Paris, Tuesday to Saturday, after each US session is published (by
+# about 20:20 ET since the 23/5 extended hours, probe 2026-12-11). HOME: the root file system
+# is read-only.
 ENV TZ=Europe/Paris \
     DAILY_CRON="30 4 * * 2-6" \
     HOME=/tmp \

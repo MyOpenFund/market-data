@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import fcntl
 from pathlib import Path
 
@@ -115,6 +116,24 @@ def test_check_passes(wired, monkeypatch):
     monkeypatch.setenv("TIINGO_API_KEY", SECRET)
     monkeypatch.setenv("MASSIVE_API_KEY", SECRET)
     assert check(w.config(), w.deps()) == []
+
+
+def test_check_reports_an_unset_ntfy_url(wired, monkeypatch, capsys):
+    w = wired
+    w.catch_up(w.cal.due[-2])
+    monkeypatch.setenv("TIINGO_API_KEY", SECRET)
+    monkeypatch.setenv("MASSIVE_API_KEY", SECRET)
+    # optional (no notification), but every run is then silent: information, not a problem
+    notes: list[str] = []
+    problems = check(dataclasses.replace(w.config(), ntfy_url=None), w.deps(), notes=notes)
+    assert problems == [] and "NTFY_URL not set (every run is silent)" in notes
+    capsys.readouterr()
+    assert main(["daily", "--check"]) == EXIT_OK  # the environment leaves it unset
+    assert "note: NTFY_URL not set (every run is silent)" in capsys.readouterr().out
+    monkeypatch.setenv("NTFY_URL", URL)
+    assert main(["daily", "--check"]) == EXIT_OK
+    out = capsys.readouterr().out
+    assert "NTFY_URL not set" not in out and URL not in out  # a secret: never printed
 
 
 def test_check_exceptions_file_problems(wired, monkeypatch, tmp_path):

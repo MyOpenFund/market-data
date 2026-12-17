@@ -36,6 +36,7 @@ from market_data.adapters.massive import (
     NON_POSITIVE_CLOSE,
     NOT_AN_OBJECT,
     NULL_AMOUNT,
+    OUTSIDE_REQUESTED_RANGE,
     SEQ_OVERFLOW,
     UNKNOWN_ADJUSTMENT_TYPE,
     UNKNOWN_DISTRIBUTION_TYPE,
@@ -497,7 +498,7 @@ def test_parse_per_symbol_dates_in_new_york():
     # 21:00 ET it would be the next one: see the trade-date tests below)
     body["results"].append({**body["results"][0], "t": 1795050000000, "c": 11.0})
     table = make().parse(
-        result("prices", body, symbol="AAA", frm=date(2026, 11, 19), to=date(2026, 11, 20))
+        result("prices", body, symbol="AAA", frm=date(2026, 11, 18), to=date(2026, 11, 20))
     )
     rows = table.to_pylist()
     assert [(r["source_symbol"], r["valid_date"], r["close"]) for r in rows] == [
@@ -983,7 +984,9 @@ def test_volume_at_the_int64_bound_is_kept():
 @pytest.mark.parametrize("stamp", [1e20, -1e20, 9e15, -3e12])
 def test_bar_timestamp_out_of_range_is_kept_out(stamp):
     body = {"results": [{"c": 1, "t": stamp}, {"c": 2, "t": 1795064400000}]}
-    report = make().parse_report(result("prices", body, symbol="AAA", frm=DAY, to=DAY))
+    report = make().parse_report(
+        result("prices", body, symbol="AAA", frm=date(2026, 11, 19), to=DAY)
+    )
     assert report.table["close"].to_pylist() == [2.0]
     assert nonzero(report) == {BAD_TIMESTAMP: (("AAA", None),)}
     rec = Recorder([ok(body)])
@@ -1468,6 +1471,23 @@ def test_aggs_bars_are_dated_by_the_trade_date_across_the_23_5_switch():
     (result,) = adapter.fetch("prices", ["AAPL"], date(2026, 12, 1), date(2026, 12, 9))
     table = adapter.parse(result)
     assert table["valid_date"].to_pylist() == [s for s, _ in AAPL_BARS]
+
+
+def test_aggs_bar_outside_the_requested_range_is_kept_out():
+    # 2026-12-04 to 2026-12-08 asked: the bars of the 1st..3rd and the 9th are not of the
+    # request (the bar a misread stamp would have shifted out of it must never land in the store)
+    body = {"status": "OK", "results": [{"c": 350.5, "v": 1, "t": t} for _, t in AAPL_BARS]}
+    report = make().parse_report(
+        result("prices", body, symbol="AAPL", frm=date(2026, 12, 4), to=date(2026, 12, 8))
+    )
+    assert report.table["valid_date"].to_pylist() == [
+        date(2026, 12, 4),
+        date(2026, 12, 7),
+        date(2026, 12, 8),
+    ]
+    out = (date(2026, 12, 1), date(2026, 12, 2), date(2026, 12, 3), date(2026, 12, 9))
+    assert nonzero(report) == {OUTSIDE_REQUESTED_RANGE: tuple(("AAPL", d) for d in out)}
+    assert report.row_counts[OUTSIDE_REQUESTED_RANGE] == 4
 
 
 @pytest.mark.parametrize(

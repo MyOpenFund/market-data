@@ -54,8 +54,8 @@ def check(
     """The deploy preflight (spec §6.7): the problems found, never a value (keys by name only,
     directories by role, the catalogue and the adapter by error type); empty means it passes.
     ``notes`` (when given) receives information that never fails the check: market contracts
-    whose installed fingerprint differs from the approved one (the publisher decides), and an
-    unset manual mapping (optional)."""
+    whose installed fingerprint differs from the approved one (the publisher decides), an
+    unset manual mapping (optional) and an unset ``NTFY_URL`` (optional: every run is silent)."""
     source = os.environ if env is None else env
     notes = [] if notes is None else notes
     problems: list[str] = []
@@ -73,6 +73,8 @@ def check(
     for var in (_massive_module.API_KEY_ENV, _tiingo_module.API_KEY_ENV):
         if not source.get(var, "").strip():
             problems.append(f"{var}: not set")
+    if not config.ntfy_url:  # optional, but without it every run, error or not, is silent
+        notes.append("NTFY_URL not set (every run is silent)")
     if deps.store_config.catalog.startswith("postgres:") and shutil.which("pg_dump") is None:
         problems.append("pg_dump: not on PATH")
     if deps.manual_mapping is None:

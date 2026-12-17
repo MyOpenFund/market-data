@@ -9,7 +9,7 @@ fi
 
 : "${DAILY_CRON:=30 4 * * 2-6}"
 case "$DAILY_CRON" in
-    *[!0-9A-Za-z\ \*/,-]*) echo "DAILY_CRON: invalid characters" >&2; exit 2 ;;
+    *[!0-9A-Za-z\ \*/,-]*) echo "DAILY_CRON: invalid characters" >&2; exit 1 ;;
 esac
 
 # The root filesystem is read-only in the NAS recipe: the crontab lives in /tmp.

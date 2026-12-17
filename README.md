@@ -310,7 +310,7 @@ to take the default (a variable set but empty is an error for those that have on
 
 | Variable | Default | Rule | Meaning |
 |---|---|---|---|
-| `MOF_DAILY_PUBLICATION_DELAY_MIN` | `360` | integer minutes >= 0 | Minutes after a session's close before the job treats the provider as having published it (360: a 16:00 ET close is due at 22:00 ET, after the 20:01-21:31 ET publication seen on the Massive free plan). |
+| `MOF_DAILY_PUBLICATION_DELAY_MIN` | `360` | integer minutes >= 0 | Minutes after a session's close before the job treats the provider as having published it (360: a 16:00 ET close is due at 22:00 ET, after the Massive free plan publishes it: by about 20:20 ET since the 23/5 extended hours, probe 2026-12-11). |
 | `MOF_DAILY_PUBLICATION_GRACE_SESSIONS` | `1` | integer >= 0 | Latest sessions whose missing prices are tolerated as not yet published rather than a gap. |
 | `MOF_DAILY_MAX_CATCHUP_SESSIONS` | `20` | integer >= 1 | Most sessions one run catches up after a missed run. |
 | `MOF_DAILY_ACTIONS_LOOKBACK_DAYS` | `10` | integer >= 0 | Days back the corporate-actions fetch re-reads, to pick up corrections. |
@@ -333,7 +333,7 @@ to take the default (a variable set but empty is an error for those that have on
 | `MOF_DAILY_DUMP_RETENTION_DAYS` | `30` | integer >= 1 | Days the catalogue dumps are kept. |
 | `MOF_DAILY_NTFY_MAX_NAMES` | `5` | integer >= 0 | Most names listed in a notification (0: counts only). |
 | `MOF_MARKET_EXCEPTIONS` | unset | path | Reviewed exceptions file (below). Unset: no exceptions. The NAS recipe sets it. |
-| `NTFY_URL` | unset | text | Notification endpoint, treated as a secret and never printed. Unset: no notification. The NAS recipe sets it. |
+| `NTFY_URL` | unset | text | Notification endpoint, treated as a secret and never printed. Unset: no notification (`daily --check` prints a note). The NAS recipe sets it. |
 
 The precedence variables list source codes, such as `private_history massive tiingo`. Source
 codes are those of your declarations; a deployment sets them explicitly.

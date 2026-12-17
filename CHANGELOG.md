@@ -10,11 +10,11 @@
 - **`daily --allow-degraded`** maps only a degraded exit code to 0: a degraded run whose report
   could not be written now exits 1 (error) instead of 0.
 - **Image schedule:** `DAILY_CRON` defaults to `30 4 * * 2-6` (04:30 Paris, was 03:30), after the
-  US session is published (probes: 20:01-21:31 ET on the Massive free plan). A `.env` that sets
-  `DAILY_CRON` is unchanged.
+  US session is published (by about 20:20 ET on the Massive free plan since the 23/5 extended
+  hours, probe 2026-12-11). A `.env` that sets `DAILY_CRON` is unchanged.
 - **Publication delay:** `MOF_DAILY_PUBLICATION_DELAY_MIN` defaults to `360` (was `120`): a
-  16:00 ET close is due at 22:00 ET, after the 20:01-21:31 ET publication seen on the Massive free
-  plan. A run before 22:00 ET no longer asks the session of the day (Massive answers 403, read as
+  16:00 ET close is due at 22:00 ET, after the Massive free plan publishes it (by about 20:20 ET
+  since the 23/5 extended hours, probe 2026-12-11). A run before 22:00 ET no longer asks the session of the day (Massive answers 403, read as
   an error); the next run takes it. A `.env` that sets the variable is unchanged.
 - **A session Massive has not published yet** (HTTP 403 "today's data before end of day" on the
   grouped call, for a session that is still Massive's current trade date) ends `daily` degraded
@@ -29,8 +29,19 @@
   their date. Grouped fetches (the daily job) were not affected: they are dated by the requested
   session. A store that already published rows from such a fetch keeps them: the bar of a Monday
   sits on the Sunday before (findable by date), the others on the previous session with the next
-  session's values (findable only by comparing with a fresh fetch). Fixing them needs a fresh
-  per-symbol fetch and a correction of those rows.
+  session's values (findable only by comparing with a fresh fetch). A fresh per-symbol fetch
+  alone does not fix them: the store is append-only, and the build emits nothing for a fresh bar
+  that matches a value already stored for its session, so a wrong restated row stays the newest
+  one for its date. Fixing them needs a correction of those rows (there is no correction path
+  for restated closes yet).
+- **Massive per-symbol bars outside the requested range are kept out** under a new reason
+  `outside_requested_range` (reported with the other kept-out reasons): a bar whose trade date
+  falls outside the fetch's `requested_from..requested_to` no longer lands in the store, so a
+  misread stamp cannot put a bar on another session unnoticed.
+- **`daily --check` notes an unset `NTFY_URL`** (`note: NTFY_URL not set (every run is silent)`):
+  information only, the check still passes; the daily job runs without it, silently.
+- **Image entrypoint:** an invalid `DAILY_CRON` now exits 1 (configuration error, the 0/3/1
+  contract) instead of 2.
 
 ## 0.2.0 (2026-12-02)
 

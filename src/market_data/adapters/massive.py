@@ -107,7 +107,9 @@ calendar's range);
 ``non_finite`` (NaN, infinite, or beyond the float range); ``non_positive_close``;
 ``bad_volume`` (not a number in ``0..MAX_VOLUME``, the int64 column, or a decimal under
 ``volume_rounding="reject"``); ``bad_timestamp`` (a bar
-``t`` outside ``TIMESTAMP_RANGE``); ``bad_ratio`` (a split ratio null, zero or negative);
+``t`` outside ``TIMESTAMP_RANGE``); ``outside_requested_range`` (a per-symbol bar whose
+trade date is not within the fetch's ``requested_from..requested_to``: a misread stamp never
+lands on another session); ``bad_ratio`` (a split ratio null, zero or negative);
 ``null_amount`` (a dividend without ``cash_amount``); ``non_positive_amount`` (zero or negative);
 ``bad_currency``; ``cash_without_currency`` (a dividend with no or an empty currency: the
 recipe could never apply it, so the run degrades); ``seq_overflow``;
@@ -192,6 +194,7 @@ __all__ = [
     "NON_POSITIVE_CLOSE",
     "NOT_AN_OBJECT",
     "NULL_AMOUNT",
+    "OUTSIDE_REQUESTED_RANGE",
     "SEQ_OVERFLOW",
     "SOURCE_CODE",
     "SPLIT_TYPES",
@@ -281,6 +284,7 @@ UNKNOWN_ADJUSTMENT_TYPE = "unknown_adjustment_type"
 DUPLICATE_ROW = "duplicate_row"
 CONFLICTING_DUPLICATE = "conflicting_duplicate"
 BAD_IDENTIFIER = "bad_identifier"
+OUTSIDE_REQUESTED_RANGE = "outside_requested_range"
 # A dividend with no currency: the total-return recipe would never apply it (the run degrades:
 # ``quality.CASH_WITHOUT_CURRENCY``, the same name).
 CASH_WITHOUT_CURRENCY = "cash_without_currency"
@@ -295,6 +299,7 @@ KEPT_OUT_REASONS = (
     NON_POSITIVE_AMOUNT,
     BAD_CURRENCY,
     BAD_TIMESTAMP,
+    OUTSIDE_REQUESTED_RANGE,
     SEQ_OVERFLOW,
     AMBIGUOUS_ACTION,
     UNKNOWN_DISTRIBUTION_TYPE,
@@ -855,6 +860,10 @@ class MassiveAdapter:
             if not low.timestamp() * 1000 <= stamp < high.timestamp() * 1000:
                 raise _KeptOut(BAD_TIMESTAMP, symbol)
             day = _trade_date(datetime.fromtimestamp(stamp / 1000, UTC), self.exchange_tz)
+            if (result.requested_from is not None and day < result.requested_from) or (
+                result.requested_to is not None and day > result.requested_to
+            ):
+                raise _KeptOut(OUTSIDE_REQUESTED_RANGE, symbol, day)
         close = _number(row.get("c"), symbol, day)
         if close is None:
             raise _KeptOut(MISSING_FIELD, symbol, day)
