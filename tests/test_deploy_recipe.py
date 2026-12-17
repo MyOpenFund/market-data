@@ -204,3 +204,17 @@ def test_nas_readme_uses_dockge_not_compose_run() -> None:
     assert "docker compose run" not in text
     assert "Dockge" in text and "market-data daily --check" in text
     assert "docker compose run" not in COMPOSE.read_text()
+
+
+def test_image_builds_pull_through_the_docker_hub_mirror() -> None:
+    """Anonymous Docker Hub pulls from runners are refused or rate-limited at times: the
+    builder and the Dockerfile's base image come through mirror.gcr.io (same digests)."""
+    wf = yaml.safe_load((ROOT / ".github" / "workflows" / "image.yml").read_text())
+    for job in ("build", "push"):
+        steps = wf["jobs"][job]["steps"]
+        buildx = [s for s in steps if s.get("uses", "").startswith("docker/setup-buildx-action@")]
+        assert len(buildx) == 1, job
+        opts = buildx[0]["with"]
+        assert opts["driver-opts"] == "image=mirror.gcr.io/moby/buildkit:buildx-stable-1", job
+        assert '[registry."docker.io"]' in opts["buildkitd-config-inline"], job
+        assert 'mirrors = ["mirror.gcr.io"]' in opts["buildkitd-config-inline"], job
