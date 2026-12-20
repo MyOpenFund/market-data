@@ -128,12 +128,15 @@ import pyarrow.compute as pc
 
 __all__ = [
     "DAYS_PER_YEAR",
+    "DISTRIBUTION_COMPARISON_SCHEMA",
+    "DISTRIBUTION_TOLERANCE",
     "INDEX_SCHEMA",
     "QUARTER_MONTHS",
     "REBALANCES_SCHEMA",
     "ComparisonResult",
     "IndexResult",
     "SurvivorsResult",
+    "compare_distributions",
     "compare_series",
     "equal_weight_index",
     "rebalance_dates",
@@ -808,3 +811,57 @@ def survivors_only_delta(
     rf, rs = _index_return(full.levels), _index_return(biased.levels)
     delta = None if rf is None or rs is None else rs - rf
     return SurvivorsResult(full=full, survivors=biased, annualised_delta=delta)
+
+
+# --- distributions cross-check (chantier 6) -----------------------------------------------------
+
+DISTRIBUTION_TOLERANCE = 0.005  # relative, spec §7.2
+_CASH_TYPES = ("cash_dividend_regular", "cash_dividend_special", "return_of_capital")
+_SPLIT_TYPES = ("split", "stock_dividend")
+DISTRIBUTION_COMPARISON_SCHEMA = pa.schema(
+    [
+        ("instrument_id", pa.string()),
+        ("ex_date", pa.date32()),
+        ("kind", pa.string()),  # cash (amounts summed per ex-date) or split (product of ratios)
+        ("value_a", pa.float64()),
+        ("value_b", pa.float64()),
+        ("status", pa.string()),  # match, amount_differs, only_a, only_b
+    ]
+)
+
+
+def _per_ex_date(actions: pa.Table) -> dict[tuple[str, date, str], float]:
+    out: dict[tuple[str, date, str], float] = {}
+    for r in actions.to_pylist():
+        if r["action_type"] in _CASH_TYPES and r["amount"] is not None:
+            key = (r["instrument_id"], r["ex_date"], "cash")
+            out[key] = out.get(key, 0.0) + float(r["amount"])
+        elif r["action_type"] in _SPLIT_TYPES and r["ratio_old"] and r["ratio_new"]:
+            key = (r["instrument_id"], r["ex_date"], "split")
+            out[key] = out.get(key, 1.0) * float(r["ratio_new"]) / float(r["ratio_old"])
+    return out
+
+
+def compare_distributions(
+    actions_a: pa.Table, actions_b: pa.Table, *, tolerance: float = DISTRIBUTION_TOLERANCE
+) -> pa.Table:
+    """Two sources' corporate actions (``resolve_actions`` output, one source each) compared per
+    instrument and ex-date: cash amounts summed (regular, special, return of capital), splits as
+    the product of ``ratio_new / ratio_old``. ``match`` within ``tolerance`` (relative to the
+    larger value), else ``amount_differs``; ``only_a`` / ``only_b`` when one side has none.
+    ``DISTRIBUTION_COMPARISON_SCHEMA`` rows sorted by (instrument_id, ex_date, kind)."""
+    if not math.isfinite(tolerance) or tolerance < 0:
+        raise ValueError("tolerance must be a finite number >= 0")
+    a, b = _per_ex_date(actions_a), _per_ex_date(actions_b)
+    rows = []
+    for key in sorted(set(a) | set(b)):
+        va, vb = a.get(key), b.get(key)
+        if va is None or vb is None:
+            status = "only_b" if va is None else "only_a"
+        else:
+            scale = max(abs(va), abs(vb)) or 1.0
+            status = "match" if abs(va - vb) <= tolerance * scale else "amount_differs"
+        inst, day, kind = key
+        rows.append(dict(instrument_id=inst, ex_date=day, kind=kind, value_a=va, value_b=vb,
+                         status=status))  # fmt: skip
+    return pa.Table.from_pylist(rows, schema=DISTRIBUTION_COMPARISON_SCHEMA)
