@@ -23,7 +23,7 @@ every step is a vectorised pyarrow/numpy operation (joins and masks), no Python 
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 
@@ -43,8 +43,8 @@ CELL_CLASSES = (
 )
 EXPLAINED = ("ok", "explained_provider", "explained_exception", "session_not_published")
 UNCLASSIFIED = "unclassified"  # reason for a cell with a null class (never produced here)
-ISSUES = ("jump_without_action", "junction_gap")
-GUARDS = ("composition_stale", "no_members")
+ISSUES = ("jump_without_action", "junction_gap", "volume_basis_junction")
+GUARDS = ("composition_stale", "no_members", "catalog_empty")
 UNRESOLVED = "members_unresolved"  # reason: a member symbol that maps to no instrument
 
 CELLS_SCHEMA = pa.schema(
@@ -281,7 +281,9 @@ def quality_issues(
     *,
     jump_threshold: float,
     junction_max_gap: float,
-    junction_sources: tuple[str, str],
+    junction_sources: tuple[str, str] | Sequence[tuple[str, str]],
+    volume_basis_of: Callable[[str, date], str | None] | None = None,
+    volume_max_ratio: float = 3.0,
 ) -> pa.Table:
     """Degrading quality issues on index members; ``ISSUES_SCHEMA`` sorted.
 
@@ -299,6 +301,11 @@ def quality_issues(
       between), and ``|first * F / last - 1| > junction_max_gap``, F the product of
       ``ratio_new / ratio_old`` of the actions with both ratios > 0 and an ex-date in
       (last session, first session]. The issue is dated on the first session.
+      ``junction_sources`` is one (file source, daily source) pair or a sequence of pairs, one
+      per history-file source; each pair is checked on its own.
+    - ``volume_basis_junction``: with ``volume_basis_of(source_code, session)`` given, two
+      consecutive sessions of a member whose volume bases are known and differ, and whose
+      volumes (both > 0) differ by more than ``volume_max_ratio`` either way.
     """
     member_ids = pa.array(sorted(members), type=pa.string())
     p = prices.filter(
@@ -326,7 +333,14 @@ def quality_issues(
     ex = actions.select(["instrument_id", "ex_date"]).rename_columns(["instrument_id", "session"])
     jumps = jumps.join(ex, keys=["instrument_id", "session"], join_type="left anti")
 
-    junctions = _junctions(p, actions, junction_max_gap, junction_sources)
+    pairs_list = (
+        [junction_sources] if isinstance(junction_sources[0], str) else list(junction_sources)
+    )
+    junctions = pa.concat_tables(
+        [_junctions(p, actions, junction_max_gap, tuple(pair)) for pair in pairs_list]
+    ) if pairs_list else pa.table({"instrument_id": pa.array([], pa.string()),
+                                   "session": pa.array([], pa.date32())})  # fmt: skip
+    volume = _volume_junctions(p, volume_basis_of, volume_max_ratio)
 
     out = pa.concat_tables(
         [
@@ -336,11 +350,51 @@ def quality_issues(
             junctions.append_column(
                 "issue", pa.array(["junction_gap"] * junctions.num_rows, pa.string())
             ),
+            volume.append_column(
+                "issue", pa.array(["volume_basis_junction"] * volume.num_rows, pa.string())
+            ),
         ]
     ).cast(ISSUES_SCHEMA)
     return out.sort_by(
         [("instrument_id", "ascending"), ("session", "ascending"), ("issue", "ascending")]
     )
+
+
+def _volume_junctions(
+    p: pa.Table, basis_of: Callable[[str, date], str | None] | None, max_ratio: float
+) -> pa.Table:
+    """``(instrument_id, session)`` where the volume basis changes and the volume jumps."""
+    out = {"instrument_id": [], "session": []}
+    if basis_of is not None and p.num_rows:
+        rows = p.select(["instrument_id", "session_date", "volume", "source_code"]).to_pylist()
+        for prev, cur in zip(rows, rows[1:], strict=False):
+            if prev["instrument_id"] != cur["instrument_id"]:
+                continue
+            b0 = basis_of(prev["source_code"], prev["session_date"])
+            b1 = basis_of(cur["source_code"], cur["session_date"])
+            v0, v1 = prev["volume"], cur["volume"]
+            if b0 is None or b1 is None or b0 == b1 or not v0 or not v1 or v0 <= 0 or v1 <= 0:
+                continue
+            if max(v1 / v0, v0 / v1) > max_ratio:
+                out["instrument_id"].append(cur["instrument_id"])
+                out["session"].append(cur["session_date"])
+    return pa.table(
+        {"instrument_id": pa.array(out["instrument_id"], pa.string()),
+         "session": pa.array(out["session"], pa.date32())}
+    )  # fmt: skip
+
+
+def catalog_guard(members: pa.Table, catalogs: Sequence[str], days: Sequence[date]) -> list[str]:
+    """``["catalog_empty"]`` when a checked catalogue has no member on a checked session (rows of
+    ``members`` with ``index_code`` = the catalogue code), else ``[]``."""
+    rows = members.select(["index_code", "valid_from", "valid_to"]).to_pylist()
+    for code in catalogs:
+        mine = [r for r in rows if r["index_code"] == code]
+        for d in days:
+            if not any(r["valid_from"] <= d and (r["valid_to"] is None or d < r["valid_to"])
+                       for r in mine):  # fmt: skip
+                return ["catalog_empty"]
+    return []
 
 
 def _junctions(

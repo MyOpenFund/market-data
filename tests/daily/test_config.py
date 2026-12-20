@@ -18,7 +18,7 @@ def test_defaults_match_spec():
     assert c.gap_retry_sessions == 10
     assert c.tiingo_max_symbols_per_run == 25
     assert c.tiingo_monthly_reserve == 100
-    assert c.verdict_universe == "indices"
+    assert c.verdict_universe == frozenset({"indices", "catalog"})
     assert c.verdict_indices == ("SPX", "NDX")
     assert c.price_precedence == ()
     assert c.snapshot_precedence == ()
@@ -70,7 +70,7 @@ def test_env_overrides():
     assert c.gap_retry_sessions == 3
     assert c.tiingo_max_symbols_per_run == 9
     assert c.tiingo_monthly_reserve == 50
-    assert c.verdict_universe == "all_mapped"
+    assert c.verdict_universe == frozenset({"all_mapped"})
     assert c.verdict_indices == ("AAA", "BBB", "CCC")
     assert c.price_precedence == ("tiingo", "massive")
     assert c.snapshot_precedence == ("a", "b")

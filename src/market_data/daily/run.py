@@ -386,17 +386,23 @@ class _Night:
             exceptions=exceptions,
             precedence=prices,
             snapshot_precedence=snaps,
-            junction_first=next((c for c in prices if c in files), None),
+            junction_files=tuple(c for c in prices if c in files),
         )
         return view, ctx
 
     def members(self, view: StoreView, ctx: Context):
+        exits = None
+        if "catalog" in self.config.verdict_universe:
+            exits = _steps.catalog_exits(
+                view.identifiers, self.evidence(ctx).delistings, self.daily.source_code
+            )
         return _steps.members(
             view,
             self.config,
             as_of=self.now,
             snapshot_precedence=ctx.snapshot_precedence,
             daily_code=self.daily.source_code,
+            exits=exits,
         )
 
     def plan(self, view: StoreView, ctx: Context) -> _Plan:
