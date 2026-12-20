@@ -1,6 +1,28 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (unreleased)
+
+- **ETF catalogue `mof_etf_v1`** (package data): 120 US-listed benchmark ETFs, public facts only.
+  New command **`market-data profiles`** checks each entry against SEC N-CEN, the SEC
+  series/class and ticker files, EDGAR forms and OpenFIGI, and lands `instrument_profiles`,
+  `catalog_members` and SEC identifiers (open-data-store 0.5.0 contracts). New source
+  `mof_catalog`. Requires `MOF_SEC_USER_AGENT`.
+- **Breaking configuration: `MOF_DAILY_VERDICT_UNIVERSE` defaults to `indices,catalog`** (was
+  `indices`): the nightly verdict also checks the catalogue's members (from their first price,
+  ended only on delisting evidence; guard `catalog_empty`). A store must approve
+  `instrument_profiles:1` and `catalog_members:1` and publish the profiles first, or set
+  `MOF_DAILY_VERDICT_UNIVERSE=indices`. New `MOF_DAILY_VERDICT_CATALOGS`.
+- **`volume_basis`** on every price row (open-data-store `prices` 1.1.0): Massive
+  `extended_23h` from 2026-12-07 (adapter argument `extended_volume_from`), unknown before; a
+  history file from its manifest `volume_basis`. New quality issue `volume_basis_junction`
+  (`MOF_DAILY_VOLUME_JUNCTION_MAX_RATIO`, default 3.0).
+- **Junction check per history-file source**: with several exports (stocks, ETFs), each one's
+  junction with the daily source is checked (was the first only).
+- `acceptance.compare_distributions`: two sources' distributions and splits per ex-date
+  (0.5 % default tolerance).
+- Requires `myopenfund-open-data-store>=0.5.0,<0.6`.
+
+## Earlier unreleased changes
 
 - **Breaking CLI contract: exit codes.** Every command now exits 0 `ok`, 3 `degraded` and 1
   `error` (was 0, 1 and 2), the codes open-data-store's publisher uses. A usage error refused
