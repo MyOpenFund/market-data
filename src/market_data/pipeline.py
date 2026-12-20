@@ -99,12 +99,14 @@ import pyarrow.parquet as pq
 from open_data_store.config import ENV_DATA_ROOT
 from open_data_store.contracts.base import Contract
 from open_data_store.contracts.standard.market import (
+    CATALOG_MEMBERS,
     CORPORATE_ACTIONS,
     FETCH_LOG,
     INDEX_CALENDAR,
     INDEX_CHANGES,
     INDEX_SNAPSHOTS,
     INSTRUMENT_IDENTIFIERS,
+    INSTRUMENT_PROFILES,
     PRICES,
     VENDOR_TOTAL_RETURN,
 )
@@ -150,6 +152,7 @@ from market_data.build import (
     build_fetch_log,
     build_prices,
 )
+from market_data.etf_catalog import CATALOG_CODE, CatalogEntry
 from market_data.index_calendar import DEFAULT_HORIZON_YEARS, RULES, calendar_table
 from market_data.index_changes import (
     DEFAULT_NAME_THRESHOLD,
@@ -157,11 +160,19 @@ from market_data.index_changes import (
     confirm_changes,
     read_public_changes,
 )
+from market_data.profiles import build_profiles
 from market_data.quality import check_prices, fetch_coverage, unusable_cash
 from market_data.reports import REASONS, RunSummary, kept_out_counts, summarize, write_report
 from market_data.resolve import listings as _listings
 from market_data.resolve import mapping as _mapping
 from market_data.resolve.openfigi import figi_results, us_ticker_job
+from market_data.resolve.sec_funds import (
+    form_types,
+    parse_company_tickers,
+    parse_ncen,
+    parse_ncen_uit_ciks,
+    parse_series_classes,
+)
 
 __all__ = [
     "CALENDAR_SOURCE",
@@ -226,9 +237,11 @@ STEP_SCOPES: Mapping[str, tuple[str, ...]] = {
     "map": ("mapping_not_recorded", "unresolved_identifiers", "ambiguous_identifiers"),
     "build": ("fetch_logs_not_recorded", "failed_fetches", "unusable_cash_actions"),
     "index-reference": (),
+    "profiles": (),
     "report": REASONS,
 }
 _RUN_STAMP = "%Y%m%dT%H%M%S%fZ"
+PROFILE_CONFLICTS_FILE = "conflicts.parquet"
 _SUMMARY_SECTIONS = (
     "builder_drops",
     "kept_out",
@@ -1480,3 +1493,139 @@ def report(
         write_report(summary, reports)
     counts = {"pieces": len(pieces)}
     return StepResult("report", summary, write, None, counts)
+
+
+# --- profiles (chantier 6) ----------------------------------------------------------------------
+
+
+class ProfileConflictsError(RuntimeError):
+    """A catalogue entry failed a check: nothing of the catalogue is written (see conflicts)."""
+
+
+@dataclass(frozen=True)
+class ProfileInputs:
+    """The public facts ``build_profiles`` checks a catalogue against."""
+
+    ncen: pa.Table
+    series_classes: pa.Table
+    company_ciks: Mapping[str, str]
+    forms_by_cik: Mapping[str, set[str]]
+    figi_types: Mapping[str, str]
+    uit_ciks: frozenset[str] = frozenset()
+
+
+def gather_profile_inputs(
+    entries: Sequence[CatalogEntry],
+    sec: Any,
+    figi_types_of: Callable[[Sequence[CatalogEntry]], Mapping[str, str]],
+    *,
+    ncen_quarter: str,
+    series_year: int,
+) -> ProfileInputs:
+    """SEC N-CEN data set, series/class file and company tickers, the EDGAR forms of the entries
+    that are not open-end funds (trusts, pools, UITs), and OpenFIGI security types (composite
+    FIGI → ``securityType``). Every SEC response is archived by ``sec`` before it is parsed."""
+    ncen_zip = sec.fetch_ncen(ncen_quarter)
+    ncen = parse_ncen(ncen_zip)
+    uit_ciks = frozenset(parse_ncen_uit_ciks(ncen_zip))
+    series = parse_series_classes(sec.fetch_series_classes(series_year))
+    ciks = parse_company_tickers(sec.fetch_company_tickers())
+    forms: dict[str, set[str]] = {}
+    for e in entries:
+        cik = ciks.get(e.ticker)
+        if e.legal_form != "open_end_fund" and cik and cik not in forms:
+            forms[cik] = form_types(sec.fetch_submissions(cik))
+    return ProfileInputs(ncen, series, ciks, forms, dict(figi_types_of(entries)), uit_ciks)
+
+
+def catalog_first_sessions(prices: pa.Table, identifiers: pa.Table) -> dict[str, date]:
+    """Instrument → its earliest priced session in ``prices`` over every mapped source series
+    (``resolve_prices`` with every source present, first in code order)."""
+    if not prices.num_rows:
+        return {}
+    codes = tuple(sorted(set(prices["source_code"].to_pylist())))
+    resolved = resolve_prices(prices, identifiers, as_of=datetime.now(UTC), precedence=codes)
+    if not resolved.num_rows:
+        return {}
+    firsts = resolved.group_by("instrument_id").aggregate([("session_date", "min")])
+    return dict(
+        zip(
+            firsts["instrument_id"].to_pylist(), firsts["session_date_min"].to_pylist(), strict=True
+        )
+    )
+
+
+def profiles(
+    entries: Sequence[CatalogEntry],
+    *,
+    run_id: str,
+    started_at: datetime,
+    write: bool,
+    landing: Path | None,
+    reports: Path | str | None,
+    inputs: ProfileInputs,
+    identifiers: pa.Table,
+    first_sessions: Mapping[str, date],
+    published: Mapping[str, SourceInfo],
+    previous: Mapping[str, pa.Table] | None = None,
+    load_time: datetime | None = None,
+    catalog_code: str = CATALOG_CODE,
+) -> StepResult:
+    """``instrument_profiles``, ``catalog_members`` and SEC identifier rows for the catalogue.
+
+    All or nothing: one conflicting entry makes the step an ``error`` and nothing is written (the
+    conflicts go to ``conflicts.parquet`` in the run directory when ``reports`` is given). Rows
+    identical to their latest published version (``previous``: contract name → table) are not
+    written again."""
+    load = (load_time or datetime.now(UTC)).astimezone(UTC)
+    built = build_profiles(
+        entries,
+        identifiers=identifiers,
+        ncen=inputs.ncen,
+        series_classes=inputs.series_classes,
+        company_ciks=inputs.company_ciks,
+        forms_by_cik=inputs.forms_by_cik,
+        figi_types=inputs.figi_types,
+        first_sessions=first_sessions,
+        load_time=load,
+        uit_ciks=inputs.uit_ciks,
+        catalog_code=catalog_code,
+    )
+    previous = previous or {}
+    tables = [
+        (INSTRUMENT_PROFILES, _news(built.profiles, previous.get(INSTRUMENT_PROFILES.name),
+                                    INSTRUMENT_PROFILES)),
+        (CATALOG_MEMBERS, _news(built.members, previous.get(CATALOG_MEMBERS.name),
+                                CATALOG_MEMBERS)),
+        (INSTRUMENT_IDENTIFIERS, _news(built.identifiers,
+                                       previous.get(INSTRUMENT_IDENTIFIERS.name),
+                                       INSTRUMENT_IDENTIFIERS)),
+    ]  # fmt: skip
+    counts = {
+        "entries": len(entries),
+        "profiles": built.profiles.num_rows,
+        "members": built.members.num_rows,
+        "identifiers": built.identifiers.num_rows,
+        "conflicts": built.conflicts.num_rows,
+    }
+    run = _run_dir(reports, run_id) if reports is not None else None
+    if built.conflicts.num_rows:
+        if run is not None:
+            pq.write_table(built.conflicts, run / PROFILE_CONFLICTS_FILE)
+        error = ProfileConflictsError(f"{built.conflicts.num_rows} catalogue conflict(s)")
+        summary = summarize_safely(run_id, started_at=started_at, error=error)
+        return StepResult("profiles", summary, write, None, counts, run)
+    written = None
+    if write:
+        if landing is None:
+            raise ValueError("profiles --write needs a landing root")
+        written = _write(
+            tables,
+            landing=landing,
+            run_id=run_id,
+            declared=declarations(),
+            published=published,
+            known_at=load,
+        )
+    summary = summarize_safely(run_id, started_at=started_at, written=written)
+    return StepResult("profiles", summary, write, None, counts, run)

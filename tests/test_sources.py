@@ -15,6 +15,7 @@ def test_shipped_declarations():
         "manual",
         "index_rules",
         "index_public",
+        "mof_catalog",
     }
     for code in ("massive", "tiingo"):
         s = declared[code]

@@ -56,6 +56,16 @@ def sources() -> list[SourceInfo]:
             redistribution=True,
             public_display=True,
         ),
+        # ``profiles``: the reviewed public ETF catalogue file (chantier 6)
+        SourceInfo(
+            code="mof_catalog",
+            licence="MIT, MyOpenFund catalogue file (public facts)",
+            terms_url="https://github.com/MyOpenFund/market-data",
+            attribution="MyOpenFund",
+            redistribution=True,
+            public_display=True,
+            origin="operator",
+        ),
         # ``index-reference``: the rule-derived review calendar and the confirmed public changes
         SourceInfo(
             code="index_rules",
