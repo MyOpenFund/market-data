@@ -32,7 +32,7 @@ RUN set -eu; \
 WORKDIR /src
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
-ARG OPEN_DATA_STORE_VERSION=0.4.1
+ARG OPEN_DATA_STORE_VERSION=0.5.0
 RUN echo "myopenfund-open-data-store==${OPEN_DATA_STORE_VERSION}" > /tmp/constraints.txt \
     && pip install --no-cache-dir -c /tmp/constraints.txt . \
     && rm -rf /src /tmp/constraints.txt

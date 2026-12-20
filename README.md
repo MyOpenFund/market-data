@@ -29,7 +29,7 @@ From PyPI (Python 3.11 or later):
 pip install myopenfund-market-data
 ```
 
-This pulls `myopenfund-open-data-store[writer,recipes,publisher]` 0.4.x (0.4.1 or later).
+This pulls `myopenfund-open-data-store[writer,recipes,publisher]` 0.5.x (0.5.0 or later).
 
 ## Try it: prices in a notebook (`none` profile)
 
@@ -80,6 +80,7 @@ source only. Errors are `ApiError` subclasses (`MissingKeyError`, `UnknownInstru
 | `MOF_MARKET_TOKEN_SALT` | `load-history` | Secret salt (at least 16 bytes) for the opaque tokens of a history file. Keep it on the store host. |
 | `MOF_MARKET_MANUAL_MAPPING` | `map` | Optional path to a reviewed CSV (`source_code`, `source_symbol`, `instrument_id` or `composite_figi`, `valid_date`, `valid_to`, `link_reason`) that overrides the automatic mapping for the series it names. Private. |
 | `MOF_MARKET_VOLUME_ROUNDING` | Massive and Tiingo adapters | How a decimal (fractional-share) volume becomes the store's whole-share `volume`: `nearest` (default, ties to even), `floor`, or `reject` (the row is kept out as `bad_volume`, the behaviour before 0.1.2). The raw archive keeps the exact value. Pick it once per store: a rebuild under another rule conflicts with published rows. |
+| `MOF_SEC_USER_AGENT` | `profiles` | Required by `profiles`: the User-Agent the SEC's fair-access policy asks for, a name and a contact address (e.g. `Jane Doe jane@example.org`). Never defaulted, never logged. |
 | `MOF_MARKET_STATE_DIR` | Tiingo adapter | Where the provider quota state is kept across runs (`off` disables it). Default: the user cache directory + `myopenfund/market-data`. |
 | `OPEN_DATA_STORE_DATA_ROOT` | CLI, `prices(profile="server")` | The store's data root; batches are dropped in its `landing/` (default for `--landing`). |
 | `OPEN_DATA_STORE_CATALOG` | CLI, `prices(profile="server")` | The store's catalogue (published identifiers, coverage reads). |
@@ -321,7 +322,9 @@ to take the default (a variable set but empty is an error for those that have on
 | `MOF_DAILY_GAP_RETRY_SESSIONS` | `10` | integer >= 0 | Sessions back in which a price gap is fetched again. |
 | `MOF_DAILY_TIINGO_MAX_SYMBOLS` | `25` | integer >= 0 | Most Tiingo per-symbol fetches in one run (0 disables). |
 | `MOF_DAILY_TIINGO_MONTHLY_RESERVE` | `100` | integer in 0..500 | Tiingo monthly quota kept unspent (0..500). |
-| `MOF_DAILY_VERDICT_UNIVERSE` | `indices` | one of: indices, all_mapped | Universe of the coverage verdict: `indices` or `all_mapped`. |
+| `MOF_DAILY_VERDICT_UNIVERSE` | `indices,catalog` | comma-separated parts of indices, catalog (or all_mapped alone) | Universe of the coverage verdict: index members (`indices`), the members of the published ETF catalogues (`catalog`), or every mapped instrument (`all_mapped`, alone). |
+| `MOF_DAILY_VERDICT_CATALOGS` | `mof_etf_v1` | space-separated, non-empty | Catalogue codes judged when the universe has `catalog`. A catalogue that resolves to no member on a checked session degrades the night (`catalog_empty`). |
+| `MOF_DAILY_VOLUME_JUNCTION_MAX_RATIO` | `3.0` | finite number > 0 | A member's volume may change basis between two sessions (`volume_basis`); beyond this ratio either way the night degrades (`volume_basis_junction`). |
 | `MOF_DAILY_VERDICT_INDICES` | `SPX NDX` | space-separated, non-empty | Index codes judged when the universe is `indices` (space-separated). |
 | `MOF_DAILY_PRICE_PRECEDENCE` | empty | space-separated source codes | Price source order, first wins. Empty: derived from the declarations (file sources, then adapters in `MOF_MARKET_ADAPTERS` order). |
 | `MOF_DAILY_SNAPSHOT_PRECEDENCE` | empty | space-separated source codes | Index-snapshot source order. Empty: derived from the declarations. |
@@ -367,6 +370,34 @@ under `deploy/nas/`; see its README. The image runs `market-data daily --write` 
 `DAILY_CRON`, default `30 4 * * 2-6` with `TZ=Europe/Paris` (04:30 Tuesday to Saturday, after
 each US session is published). `OPENFIGI_API_KEY` is optional in the CLI (the NAS recipe requires it).
 
+## ETF catalogue (`profiles`)
+
+`mof_etf_v1` (package data `data/etf_catalog/mof_etf_v1.csv`) is a public benchmark catalogue of
+120 US-listed ETFs: US-listed, major issuer, inception before 2017 (XLC excepted), no leveraged,
+inverse or volatility product, no ETN; per exposure the leader plus one or two equivalents from
+other issuers. The file holds public facts only (ticker, composite FIGI, exposure group, asset
+class, region, legal form, issuer, index tracked, futures-based), never a price.
+
+- **Selection bias, stated plainly.** The catalogue is chosen after the fact (2026-12-20): it
+  holds ETFs that exist and grew large. Each ETF enters the universe at its first price, never
+  earlier, but a backtest over the catalogue still carries this selection; state it with the
+  results.
+- **`benchmark_name` is the index the ETF tracks today**; past index changes are not recorded
+  (blank when not verified).
+- `market-data profiles [--write]` checks each entry against public sources and lands
+  `instrument_profiles`, `catalog_members` and the SEC identifiers (`sec_series_id`,
+  `sec_class_id`, `lei`): an open-end fund against its latest SEC N-CEN filing (an ETF, not
+  multi-inverse, not leveraged under rule 18f-4(c)(2)); a UIT by the UIT section of its N-CEN; a
+  grantor trust or commodity pool by its 10-K filings; every entry by OpenFIGI's `ETP` type.
+  One failing entry stops the step (exit 1, nothing landed, `conflicts.parquet` in the run
+  directory). SEC responses are archived under the raw archive's `sec/` before parsing; at most
+  10 requests a second; `MOF_SEC_USER_AGENT` is required.
+- **Default availability: a close is usable from the next session.** Prices keep `known_at` =
+  the session close; a strategy that reads a close acts at the next session unless it declares
+  otherwise. Volumes carry `volume_basis`: Massive counts a 23-hour day from 2026-12-07
+  (`extended_23h`), unknown before; a history file states its own (manifest `volume_basis`).
+  Volumes of two bases do not compare: lag volume features at a change.
+
 ## History-file format
 
 The door for anyone with their own data: a directory loaded by `load-history`
@@ -377,7 +408,7 @@ Prices must be **raw, unadjusted**.
 
 | File | Columns | Required |
 |---|---|---|
-| `manifest.json` or `manifest.csv` (`key,value`) | `export_time` (ISO 8601 with offset), `adjustment` (must be `none`), `dates_timezone` (must be `exchange`), `dividends` (`gross` or `net`), `source_description`; optional `fields`, `notes`, `per_share_basis_default` (`old_share` or `new_share`: the basis of a cash amount whose row leaves `per_share_basis` empty) | yes, every key but the optional ones |
+| `manifest.json` or `manifest.csv` (`key,value`) | `export_time` (ISO 8601 with offset), `adjustment` (must be `none`), `dates_timezone` (must be `exchange`), `dividends` (`gross` or `net`), `source_description`; optional `fields`, `notes`, `per_share_basis_default` (`old_share` or `new_share`: the basis of a cash amount whose row leaves `per_share_basis` empty), `volume_basis` (`regular_session` or `extended_23h`: what the export's volumes cover; empty: unknown) | yes, every key but the optional ones |
 | `securities` (one row per `member_id`) | `member_id`, `name`, `figi`, `composite_figi`, `share_class_figi`, `isin`, `country`, `exchange_code`, `security_type`, `price_currency`, `status`, `delisting_date`, `delisting_reason`, `last_ticker` | yes; `member_id`, `name` (the rest best effort) |
 | `index_snapshots` | `date`, `index`, `member_id`, `weight` | `date`, `index`, `member_id` |
 | `prices_daily` | `member_id`, `date`, `close`, `volume`, `currency`, optional `open`, `high`, `low` | `member_id`, `date`, `close`, `volume` (values may be empty), `currency`; for every member over its whole listed life |

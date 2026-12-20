@@ -252,6 +252,8 @@ def build_prices(
 ) -> BuildResult:
     """``prices`` rows of ``adapter``'s source for ``symbols`` (None: every symbol archived)."""
     fetches = _rows(archive, adapter, "prices", symbols)
+    # what a row's volume covers: the adapter's rule by session (None for adapters without one)
+    basis_of = getattr(adapter, "volume_basis", None)
     days = [r["valid_date"] for _, _, rows in fetches for r in rows]
     closes: dict[date, datetime] = {}
     if days:
@@ -293,6 +295,7 @@ def build_prices(
                     "known_at_kind": kind,
                     "source_code": adapter.source_code,
                     "source_doc_id": None,
+                    "volume_basis": basis_of(r["valid_date"]) if basis_of else None,
                 }
             )
     return BuildResult(

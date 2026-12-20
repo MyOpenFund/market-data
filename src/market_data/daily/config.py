@@ -49,6 +49,17 @@ def _delay(raw: str) -> timedelta:
     return timedelta(minutes=_int(0)(raw))
 
 
+UNIVERSE_PARTS = ("indices", "catalog", "all_mapped")
+
+
+def _universe(raw: str) -> frozenset[str]:
+    """Comma-separated parts of ``UNIVERSE_PARTS``; ``all_mapped`` only alone."""
+    parts = frozenset(p.strip() for p in raw.split(",") if p.strip())
+    if not parts or parts - set(UNIVERSE_PARTS) or ("all_mapped" in parts and len(parts) > 1):
+        raise ValueError
+    return parts
+
+
 def _choice(*allowed: str) -> Callable[[str], str]:
     def parse(raw: str) -> str:
         v = raw.strip()
@@ -96,9 +107,15 @@ _SPEC: dict[str, tuple[str, str | None, Callable[[str], Any], str]] = {
     ),
     "verdict_universe": (
         "MOF_DAILY_VERDICT_UNIVERSE",
-        "indices",
-        _choice("indices", "all_mapped"),
-        "one of: indices, all_mapped",
+        "indices,catalog",
+        _universe,
+        "comma-separated parts of indices, catalog (or all_mapped alone)",
+    ),
+    "verdict_catalogs": (
+        "MOF_DAILY_VERDICT_CATALOGS",
+        "mof_etf_v1",
+        _words,
+        "space-separated, non-empty",
     ),
     "verdict_indices": (
         "MOF_DAILY_VERDICT_INDICES",
@@ -126,6 +143,12 @@ _SPEC: dict[str, tuple[str, str | None, Callable[[str], Any], str]] = {
     ),
     "jump_threshold": ("MOF_DAILY_JUMP_THRESHOLD", "0.5", _float_gt0, "finite number > 0"),
     "junction_max_gap": ("MOF_DAILY_JUNCTION_MAX_GAP", "0.25", _float_gt0, "finite number > 0"),
+    "volume_junction_max_ratio": (
+        "MOF_DAILY_VOLUME_JUNCTION_MAX_RATIO",
+        "3.0",
+        _float_gt0,
+        "finite number > 0",
+    ),
     "publish_lock_retries": ("MOF_DAILY_PUBLISH_LOCK_RETRIES", "6", _int(0), "integer >= 0"),
     "publish_lock_wait_s": (
         "MOF_DAILY_PUBLISH_LOCK_WAIT_S",
@@ -153,7 +176,8 @@ class DailyConfig:
     gap_retry_sessions: int
     tiingo_max_symbols_per_run: int
     tiingo_monthly_reserve: int
-    verdict_universe: str
+    verdict_universe: frozenset[str]
+    verdict_catalogs: tuple[str, ...]
     verdict_indices: tuple[str, ...]
     # Empty tuple (default) means: derive at run time from the declarations, file sources first
     # then the adapters in MOF_MARKET_ADAPTERS order. The run task resolves it and makes it
@@ -163,6 +187,7 @@ class DailyConfig:
     max_snapshot_age_days: int
     jump_threshold: float
     junction_max_gap: float
+    volume_junction_max_ratio: float
     publish_lock_retries: int
     publish_lock_wait_s: float
     dump_retention_days: int

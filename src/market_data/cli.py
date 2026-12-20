@@ -72,18 +72,23 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 from collections.abc import Callable, Sequence
 from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from open_data_store.contracts.base import Contract
 from open_data_store.contracts.standard.market import (
+    CATALOG_MEMBERS,
     INDEX_CALENDAR,
     INDEX_CHANGES,
     INSTRUMENT_IDENTIFIERS,
+    INSTRUMENT_PROFILES,
+    PRICES,
 )
 from open_data_store.market.coverage import (
     DEFAULT_MAX_MISSING_SHARE,
@@ -95,6 +100,7 @@ from open_data_store.sources import SourceInfo
 from market_data import pipeline
 from market_data.adapters.base import Adapter, allowed_adapters, load_adapters
 from market_data.archive import ARCHIVE_ENV, RawArchive
+from market_data.etf_catalog import CATALOG_CODE, load_catalog
 from market_data.index_calendar import DEFAULT_HORIZON_YEARS
 from market_data.index_changes import PUBLIC_CHANGES_COLUMNS
 from market_data.reports import REPORTS_ENV, write_report
@@ -170,7 +176,10 @@ def _store_latest(contract: Contract) -> pa.Table:
         if not published:
             return contract.schema.empty_table()
         table = store.read_asof(name, datetime.now(UTC))
-    return table.select(contract.schema.names).cast(contract.schema)
+    from market_data.daily._steps import conform_to_contract
+
+    table = table.drop_columns([c for c in ("entity_id", "batch_id") if c in table.column_names])
+    return conform_to_contract(table, contract)
 
 
 def _store_identifiers() -> pa.Table:
@@ -501,6 +510,97 @@ def _report(args: argparse.Namespace, run_id: str, started: datetime) -> pipelin
     )
 
 
+_QUARTER = re.compile(r"\d{4}q[1-4]")
+NCEN_QUARTERS = 5  # N-CEN is annual per fund: five quarterly data sets cover every fund's latest
+
+
+def _profile_inputs(entries, args: argparse.Namespace) -> pipeline.ProfileInputs:
+    """SEC facts (archived under the raw archive's ``sec/``) and OpenFIGI security types."""
+    from market_data.resolve.openfigi import OpenFigiClient, us_ticker_job
+    from market_data.resolve.sec_funds import SecArchive, SecClient, user_agent_from_env
+
+    sec = SecClient(user_agent_from_env(), archive=SecArchive(_archive(args).root))
+    figi = OpenFigiClient.from_env()
+
+    def figi_types(items):
+        results = figi.map([us_ticker_job(e.ticker) for e in items])
+        out: dict[str, str] = {}
+        for e, result in zip(items, results, strict=True):
+            for d in result.get("data") or ():
+                if d.get("compositeFIGI") == e.composite_figi and d.get("securityType"):
+                    out[e.composite_figi] = d["securityType"]
+        return out
+
+    try:
+        return pipeline.gather_profile_inputs(
+            entries,
+            sec,
+            figi_types,
+            ncen_quarters=args.ncen_quarters,
+            series_year=args.series_year,
+        )
+    finally:
+        sec.close()
+
+
+def _catalog_first_sessions(identifiers: pa.Table) -> dict:
+    """First priced session per mapped instrument, from the store's prices of the mapped
+    source series only (empty when no store is configured)."""
+    if not _store_configured() or not identifiers.num_rows:
+        return {}
+    from open_data_store.config import StoreConfig
+    from open_data_store.reader import Store
+
+    rows = identifiers.filter(pc.equal(identifiers["id_scheme"], "source_symbol"))
+    symbols = sorted({v.split(":", 1)[1] for v in rows["id_value"].to_pylist() if ":" in v})
+    if not symbols:
+        return {}
+    with Store.open(StoreConfig.from_env()) as store:
+        if not store.is_published(PRICES.table_name):
+            return {}
+        prices = store.read_asof(
+            PRICES.table_name, datetime.now(UTC), filters={"source_symbol": symbols}
+        )
+    from market_data.daily._steps import conform_to_contract
+
+    prices = prices.drop_columns([c for c in ("entity_id", "batch_id") if c in prices.column_names])
+    return pipeline.catalog_first_sessions(conform_to_contract(prices, PRICES), identifiers)
+
+
+def _profiles(args: argparse.Namespace, run_id: str, started: datetime) -> pipeline.StepResult:
+    if not args.ncen_quarters or not all(_QUARTER.fullmatch(q) for q in args.ncen_quarters):
+        raise UsageError("--ncen-quarters must look like 2026q2 (one or more)")
+    if not 2000 <= args.series_year <= 2100:
+        raise UsageError("--series-year must be a four-digit year")
+    entries = load_catalog(args.catalog)
+    identifiers = _identifiers(args.identifiers)
+    landing = reports = None
+    if args.write:
+        landing, reports = _write_needs(args)
+    else:
+        reports = _reports(args)
+    stored = _store_configured()
+    previous = (
+        {c.name: _store_latest(c) for c in (INSTRUMENT_PROFILES, CATALOG_MEMBERS)}
+        if stored
+        else None
+    )
+    return pipeline.profiles(
+        entries,
+        run_id=run_id,
+        started_at=started,
+        write=args.write,
+        landing=landing,
+        reports=reports,
+        inputs=_profile_inputs(entries, args),
+        identifiers=identifiers,
+        first_sessions=_catalog_first_sessions(identifiers),
+        published=_published_sources(),
+        previous=previous,
+        catalog_code=args.catalog,
+    )
+
+
 _BODIES: dict[str, Body] = {
     "load-history": _load_history,
     "declare": _declare,
@@ -508,6 +608,7 @@ _BODIES: dict[str, Body] = {
     "map": _map,
     "build": _build,
     "index-reference": _index_reference,
+    "profiles": _profiles,
     "report": _report,
 }
 
@@ -590,6 +691,19 @@ def _run(step: str, args: argparse.Namespace) -> int:
     if not kept:
         return EXIT_ERROR
     return _exit_code(result, args.allow_degraded)
+
+
+def _latest_quarters(today: date | None, n: int) -> list[str]:
+    """The ``n`` full quarters before ``today``'s quarter, newest first."""
+    d = today or datetime.now(UTC).date()
+    year, q = d.year, (d.month - 1) // 3  # the quarter before the current one
+    out = []
+    for _ in range(n):
+        if q == 0:
+            year, q = year - 1, 4
+        out.append(f"{year}q{q}")
+        q -= 1
+    return out
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -676,6 +790,31 @@ def _parser() -> argparse.ArgumentParser:
         default=DEFAULT_HORIZON_YEARS,
         help=f"calendar years projected past today (default {DEFAULT_HORIZON_YEARS})",
     )
+
+    p = sub.add_parser(
+        "profiles",
+        parents=[common, landing],
+        help="publish the ETF catalogue's profiles, confirmed by SEC and OpenFIGI",
+    )
+    p.add_argument(
+        "--catalog", default=CATALOG_CODE, help=f"catalogue code (default {CATALOG_CODE})"
+    )
+    p.add_argument(
+        "--ncen-quarters",
+        nargs="+",
+        default=_latest_quarters(None, NCEN_QUARTERS),
+        metavar="YYYYqN",
+        help=f"N-CEN data set quarters (default: the last {NCEN_QUARTERS} full quarters; "
+        "N-CEN is annual per fund)",
+    )
+    p.add_argument(
+        "--series-year",
+        type=int,
+        default=datetime.now(UTC).year,
+        metavar="YEAR",
+        help="series/class file year (default: this year)",
+    )
+    p.add_argument("--identifiers", type=Path, help="identifiers Parquet (default: the store)")
 
     p = sub.add_parser("report", parents=[common], help="merge the newest pieces into a report")
     p.add_argument("--index", help="index code whose store coverage the report runs")

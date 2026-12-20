@@ -185,7 +185,9 @@ def _shape(schema):
     ("raw", "contract"), [(RAW_PRICE_SCHEMA, PRICES), (RAW_ACTION_SCHEMA, CORPORATE_ACTIONS)]
 )
 def test_raw_schema_matches_contract(raw, contract):
-    dropped = {"price_basis", "known_at", "known_at_kind", "known_at_basis", "source_doc_id"}
+    # added at build: volume_basis comes from the adapter's rule by session (chantier 6)
+    dropped = {"price_basis", "known_at", "known_at_kind", "known_at_basis", "source_doc_id",
+               "volume_basis"}  # fmt: skip
     expected = {k: v for k, v in _shape(contract.schema).items() if k not in dropped}
     assert _shape(raw) == expected
 

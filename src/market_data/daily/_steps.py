@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -19,12 +19,15 @@ import pyarrow.compute as pc
 from open_data_store.config import StoreConfig
 from open_data_store.contracts.base import Contract
 from open_data_store.contracts.standard.market import (
+    CATALOG_MEMBERS,
     CORPORATE_ACTIONS,
     INDEX_SNAPSHOTS,
     INSTRUMENT_IDENTIFIERS,
+    INSTRUMENT_PROFILES,
     PRICES,
 )
 from open_data_store.market.asof import sessions as _sessions
+from open_data_store.market.catalog import catalog_intervals
 from open_data_store.market.membership import membership_intervals, unresolved_members
 from open_data_store.market.returns import resolve_actions, resolve_prices
 from open_data_store.reader import Store
@@ -43,12 +46,25 @@ from market_data.daily.evidence import (
 )
 from market_data.daily.exceptions import to_recheck
 from market_data.daily.publish import MARKET_TABLES, FingerprintCheck, fingerprint_mismatches
-from market_data.daily.verdict import Verdict, classify_cells, decide, guards, quality_issues
+from market_data.daily.verdict import (
+    Verdict,
+    catalog_guard,
+    classify_cells,
+    decide,
+    guards,
+    quality_issues,
+)
 from market_data.pipeline import DEFAULT_MIC
 from market_data.resolve.openfigi import OpenFigiError
 
 SYMBOL_SCHEME = "source_symbol"
 _MEMBER_COLUMNS = ("instrument_id", "index_code", "valid_from", "valid_to")
+_MEMBER_TYPES = {
+    "instrument_id": pa.string(),
+    "index_code": pa.string(),
+    "valid_from": pa.date32(),
+    "valid_to": pa.date32(),
+}
 
 
 class PreconditionError(RuntimeError):
@@ -70,6 +86,9 @@ class Inputs:
     actions: pa.Table
     snapshots: pa.Table
     identifiers: pa.Table
+    # read latest, like the identifiers (chantier 6)
+    profiles: pa.Table = field(default_factory=INSTRUMENT_PROFILES.schema.empty_table)
+    catalog_members: pa.Table = field(default_factory=CATALOG_MEMBERS.schema.empty_table)
 
 
 @dataclass(frozen=True)
@@ -110,6 +129,23 @@ def _read(store: Store, contract: Contract, as_of: datetime, filters: dict | Non
         return contract.schema.empty_table()
     table = store.read_asof(contract.table_name, as_of, filters=filters)
     table = table.drop_columns([c for c in _PUBLISHER_COLUMNS if c in table.column_names])
+    return conform_to_contract(table, contract)
+
+
+def conform_to_contract(table: pa.Table, contract: Contract) -> pa.Table:
+    """``table`` in ``contract``'s schema: a store published under an earlier MINOR lacks the
+    nullable columns appended since (``prices.volume_basis``), which read as nulls; a missing
+    required column is a ``ValueError`` naming it."""
+    for col in contract.columns:
+        if col.name not in table.column_names:
+            if not col.nullable:
+                raise ValueError(
+                    f"{contract.table_name}: required column {col.name!r} is missing from the "
+                    "published table"
+                )
+            table = table.append_column(
+                pa.field(col.name, col.type, nullable=True), pa.nulls(table.num_rows, col.type)
+            )
     return table.select(contract.schema.names).cast(contract.schema)
 
 
@@ -132,6 +168,8 @@ def read_store(
                 store, INDEX_SNAPSHOTS, as_of, {"index_code": list(indices)} if indices else None
             ),
             identifiers=_read(store, INSTRUMENT_IDENTIFIERS, datetime.now(UTC), None),
+            profiles=_read(store, INSTRUMENT_PROFILES, datetime.now(UTC), None),
+            catalog_members=_read(store, CATALOG_MEMBERS, datetime.now(UTC), None),
         )
         return StoreView(
             published=published_sources(store),
@@ -243,13 +281,14 @@ def members(
     as_of: datetime,
     snapshot_precedence: Sequence[str],
     daily_code: str,
+    exits: Mapping[str, date] | None = None,
 ) -> pa.Table:
     """Membership intervals (``instrument_id``, ``index_code``, ``valid_from``, ``valid_to``) of
     the verdict's universe as known at ``as_of``: the recipe's ``membership_intervals`` of each
     checked index with the explicit snapshot precedence; ``all_mapped``: every instrument with a
     daily-source mapping window (``index_code`` null)."""
     inputs = view.inputs
-    if config.verdict_universe == "all_mapped":
+    if "all_mapped" in config.verdict_universe:
         rows = mapping_rows(view.identifiers, daily_code)
         return pa.table(
             {
@@ -259,17 +298,106 @@ def members(
                 "valid_to": rows["valid_to"],
             }
         )
-    parts = [
-        membership_intervals(
-            inputs.snapshots,
-            inputs.identifiers,
-            index_code=index,
-            as_of=as_of,
-            precedence=tuple(snapshot_precedence),
-        ).select(list(_MEMBER_COLUMNS))
-        for index in config.verdict_indices
-    ]
+    parts = []
+    if "indices" in config.verdict_universe:
+        parts += [
+            membership_intervals(
+                inputs.snapshots,
+                inputs.identifiers,
+                index_code=index,
+                as_of=as_of,
+                precedence=tuple(snapshot_precedence),
+            ).select(list(_MEMBER_COLUMNS))
+            for index in config.verdict_indices
+        ]
+    if "catalog" in config.verdict_universe:
+        anchors = _inception_anchors(inputs.profiles)
+        if inputs.prices.num_rows:
+            # a member whose profile has no inception yet starts at its first price in the window
+            codes = tuple(sorted(set(inputs.prices["source_code"].to_pylist())))
+            window = resolve_prices(
+                inputs.prices, inputs.identifiers, as_of=as_of, precedence=codes
+            )
+            anchors = pa.concat_tables([anchors, window])
+        parts += [
+            catalog_intervals(
+                inputs.catalog_members,
+                inputs.profiles,
+                anchors,
+                catalog_code=code,
+                as_of=as_of,
+                exits=exits,
+            ).select(list(_MEMBER_COLUMNS))
+            for code in config.verdict_catalogs
+        ]
+    if not parts:
+        return pa.table({c: pa.array([], t) for c, t in _MEMBER_TYPES.items()})
     return pa.concat_tables(parts)
+
+
+def _inception_anchors(profiles: pa.Table) -> pa.Table:
+    """One resolved-price-shaped row per profiled instrument at its ``inception_date``: the store
+    read covers a window only, so a catalogue member's start comes from its profile (the first
+    price seen by the ``profiles`` step), never from the window (a member with no price in the
+    window must still be a member, its cells missing)."""
+    rows = [
+        r for r in profiles.select(["instrument_id", "inception_date"]).to_pylist()
+        if r["inception_date"] is not None
+    ]  # fmt: skip
+    return pa.table(
+        {
+            "instrument_id": pa.array([r["instrument_id"] for r in rows], pa.string()),
+            "session_date": pa.array([r["inception_date"] for r in rows], pa.date32()),
+            "close": pa.array([1.0] * len(rows), pa.float64()),
+            "volume": pa.nulls(len(rows), pa.int64()),
+            "currency": pa.nulls(len(rows), pa.string()),
+            "source_code": pa.array(["profile"] * len(rows), pa.string()),
+        }
+    )
+
+
+def catalog_sizes(config: DailyConfig) -> dict[str, int]:
+    """Catalogue code → entries not removed, for the catalogues packaged with market-data."""
+    from market_data.etf_catalog import load_catalog
+
+    out = {}
+    for code in config.verdict_catalogs:
+        try:
+            out[code] = sum(1 for e in load_catalog(code) if e.removed is None)
+        except FileNotFoundError:
+            continue
+    return out
+
+
+def catalog_exits(
+    identifiers: pa.Table, delistings: Mapping[str, date], daily_code: str
+) -> dict[str, date]:
+    """Instrument → exclusive end date (delisting day + 1) from the daily source's delisting
+    evidence (ticker → last day). A ticker maps through the daily source's ``source_symbol``
+    windows valid on its delisting day, never through a ticker label: tickers are reused."""
+    rows = (
+        mapping_rows(identifiers, daily_code)
+        .select(["instrument_id", "id_value", "valid_date", "valid_to"])
+        .to_pylist()
+    )
+    out: dict[str, date] = {}
+    for r in rows:
+        ticker = r["id_value"].split(":", 1)[1]
+        day = delistings.get(ticker)
+        if day is None or r["valid_date"] > day or (r["valid_to"] and day >= r["valid_to"]):
+            continue
+        # a rename, not an exit: another daily-source window of the instrument runs past the day
+        alive = any(
+            o["instrument_id"] == r["instrument_id"]
+            and o["id_value"] != r["id_value"]
+            and (o["valid_to"] is None or o["valid_to"] > day + timedelta(days=1))
+            for o in rows
+        )
+        if alive:
+            continue
+        end = day + timedelta(days=1)
+        out[r["instrument_id"]] = min(end, out.get(r["instrument_id"], end))
+    return out
 
 
 def member_counts(
@@ -320,7 +448,7 @@ def unresolved_table(
     """The recipe's ``unresolved_members`` of every checked index (the same snapshot precedence
     and ``as_of`` as ``members``): member symbols whose symbol maps to no instrument. Empty for
     the ``all_mapped`` universe (no snapshot involved)."""
-    if config.verdict_universe == "all_mapped":
+    if "all_mapped" in config.verdict_universe or "indices" not in config.verdict_universe:
         return pa.table(
             {"first_seen": pa.array([], pa.date32()), "valid_to": pa.array([], pa.date32())}
         )
@@ -395,7 +523,7 @@ class Context:
     exceptions: pa.Table
     precedence: tuple[str, ...]
     snapshot_precedence: tuple[str, ...]
-    junction_first: str | None  # the export-dated source a daily series follows, if any
+    junction_files: tuple[str, ...]  # the history-file sources a daily series may follow
 
 
 @dataclass(frozen=True)
@@ -428,6 +556,27 @@ class Evaluation:
     verdict: Verdict
     compositions: dict[str, str]
     grace_exceeded: bool
+
+
+def _volume_basis_of(prices: pa.Table, ctx: Context):
+    """(source_code, session) → volume basis: a stored non-null basis of the source when the
+    source has exactly one (a history file's manifest), else the daily adapter's rule for the
+    daily source (rows published before ``volume_basis`` existed are null), else None."""
+    stored: dict[str, set[str]] = {}
+    if "volume_basis" in prices.column_names:
+        for r in prices.select(["source_code", "volume_basis"]).to_pylist():
+            if r["volume_basis"] is not None:
+                stored.setdefault(r["source_code"], set()).add(r["volume_basis"])
+    daily_code = ctx.daily.source_code
+    rule = getattr(ctx.daily, "volume_basis", None)
+
+    def basis(source_code: str, day: date) -> str | None:
+        if source_code == daily_code and rule is not None:
+            return rule(day)
+        found = stored.get(source_code, set())
+        return next(iter(found)) if len(found) == 1 else None
+
+    return basis
 
 
 def _between(table: pa.Table, column: str, lo: date, hi: date) -> pa.Table:
@@ -503,19 +652,26 @@ def evaluate(
         member_ids,
         jump_threshold=config.jump_threshold,
         junction_max_gap=config.junction_max_gap,
-        # no export-dated source: an empty code matches no row, so no junction is checked
-        junction_sources=(ctx.junction_first or "", code),
+        # one junction check per history-file source (none: no junction is checked)
+        junction_sources=[(f, code) for f in ctx.junction_files],
+        volume_basis_of=_volume_basis_of(inputs.prices, ctx),
+        volume_max_ratio=config.volume_junction_max_ratio,
     )
     fired: list[str] = []
-    if config.verdict_universe == "indices":
+    if "catalog" in config.verdict_universe:
+        fired += catalog_guard(
+            member_table, config.verdict_catalogs, days, expected=catalog_sizes(config)
+        )
+    if "indices" in config.verdict_universe:
         starts = first_snapshots(inputs.snapshots, config.verdict_indices, ctx.snapshot_precedence)
-        fired = guards(
+        fired += guards(
             inputs.snapshots,
             config.verdict_indices,
             ctx.as_of.astimezone(UTC).date(),
             config.max_snapshot_age_days,
             member_counts(member_table, days, starts=starts),
         )
+        fired = sorted(set(fired))
     unresolved = unresolved_cells(
         unresolved_table(
             view, config, as_of=ctx.as_of, snapshot_precedence=ctx.snapshot_precedence

@@ -1505,3 +1505,19 @@ def test_aggs_bar_date_turns_at_2100_et_in_summer_and_winter(stamp, day):
     adapter = _at(datetime(2027, 12, 31, tzinfo=UTC), Recorder([ok(body)]))
     (result,) = adapter.fetch("prices", ["AAA"], day - timedelta(days=3), day + timedelta(days=3))
     assert adapter.parse(result)["valid_date"].to_pylist() == [day]
+
+
+# --- volume basis (chantier 6) -------------------------------------------------------------------
+
+
+def test_volume_basis_by_trade_date():
+    from datetime import date as _d
+
+    from market_data.adapters.massive import MASSIVE_EXTENDED_VOLUME_FROM, MassiveAdapter
+
+    assert MASSIVE_EXTENDED_VOLUME_FROM == _d(2026, 12, 7)
+    a = MassiveAdapter(None)
+    assert a.volume_basis(_d(2026, 12, 4)) is None  # unknown before the 23h switch
+    assert a.volume_basis(_d(2026, 12, 7)) == "extended_23h"
+    b = MassiveAdapter(None, extended_volume_from=_d(2027, 1, 4))
+    assert b.volume_basis(_d(2026, 12, 7)) is None
