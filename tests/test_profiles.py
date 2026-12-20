@@ -74,6 +74,7 @@ def _build(entries=(TLT, GLD, SPY), **kw):
         series_classes=SERIES,
         company_ciks={"GLD": "0001222333", "SPY": "0000884394", "TLT": "0001100663"},
         forms_by_cik={"0001222333": {"10-K", "10-Q"}, "0000884394": {"N-CEN", "485BPOS"}},
+        uit_ciks={"0000884394"},
         figi_types={TLT_FIGI: "ETP", GLD_FIGI: "ETP", SPY_FIGI: "ETP"},
         first_sessions={TLT_ID: date(2002, 7, 26), GLD_ID: date(2004, 11, 18)},
         load_time=LOAD,
@@ -104,7 +105,7 @@ def test_trust_confirmed_by_10k_not_ncen():
 
 def test_uit_confirmed_by_ncen_filer():
     p = {r["instrument_id"]: r for r in _build().profiles.to_pylist()}[SPY_ID]
-    assert p["evidence"] == "edgar:N-CEN;openfigi:ETP"
+    assert p["evidence"] == "n_cen:uit;openfigi:ETP"
 
 
 def test_unmapped_ticker_conflict():
@@ -166,9 +167,8 @@ def test_inception_from_first_session():
     p = {r["instrument_id"]: r for r in _build().profiles.to_pylist()}
     assert p[TLT_ID]["inception_date"] == date(2002, 7, 26)
     assert p[TLT_ID]["inception_basis"] == "derived_first_price"
-    assert p[TLT_ID]["valid_date"] == date(2002, 7, 26)
+    assert p[TLT_ID]["valid_date"] == date(2026, 12, 20)  # the date added: stable key
     assert p[SPY_ID]["inception_date"] is None  # no price yet
-    assert p[SPY_ID]["valid_date"] == LOAD.date()
 
 
 def test_members_rows():
@@ -183,3 +183,39 @@ def test_rows_conform():
     assert conform(INSTRUMENT_PROFILES, b.profiles, now=now).num_rows == 3
     assert conform(CATALOG_MEMBERS, b.members, now=now).num_rows == 3
     assert conform(INSTRUMENT_IDENTIFIERS, b.identifiers, now=now).num_rows == 3
+
+
+# --- review fixes (Fable, B1–B3) -----------------------------------------------------------------
+
+
+def test_null_leverage_flag_is_a_conflict():  # review 3
+    assert ("TLT", "ncen_flag_missing") in _reasons(_build(ncen=_ncen(relies_18f4_leverage=None)))
+
+
+def test_duplicate_series_ticker_is_a_conflict():  # review 5
+    dup = pa.concat_tables([SERIES, pa.Table.from_pylist(
+        [dict(cik="0009999999", series_id="S000009999", class_id="C000099999", ticker="TLT")],
+        schema=SERIES_CLASS_SCHEMA)])  # fmt: skip
+    assert ("TLT", "series_ambiguous") in _reasons(_build(series_classes=dup))
+
+
+def test_uit_needs_positive_uit_evidence():  # review 1
+    b = _build(uit_ciks=set())
+    assert ("SPY", "not_a_uit") in _reasons(b)
+    assert SPY_ID in _build().profiles["instrument_id"].to_pylist()
+
+
+def test_valid_dates_are_stable_across_runs():  # review 6
+    later = datetime(2027, 3, 1, tzinfo=UTC)
+    a, b = _build(), _build(load_time=later, first_sessions={})
+    key = lambda t: {(r["instrument_id"], r["valid_date"]) for r in t.to_pylist()}  # noqa: E731
+    assert key(a.profiles) == key(b.profiles)
+    assert key(a.identifiers) == key(b.identifiers)
+    assert {r["valid_date"] for r in a.profiles.to_pylist()} == {date(2026, 12, 20)}
+
+
+def test_closed_figi_row_does_not_resolve():  # review: ruling untested
+    ids = _identifiers((TLT_ID, TLT_FIGI), (GLD_ID, GLD_FIGI), (SPY_ID, SPY_FIGI))
+    closed = ids.set_column(ids.schema.get_field_index("valid_to"), "valid_to",
+                            pa.array([date(2026, 12, 3), None, None], pa.date32()))  # fmt: skip
+    assert ("TLT", "unmapped_ticker") in _reasons(_build(identifiers=closed))

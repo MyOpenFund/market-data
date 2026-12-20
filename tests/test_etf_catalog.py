@@ -73,3 +73,18 @@ def test_entry_is_frozen(entries):
     assert isinstance(entries[0], CatalogEntry)
     with pytest.raises(AttributeError):
         entries[0].ticker = "X"
+
+
+NON_OPEN_END = {
+    "SPY": "uit", "DIA": "uit", "MDY": "uit",
+    "GLD": "grantor_trust", "IAU": "grantor_trust", "SLV": "grantor_trust",
+    "FXE": "grantor_trust", "FXY": "grantor_trust", "FXF": "grantor_trust",
+    "FXB": "grantor_trust", "FXC": "grantor_trust", "FXA": "grantor_trust",
+    "DBC": "commodity_pool", "DBA": "commodity_pool", "GSG": "commodity_pool",
+    "USO": "commodity_pool", "UUP": "commodity_pool",
+}  # fmt: skip
+
+
+def test_legal_forms_pinned(entries):  # review: QQQ became an open-end fund in 2025
+    got = {e.ticker: e.legal_form for e in entries if e.legal_form != "open_end_fund"}
+    assert got == NON_OPEN_END

@@ -11,7 +11,7 @@ UUP,BBG000Q7R318,usd_index_long,currency,us,commodity_pool,Invesco,Deutsche Bank
 GLD,BBG000CRF6Q8,gold,commodity,global,grantor_trust,SPDR,LBMA Gold Price PM,false,2026-12-20
 DBC,BBG000GPM6Y1,broad_commodities,commodity,global,commodity_pool,Invesco,DBIQ Optimum Yield Diversified Commodity Index,true,2026-12-20
 SHV,BBG000QN04L8,ust_bills_short,fixed_income,us,open_end_fund,iShares,ICE Short US Treasury Securities,false,2026-12-20
-QQQ,BBG000BSWKH7,us_large_cap_growth_nasdaq,equity,us,uit,Invesco,Nasdaq-100,false,2026-12-20
+QQQ,BBG000BSWKH7,us_large_cap_growth_nasdaq,equity,us,open_end_fund,Invesco,Nasdaq-100,false,2026-12-20
 IWM,BBG000CGC9C4,us_small_cap,equity,us,open_end_fund,iShares,Russell 2000,false,2026-12-20
 EFA,BBG000D2KQ55,developed_ex_us_equity,equity,developed_ex_us,open_end_fund,iShares,MSCI EAFE,false,2026-12-20
 VGK,BBG000HT8SM3,europe_equity,equity,europe,open_end_fund,Vanguard,FTSE Developed Europe All Cap,false,2026-12-20
@@ -111,7 +111,7 @@ AOR,BBG000KD76D3,allocation_60_40,multi_asset,global,open_end_fund,iShares,S&P T
 AOK,BBG000KD2X85,allocation_30_70,multi_asset,global,open_end_fund,iShares,S&P Target Risk Conservative,false,2026-12-20
 AOM,BBG000KD5M13,allocation_40_60,multi_asset,global,open_end_fund,iShares,S&P Target Risk Moderate,false,2026-12-20
 AOA,BBG000KD8RP3,allocation_80_20,multi_asset,global,open_end_fund,iShares,S&P Target Risk Aggressive,false,2026-12-20
-VXUS,BBG001F8JPC4,global_ex_us_equity,equity,developed_ex_us,open_end_fund,Vanguard,FTSE Global All Cap ex US,false,2026-12-20
+VXUS,BBG001F8JPC4,global_ex_us_equity,equity,global_ex_us,open_end_fund,Vanguard,FTSE Global All Cap ex US,false,2026-12-20
 IWB,BBG000CF7ZN2,us_large_cap_blend,equity,us,open_end_fund,iShares,Russell 1000,false,2026-12-20
 EWQ,BBG000BJX6S5,france_equity,equity,FR,open_end_fund,iShares,MSCI France,false,2026-12-20
 EWI,BBG000BK2V65,italy_equity,equity,IT,open_end_fund,iShares,MSCI Italy 25/50,false,2026-12-20

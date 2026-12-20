@@ -7,7 +7,7 @@ public sources:
 - ``open_end_fund``: the latest N-CEN row of its series (series/class file, ticker → series) has
   ``IS_ETF`` = Y, is not a multi-inverse index fund and does not rely on rule 18f-4(c)(2)
   (leveraged/inverse);
-- ``uit``: its EDGAR filer (``company_tickers.json``) files N-CEN;
+- ``uit``: its EDGAR filer (``company_tickers.json``) filed an N-CEN with a UIT section;
 - ``grantor_trust`` / ``commodity_pool``: its EDGAR filer files 10-K and no N-CEN;
 - every entry: OpenFIGI ``securityType`` is ``ETP``.
 
@@ -73,20 +73,28 @@ def _confirm(
     company_ciks: Mapping[str, str],
     forms_by_cik: Mapping[str, set[str]],
     figi_types: Mapping[str, str],
+    uit_ciks: set[str],
 ) -> tuple[list[str], dict | None, dict | None]:
     """(evidence, N-CEN row, series row) or raises _Conflict."""
     if figi_types.get(e.composite_figi) != ETP:
         raise _Conflict("figi_not_etp", str(figi_types.get(e.composite_figi)))
     if e.legal_form == "open_end_fund":
-        s = series.get(e.ticker)
+        found = series.get(e.ticker, [])
+        ids = sorted({r["series_id"] for r in found})
+        if len(ids) > 1:
+            raise _Conflict("series_ambiguous", ",".join(ids))
+        s = found[0] if found else None
         n = ncen.get(s["series_id"]) if s else None
         if n is None:
             raise _Conflict("ncen_missing")
+        flags = ("is_etf", "is_multi_inverse_index", "relies_18f4_leverage")
+        if any(n[f] is None for f in flags):
+            raise _Conflict("ncen_flag_missing", n["accession"])
         if n["is_etf"] is not True:
             raise _Conflict("ncen_not_etf", n["accession"])
-        if n["is_multi_inverse_index"] is True:
+        if n["is_multi_inverse_index"] is not False:
             raise _Conflict("ncen_inverse", n["accession"])
-        if n["relies_18f4_leverage"] is True:
+        if n["relies_18f4_leverage"] is not False:
             raise _Conflict("ncen_leveraged", n["accession"])
         return [f"n_cen:{n['accession']}"], n, s
     cik = company_ciks.get(e.ticker)
@@ -94,9 +102,9 @@ def _confirm(
         raise _Conflict("cik_missing")
     forms = forms_by_cik.get(cik, set())
     if e.legal_form == "uit":
-        if "N-CEN" not in forms:
-            raise _Conflict("edgar_form_mismatch", "uit without N-CEN")
-        return ["edgar:N-CEN"], None, None
+        if cik not in uit_ciks:
+            raise _Conflict("not_a_uit", "no N-CEN UIT section for its filer")
+        return ["n_cen:uit"], None, None
     if e.legal_form in ("grantor_trust", "commodity_pool"):
         if "10-K" not in forms or "N-CEN" in forms:
             raise _Conflict("edgar_form_mismatch", f"{e.legal_form} forms {sorted(forms)}")
@@ -115,6 +123,7 @@ def build_profiles(
     figi_types: Mapping[str, str],
     first_sessions: Mapping[str, date],
     load_time: datetime,
+    uit_ciks: set[str] | frozenset[str] = frozenset(),
     catalog_code: str = CATALOG_CODE,
 ) -> ProfileBuild:
     """Rows for every entry that passes its checks; the others in ``conflicts`` (one row each)."""
@@ -122,7 +131,9 @@ def build_profiles(
         raise ValueError("load_time must be timezone-aware")
     by_figi = _figi_index(identifiers)
     ncen_rows = {r["series_id"]: r for r in ncen.to_pylist()}
-    series_rows = {r["ticker"]: r for r in series_classes.to_pylist()}
+    series_rows: dict[str, list[dict]] = {}
+    for r in series_classes.to_pylist():
+        series_rows.setdefault(r["ticker"], []).append(r)
     stamp = dict(known_at_basis="load_time", known_at=load_time, known_at_kind="collected",
                  source_doc_id=None)  # fmt: skip
     profiles, members, ids, conflicts = [], [], [], []
@@ -134,7 +145,7 @@ def build_profiles(
             if len(found) > 1:
                 raise _Conflict("ambiguous_ticker", ",".join(sorted(found)))
             evidence, n, s = _confirm(
-                e, ncen_rows, series_rows, company_ciks, forms_by_cik, figi_types
+                e, ncen_rows, series_rows, company_ciks, forms_by_cik, figi_types, set(uit_ciks)
             )
         except _Conflict as c:
             conflicts.append({"ticker": e.ticker, "reason": c.reason, "detail": c.detail or None})
@@ -160,7 +171,8 @@ def build_profiles(
                 status="active",
                 closed_date=None,
                 evidence=";".join([*evidence, f"openfigi:{ETP}"]),
-                valid_date=inception or load_time.date(),
+                # stable across runs: a later run corrects by known_at, never a new key
+                valid_date=e.added,
                 source_code=CATALOG_SOURCE,
                 **stamp,
             )
@@ -188,7 +200,7 @@ def build_profiles(
                     id_value=value,
                     valid_to=None,
                     link_reason=None,
-                    valid_date=load_time.date(),
+                    valid_date=e.added,
                     source_code=SEC_SOURCE,
                     **stamp,
                 )  # fmt: skip

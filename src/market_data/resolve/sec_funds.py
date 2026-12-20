@@ -43,6 +43,7 @@ __all__ = [
     "form_types",
     "parse_company_tickers",
     "parse_ncen",
+    "parse_ncen_uit_ciks",
     "parse_series_classes",
     "user_agent_from_env",
 ]
@@ -188,27 +189,52 @@ def _tsv(z: zipfile.ZipFile, table: str) -> list[dict[str, str]]:
     if not names:
         raise ValueError(f"N-CEN data set has no {table} file")
     text = z.read(names[0]).decode("utf-8-sig")
-    return list(csv.DictReader(io.StringIO(text), delimiter="\t"))
+    # plain tab-separated, no quoting (a field may start with a quote character)
+    return list(csv.DictReader(io.StringIO(text), delimiter="\t", quoting=csv.QUOTE_NONE))
+
+
+_FUND_FLAGS = ("IS_ETF", "IS_INDEX", "IS_MULTI_INVERSE_INDEX", "IS_RELYON_RULE_18F_4C2")
+
+
+def _zip(data: bytes) -> zipfile.ZipFile:
+    try:
+        return zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile:
+        raise ValueError("N-CEN data set is not a ZIP file") from None
+
+
+def _submissions(z: zipfile.ZipFile) -> dict[str, dict[str, Any]]:
+    out = {}
+    for r in _tsv(z, "SUBMISSION"):
+        acc = (r.get("ACCESSION_NUMBER") or "").strip()
+        out[acc] = {
+            "cik": (r.get("CIK") or "").strip(),
+            "filing_date": _date(r.get("FILING_DATE") or ""),
+            "period": _date(r.get("REPORT_ENDING_PERIOD") or ""),
+        }
+    return out
 
 
 def parse_ncen(data: bytes) -> pa.Table:
-    """One row per series id (``NCEN_SCHEMA``), from its latest filing (by filing date, then
-    accession). Flags are ``Y``/``N`` → bool, anything else → null."""
-    try:
-        z = zipfile.ZipFile(io.BytesIO(data))
-    except zipfile.BadZipFile:
-        raise ValueError("N-CEN data set is not a ZIP file") from None
-    with z:
+    """One row per series id (``NCEN_SCHEMA``), from its latest report period, then latest
+    filing, then accession. Flags are ``Y``/``N`` → bool, anything else → null; a missing flag
+    column raises ``ValueError``."""
+    with _zip(data) as z:
         funds = _tsv(z, "FUND_REPORTED_INFO")
-        filed = {
-            r["ACCESSION_NUMBER"]: _date(r.get("FILING_DATE", "")) for r in _tsv(z, "SUBMISSION")
-        }
+        subs = _submissions(z)
+    if funds:
+        missing = [c for c in ("ACCESSION_NUMBER", "SERIES_ID", "LEI", *_FUND_FLAGS)
+                   if c not in funds[0]]  # fmt: skip
+        if missing:
+            raise ValueError(f"N-CEN FUND_REPORTED_INFO lacks column(s) {missing}")
     best: dict[str, dict[str, Any]] = {}
+    ranks: dict[str, tuple] = {}
     for r in funds:
         series = (r.get("SERIES_ID") or "").strip()
         if not series:
             continue
         acc = r["ACCESSION_NUMBER"].strip()
+        sub = subs.get(acc, {})
         row = {
             "series_id": series,
             "fund_name": (r.get("FUND_NAME") or "").strip() or None,
@@ -218,13 +244,27 @@ def parse_ncen(data: bytes) -> pa.Table:
             "is_multi_inverse_index": _yes(r.get("IS_MULTI_INVERSE_INDEX")),
             "relies_18f4_leverage": _yes(r.get("IS_RELYON_RULE_18F_4C2")),
             "accession": acc,
-            "filing_date": filed.get(acc),
+            "filing_date": sub.get("filing_date"),
         }
-        key = (row["filing_date"] or date.min, acc)
-        current = best.get(series)
-        if current is None or key > (current["filing_date"] or date.min, current["accession"]):
-            best[series] = row
+        # the latest report period, then the latest filing (an amendment of an older period
+        # never beats a newer period's report), then the accession
+        rank = (sub.get("period") or date.min, row["filing_date"] or date.min, acc)
+        if series not in best or rank > ranks[series]:
+            best[series], ranks[series] = row, rank
     return pa.Table.from_pylist(sorted(best.values(), key=lambda x: x["series_id"]), NCEN_SCHEMA)
+
+
+def parse_ncen_uit_ciks(data: bytes) -> set[str]:
+    """CIKs (10 digits) of the filers whose N-CEN in this data set has a UIT section: positive
+    evidence that a registrant is a unit investment trust."""
+    with _zip(data) as z:
+        subs = _submissions(z)
+        try:
+            uits = _tsv(z, "UIT")
+        except ValueError:
+            return set()
+    accs = {(r.get("ACCESSION_NUMBER") or "").strip() for r in uits}
+    return {subs[a]["cik"].zfill(10) for a in accs if a in subs and subs[a]["cik"]}
 
 
 def _norm(header: str) -> str:
@@ -233,7 +273,11 @@ def _norm(header: str) -> str:
 
 def parse_series_classes(data: bytes) -> pa.Table:
     """Rows with a ticker only (``SERIES_CLASS_SCHEMA``); CIK zero-padded to 10 digits."""
-    reader = csv.DictReader(io.StringIO(data.decode("utf-8-sig")))
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = data.decode("cp1252")  # SEC CSVs are mostly UTF-8, some carry Windows-1252
+    reader = csv.DictReader(io.StringIO(text))
     cols = {_norm(h): h for h in reader.fieldnames or ()}
     need = {"cik": ("ciknumber", "cik"), "series_id": ("seriesid",), "class_id": ("classid",),
             "ticker": ("classticker", "ticker")}  # fmt: skip

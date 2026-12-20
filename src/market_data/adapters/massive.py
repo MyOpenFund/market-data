@@ -479,10 +479,11 @@ class MassiveAdapter:
         kw.setdefault("volume_rounding", volume_rounding_from_env(env))
         return cls(Secret(raw.strip()) if raw.strip() else None, **kw)
 
-    def volume_basis(self, valid_date: date) -> str:
+    def volume_basis(self, valid_date: date) -> str | None:
         """What a bar's volume covers: Massive's 23-hour trade day from ``extended_volume_from``
-        (2026-12-07 by default, when Massive moved to 23/5 trading), the regular session before."""
-        return "extended_23h" if valid_date >= self.extended_volume_from else "regular_session"
+        (2026-12-07 by default, when Massive moved to 23/5 trading); unknown (None) before: the
+        earlier daily bars may include pre- and post-market trades, not verified."""
+        return "extended_23h" if valid_date >= self.extended_volume_from else None
 
     def __repr__(self) -> str:
         key = "Secret(***)" if self._key else "None"
