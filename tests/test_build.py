@@ -682,3 +682,25 @@ def test_calendar_out_of_range_is_a_value_error(arc):
     put(arc, [action("AAA", "1600-01-04", amount=0.5)], utc(2026, 2, 1, 1), kind="actions")
     with pytest.raises(ValueError, match="calendar"):
         build_actions(arc, FakeAdapter(), ["AAA"])
+
+
+# --- volume basis (chantier 6, decision 2026-12-20 S10) ------------------------------------------
+
+
+class _BasisAdapter(FakeAdapter):
+    def volume_basis(self, valid_date):
+        return "extended_23h" if valid_date >= date(2026, 12, 7) else "regular_session"
+
+
+def test_volume_basis_from_the_adapter(arc):
+    put(arc, [bar("AAA", "2026-12-04", 10.0), bar("AAA", "2026-12-07", 11.0)], utc(2026, 12, 8, 6))
+    res = build_prices(arc, _BasisAdapter(), ["AAA"])
+    got = {r["valid_date"]: r["volume_basis"] for r in rows_of(res.table)}
+    assert got == {date(2026, 12, 4): "regular_session", date(2026, 12, 7): "extended_23h"}
+    assert conform(PRICES, res.table, now=utc(2026, 12, 9)).num_rows == 2
+
+
+def test_volume_basis_null_without_the_method(arc):
+    put(arc, [bar("AAA", "2026-12-07", 11.0)], utc(2026, 12, 8, 6))
+    res = build_prices(arc, FakeAdapter(), ["AAA"])
+    assert res.table["volume_basis"].to_pylist() == [None]

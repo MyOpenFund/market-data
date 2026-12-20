@@ -132,6 +132,7 @@ from open_data_store.contracts.standard.market import (
     PER_SHARE_BASES,
     PRICES,
     VENDOR_TOTAL_RETURN,
+    VOLUME_BASES,
 )
 from open_data_store.market.asof import latest, sessions
 from open_data_store.sources import ContractError, SourceInfo, discover_sources, parse_flag
@@ -206,6 +207,7 @@ _MANIFEST_OPTIONAL = (
     "fields",
     "notes",
     "per_share_basis_default",
+    "volume_basis",
     "terms_url",
     "attribution",
     *_FLAGS,
@@ -357,6 +359,8 @@ class Manifest:
     per_share_basis_default: str | None = None
     # the declaration the export makes of its own source (origin "file")
     declaration: SourceInfo | None = None
+    # what the export's volumes cover (VOLUME_BASES); None: unknown
+    volume_basis: str | None = None
 
     @property
     def export_date(self) -> date:
@@ -884,6 +888,9 @@ def _read_manifest(
     basis = values.get("per_share_basis_default")
     if basis is not None and basis.casefold() not in PER_SHARE_BASES:
         problems.append(f"{path.name}: per_share_basis_default must be one of {PER_SHARE_BASES}")
+    volume_basis = values.get("volume_basis")
+    if volume_basis is not None and volume_basis.casefold() not in VOLUME_BASES:
+        problems.append(f"{path.name}: volume_basis must be one of {VOLUME_BASES}")
     declaration = None
     code = values.get("source_code")
     if code is not None:
@@ -926,6 +933,7 @@ def _read_manifest(
             notes=values.get("notes"),
             per_share_basis_default=None if basis is None else basis.casefold(),
             declaration=declaration,
+            volume_basis=None if volume_basis is None else volume_basis.casefold(),
         ),
         [],
     )
@@ -1356,6 +1364,9 @@ class FileHistory:
         cols["known_at_kind"] = _const("published", n, _S)
         cols["source_code"] = _const(self.source_code, n, _S)
         cols["source_doc_id"] = pa.nulls(n, _S)
+        if "volume_basis" in contract.schema.names:
+            basis = self.manifest.volume_basis
+            cols["volume_basis"] = pa.nulls(n, _S) if basis is None else _const(basis, n, _S)
         return pa.table(cols, schema=contract.schema)
 
     def _cached(self, name: str, build: Callable[[], pa.Table]) -> pa.Table:

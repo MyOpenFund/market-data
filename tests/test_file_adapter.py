@@ -1331,3 +1331,27 @@ def test_tokens_depend_on_the_declared_code(tmp_path):
         set_manifest(path, source_code=code)
         out[code] = history(path).prices()["source_symbol"].to_pylist()
     assert out["a"] != out["b"]
+
+
+# --- volume basis (chantier 6, decision 2026-12-20 S10) ------------------------------------------
+
+
+@pytest.mark.parametrize(("given", "want"), [(None, None), ("regular_session", "regular_session"),
+                                             ("EXTENDED_23H", "extended_23h")])  # fmt: skip
+def test_manifest_volume_basis_fills_prices(tmp_path, given, want):
+    path = csv_export(tmp_path)
+    manifest = json.loads((path / "manifest.json").read_text())
+    if given is not None:
+        manifest["volume_basis"] = given
+    rewrite(path, "manifest.json", json.dumps(manifest))
+    prices = history(path).prices()
+    assert prices.num_rows > 0
+    assert set(prices["volume_basis"].to_pylist()) == {want}
+
+
+def test_manifest_volume_basis_refuses_other_values(tmp_path):
+    path = csv_export(tmp_path)
+    manifest = json.loads((path / "manifest.json").read_text())
+    manifest["volume_basis"] = "24h"
+    rewrite(path, "manifest.json", json.dumps(manifest))
+    assert "volume_basis" in problems_of(history(path))

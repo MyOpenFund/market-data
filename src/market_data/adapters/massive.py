@@ -233,6 +233,8 @@ DEFAULT_TIMEOUT_S = 30.0
 DEFAULT_MAX_PAGES = 1000  # pages of one list before giving up (a runaway next_url)
 DEFAULT_MAX_HISTORY_DAYS = 730  # the free plan's 2-year window
 AGGS_LIMIT = 50000  # documented maximum of the aggregates endpoint
+# Massive counts a 23-hour trade day (21:00 ET the evening before to 20:00 ET) from this session.
+MASSIVE_EXTENDED_VOLUME_FROM = date(2026, 12, 7)
 LIST_LIMIT = 5000  # documented maximum of /stocks/v1/dividends and /stocks/v1/splits
 TICKERS_LIMIT = 1000  # documented maximum of /v3/reference/tickers
 # Our key (not Massive's) in a symbols payload: the request parameters naming the list fetched.
@@ -435,6 +437,7 @@ class MassiveAdapter:
         max_wait_s: float = DEFAULT_MAX_WAIT_S,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         volume_rounding: str = DEFAULT_VOLUME_ROUNDING,
+        extended_volume_from: date = MASSIVE_EXTENDED_VOLUME_FROM,
     ) -> None:
         raw = api_key.reveal() if isinstance(api_key, Secret) else (api_key or "")
         self._key = Secret(raw.strip()) if raw.strip() else None
@@ -447,6 +450,7 @@ class MassiveAdapter:
         if max_history_days is not None and max_history_days <= 0:
             raise ValueError(f"max_history_days must be > 0 or None, got {max_history_days}")
         self.volume_rounding = check_volume_rounding(volume_rounding)
+        self.extended_volume_from = extended_volume_from
         self.info = _info()
         self.rpm = rpm
         self.include_otc = include_otc
@@ -474,6 +478,11 @@ class MassiveAdapter:
         raw = env.get(API_KEY_ENV, "")
         kw.setdefault("volume_rounding", volume_rounding_from_env(env))
         return cls(Secret(raw.strip()) if raw.strip() else None, **kw)
+
+    def volume_basis(self, valid_date: date) -> str:
+        """What a bar's volume covers: Massive's 23-hour trade day from ``extended_volume_from``
+        (2026-12-07 by default, when Massive moved to 23/5 trading), the regular session before."""
+        return "extended_23h" if valid_date >= self.extended_volume_from else "regular_session"
 
     def __repr__(self) -> str:
         key = "Secret(***)" if self._key else "None"
