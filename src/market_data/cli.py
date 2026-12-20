@@ -176,7 +176,10 @@ def _store_latest(contract: Contract) -> pa.Table:
         if not published:
             return contract.schema.empty_table()
         table = store.read_asof(name, datetime.now(UTC))
-    return table.select(contract.schema.names).cast(contract.schema)
+    from market_data.daily._steps import conform_to_contract
+
+    table = table.drop_columns([c for c in ("entity_id", "batch_id") if c in table.column_names])
+    return conform_to_contract(table, contract)
 
 
 def _store_identifiers() -> pa.Table:
@@ -508,6 +511,7 @@ def _report(args: argparse.Namespace, run_id: str, started: datetime) -> pipelin
 
 
 _QUARTER = re.compile(r"\d{4}q[1-4]")
+NCEN_QUARTERS = 5  # N-CEN is annual per fund: five quarterly data sets cover every fund's latest
 
 
 def _profile_inputs(entries, args: argparse.Namespace) -> pipeline.ProfileInputs:
@@ -529,7 +533,11 @@ def _profile_inputs(entries, args: argparse.Namespace) -> pipeline.ProfileInputs
 
     try:
         return pipeline.gather_profile_inputs(
-            entries, sec, figi_types, ncen_quarter=args.ncen_quarter, series_year=args.series_year
+            entries,
+            sec,
+            figi_types,
+            ncen_quarters=args.ncen_quarters,
+            series_year=args.series_year,
         )
     finally:
         sec.close()
@@ -553,13 +561,15 @@ def _catalog_first_sessions(identifiers: pa.Table) -> dict:
         prices = store.read_asof(
             PRICES.table_name, datetime.now(UTC), filters={"source_symbol": symbols}
         )
-    prices = prices.select(PRICES.schema.names).cast(PRICES.schema)
-    return pipeline.catalog_first_sessions(prices, identifiers)
+    from market_data.daily._steps import conform_to_contract
+
+    prices = prices.drop_columns([c for c in ("entity_id", "batch_id") if c in prices.column_names])
+    return pipeline.catalog_first_sessions(conform_to_contract(prices, PRICES), identifiers)
 
 
 def _profiles(args: argparse.Namespace, run_id: str, started: datetime) -> pipeline.StepResult:
-    if not _QUARTER.fullmatch(args.ncen_quarter):
-        raise UsageError("--ncen-quarter must look like 2026q2")
+    if not args.ncen_quarters or not all(_QUARTER.fullmatch(q) for q in args.ncen_quarters):
+        raise UsageError("--ncen-quarters must look like 2026q2 (one or more)")
     if not 2000 <= args.series_year <= 2100:
         raise UsageError("--series-year must be a four-digit year")
     entries = load_catalog(args.catalog)
@@ -683,10 +693,17 @@ def _run(step: str, args: argparse.Namespace) -> int:
     return _exit_code(result, args.allow_degraded)
 
 
-def _latest_quarter(today: date | None = None) -> str:
+def _latest_quarters(today: date | None, n: int) -> list[str]:
+    """The ``n`` full quarters before ``today``'s quarter, newest first."""
     d = today or datetime.now(UTC).date()
-    q = (d.month - 1) // 3  # the quarter before the current one
-    return f"{d.year}q{q}" if q else f"{d.year - 1}q4"
+    year, q = d.year, (d.month - 1) // 3  # the quarter before the current one
+    out = []
+    for _ in range(n):
+        if q == 0:
+            year, q = year - 1, 4
+        out.append(f"{year}q{q}")
+        q -= 1
+    return out
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -783,10 +800,12 @@ def _parser() -> argparse.ArgumentParser:
         "--catalog", default=CATALOG_CODE, help=f"catalogue code (default {CATALOG_CODE})"
     )
     p.add_argument(
-        "--ncen-quarter",
-        default=_latest_quarter(),
+        "--ncen-quarters",
+        nargs="+",
+        default=_latest_quarters(None, NCEN_QUARTERS),
         metavar="YYYYqN",
-        help="N-CEN data set quarter (default: the last full quarter)",
+        help=f"N-CEN data set quarters (default: the last {NCEN_QUARTERS} full quarters; "
+        "N-CEN is annual per fund)",
     )
     p.add_argument(
         "--series-year",

@@ -181,7 +181,7 @@ def build_profiles(
             dict(
                 catalog_code=catalog_code,
                 instrument_id=inst,
-                valid_to=None,
+                valid_to=e.removed,
                 valid_date=e.added,
                 source_code=CATALOG_SOURCE,
                 **stamp,

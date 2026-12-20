@@ -26,7 +26,7 @@ import json
 import os
 import time
 import zipfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -42,6 +42,7 @@ __all__ = [
     "SecClient",
     "form_types",
     "parse_company_tickers",
+    "merge_ncen",
     "parse_ncen",
     "parse_ncen_uit_ciks",
     "parse_series_classes",
@@ -70,6 +71,7 @@ NCEN_SCHEMA = pa.schema(
         ("relies_18f4_leverage", pa.bool_()),
         ("accession", pa.string()),
         ("filing_date", pa.date32()),
+        ("report_period", pa.date32()),
     ]
 )
 SERIES_CLASS_SCHEMA = pa.schema(
@@ -245,12 +247,30 @@ def parse_ncen(data: bytes) -> pa.Table:
             "relies_18f4_leverage": _yes(r.get("IS_RELYON_RULE_18F_4C2")),
             "accession": acc,
             "filing_date": sub.get("filing_date"),
+            "report_period": sub.get("period"),
         }
         # the latest report period, then the latest filing (an amendment of an older period
         # never beats a newer period's report), then the accession
         rank = (sub.get("period") or date.min, row["filing_date"] or date.min, acc)
         if series not in best or rank > ranks[series]:
             best[series], ranks[series] = row, rank
+    return pa.Table.from_pylist(sorted(best.values(), key=lambda x: x["series_id"]), NCEN_SCHEMA)
+
+
+def merge_ncen(tables: Sequence[pa.Table]) -> pa.Table:
+    """Several quarterly ``parse_ncen`` tables → one row per series, the latest report period,
+    then the latest filing, then the accession (the same rank as within one data set)."""
+    best: dict[str, dict[str, Any]] = {}
+    for table in tables:
+        for r in table.to_pylist():
+            rank = (r["report_period"] or date.min, r["filing_date"] or date.min, r["accession"])
+            cur = best.get(r["series_id"])
+            if cur is None or rank > (
+                cur["report_period"] or date.min,
+                cur["filing_date"] or date.min,
+                cur["accession"],
+            ):
+                best[r["series_id"]] = r
     return pa.Table.from_pylist(sorted(best.values(), key=lambda x: x["series_id"]), NCEN_SCHEMA)
 
 

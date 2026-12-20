@@ -1,11 +1,13 @@
 """The public ETF benchmark catalogue (package data ``data/etf_catalog/<code>.csv``).
 
 ``mof_etf_v1``: 120 US-listed ETFs chosen on 2026-12-20 as benchmarks (US-listed, major issuer,
-inception before 2017 except XLC, no leveraged, inverse or volatility product, no ETN; per
-exposure the leader plus one or two equivalents). The file holds public facts only: tickers,
-composite FIGIs (OpenFIGI) and classes. ``benchmark_name`` is the index the ETF tracks **today**
-(blank when not verified); past index changes are not recorded. The catalogue is an ex-post
-choice: its universe starts each ETF at its first price (open-data-store ``catalog_intervals``).
+inception before 2017 except XLC, no leveraged, inverse or volatility product, no ETN; per exposure
+the leader plus one or two equivalents). An ETF leaves the catalogue by a ``removed`` date on its
+row, never by deleting the row (the published membership must end). The file holds public facts
+only: tickers, composite FIGIs (OpenFIGI) and classes. ``benchmark_name`` is the index the ETF
+tracks **today** (blank when not verified); past index changes are not recorded. The catalogue is an
+ex-post choice: its universe starts each ETF at its first price (open-data-store
+``catalog_intervals``).
 """
 
 from __future__ import annotations
@@ -34,6 +36,7 @@ _COLUMNS = (
     "benchmark_name",
     "futures_based",
     "added",
+    "removed",
 )
 _BOOL = {"true": True, "false": False}
 
@@ -50,6 +53,7 @@ class CatalogEntry:
     benchmark_name: str | None
     futures_based: bool
     added: date
+    removed: date | None = None  # removed from the catalogue (the row stays: never deleted)
 
 
 def _entry(row: dict[str, str], line: int) -> CatalogEntry:
@@ -65,6 +69,7 @@ def _entry(row: dict[str, str], line: int) -> CatalogEntry:
             benchmark_name=row["benchmark_name"].strip() or None,
             futures_based=_BOOL[row["futures_based"].strip().casefold()],
             added=date.fromisoformat(row["added"].strip()),
+            removed=date.fromisoformat(row["removed"].strip()) if row["removed"].strip() else None,
         )
     except (KeyError, ValueError) as exc:
         raise ValueError(f"catalogue line {line}: {exc!r}") from None

@@ -44,7 +44,7 @@ CELL_CLASSES = (
 EXPLAINED = ("ok", "explained_provider", "explained_exception", "session_not_published")
 UNCLASSIFIED = "unclassified"  # reason for a cell with a null class (never produced here)
 ISSUES = ("jump_without_action", "junction_gap", "volume_basis_junction")
-GUARDS = ("composition_stale", "no_members", "catalog_empty")
+GUARDS = ("composition_stale", "no_members", "catalog_empty", "catalog_incomplete")
 UNRESOLVED = "members_unresolved"  # reason: a member symbol that maps to no instrument
 
 CELLS_SCHEMA = pa.schema(
@@ -333,9 +333,12 @@ def quality_issues(
     ex = actions.select(["instrument_id", "ex_date"]).rename_columns(["instrument_id", "session"])
     jumps = jumps.join(ex, keys=["instrument_id", "session"], join_type="left anti")
 
-    pairs_list = (
-        [junction_sources] if isinstance(junction_sources[0], str) else list(junction_sources)
-    )
+    if not junction_sources:
+        pairs_list = []
+    elif isinstance(junction_sources[0], str):
+        pairs_list = [junction_sources]
+    else:
+        pairs_list = list(junction_sources)
     junctions = pa.concat_tables(
         [_junctions(p, actions, junction_max_gap, tuple(pair)) for pair in pairs_list]
     ) if pairs_list else pa.table({"instrument_id": pa.array([], pa.string()),
@@ -384,17 +387,32 @@ def _volume_junctions(
     )  # fmt: skip
 
 
-def catalog_guard(members: pa.Table, catalogs: Sequence[str], days: Sequence[date]) -> list[str]:
-    """``["catalog_empty"]`` when a checked catalogue has no member on a checked session (rows of
-    ``members`` with ``index_code`` = the catalogue code), else ``[]``."""
-    rows = members.select(["index_code", "valid_from", "valid_to"]).to_pylist()
+def catalog_guard(
+    members: pa.Table,
+    catalogs: Sequence[str],
+    days: Sequence[date],
+    *,
+    expected: Mapping[str, int] | None = None,
+) -> list[str]:
+    """``catalog_empty`` when a checked catalogue has no member on a checked session (rows of
+    ``members`` with ``index_code`` = the catalogue code); ``catalog_incomplete`` when it has
+    fewer distinct members than ``expected[code]`` (the entries of the catalogue file not
+    removed: an entry never published, or published without prices, is never silently skipped)."""
+    rows = members.select(["instrument_id", "index_code", "valid_from", "valid_to"]).to_pylist()
+    fired: set[str] = set()
+    for code, want in (expected or {}).items():
+        if (
+            code in catalogs
+            and len({r["instrument_id"] for r in rows if r["index_code"] == code}) < want
+        ):
+            fired.add("catalog_incomplete")
     for code in catalogs:
         mine = [r for r in rows if r["index_code"] == code]
         for d in days:
             if not any(r["valid_from"] <= d and (r["valid_to"] is None or d < r["valid_to"])
                        for r in mine):  # fmt: skip
-                return ["catalog_empty"]
-    return []
+                fired.add("catalog_empty")
+    return sorted(fired)
 
 
 def _junctions(

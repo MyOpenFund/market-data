@@ -67,7 +67,7 @@ def test_gather_profile_inputs(monkeypatch):
     )
     sec = _FakeSec()
     got = pipeline.gather_profile_inputs(
-        [GLD], sec, lambda entries: {GLD_FIGI: "ETP"}, ncen_quarter="2026q2", series_year=2026
+        [GLD], sec, lambda entries: {GLD_FIGI: "ETP"}, ncen_quarters=["2026q2"], series_year=2026
     )
     assert got.company_ciks == {"GLD": "0001222333"}
     assert got.forms_by_cik == {"0001222333": {"10-K"}}
@@ -156,7 +156,7 @@ def test_cli_profiles_conflict_exit_1(tmp_path, monkeypatch):
     assert cli.main(["profiles", "--identifiers", str(ids)]) == EXIT_OK
 
 
-@pytest.mark.parametrize("arg", [["--ncen-quarter", "2026-2"], ["--series-year", "26"]])
+@pytest.mark.parametrize("arg", [["--ncen-quarters", "2026-2"], ["--series-year", "26"]])
 def test_cli_profiles_rejects_bad_period(tmp_path, monkeypatch, arg):
     monkeypatch.setenv("MOF_MARKET_REPORTS", str(tmp_path / "reports"))
     assert cli.main(["profiles", *arg]) == EXIT_ERROR

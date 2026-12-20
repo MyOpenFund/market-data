@@ -129,6 +129,23 @@ def _read(store: Store, contract: Contract, as_of: datetime, filters: dict | Non
         return contract.schema.empty_table()
     table = store.read_asof(contract.table_name, as_of, filters=filters)
     table = table.drop_columns([c for c in _PUBLISHER_COLUMNS if c in table.column_names])
+    return conform_to_contract(table, contract)
+
+
+def conform_to_contract(table: pa.Table, contract: Contract) -> pa.Table:
+    """``table`` in ``contract``'s schema: a store published under an earlier MINOR lacks the
+    nullable columns appended since (``prices.volume_basis``), which read as nulls; a missing
+    required column is a ``ValueError`` naming it."""
+    for col in contract.columns:
+        if col.name not in table.column_names:
+            if not col.nullable:
+                raise ValueError(
+                    f"{contract.table_name}: required column {col.name!r} is missing from the "
+                    "published table"
+                )
+            table = table.append_column(
+                pa.field(col.name, col.type, nullable=True), pa.nulls(table.num_rows, col.type)
+            )
     return table.select(contract.schema.names).cast(contract.schema)
 
 
@@ -295,6 +312,13 @@ def members(
         ]
     if "catalog" in config.verdict_universe:
         anchors = _inception_anchors(inputs.profiles)
+        if inputs.prices.num_rows:
+            # a member whose profile has no inception yet starts at its first price in the window
+            codes = tuple(sorted(set(inputs.prices["source_code"].to_pylist())))
+            window = resolve_prices(
+                inputs.prices, inputs.identifiers, as_of=as_of, precedence=codes
+            )
+            anchors = pa.concat_tables([anchors, window])
         parts += [
             catalog_intervals(
                 inputs.catalog_members,
@@ -332,6 +356,19 @@ def _inception_anchors(profiles: pa.Table) -> pa.Table:
     )
 
 
+def catalog_sizes(config: DailyConfig) -> dict[str, int]:
+    """Catalogue code → entries not removed, for the catalogues packaged with market-data."""
+    from market_data.etf_catalog import load_catalog
+
+    out = {}
+    for code in config.verdict_catalogs:
+        try:
+            out[code] = sum(1 for e in load_catalog(code) if e.removed is None)
+        except FileNotFoundError:
+            continue
+    return out
+
+
 def catalog_exits(
     identifiers: pa.Table, delistings: Mapping[str, date], daily_code: str
 ) -> dict[str, date]:
@@ -348,6 +385,15 @@ def catalog_exits(
         ticker = r["id_value"].split(":", 1)[1]
         day = delistings.get(ticker)
         if day is None or r["valid_date"] > day or (r["valid_to"] and day >= r["valid_to"]):
+            continue
+        # a rename, not an exit: another daily-source window of the instrument runs past the day
+        alive = any(
+            o["instrument_id"] == r["instrument_id"]
+            and o["id_value"] != r["id_value"]
+            and (o["valid_to"] is None or o["valid_to"] > day + timedelta(days=1))
+            for o in rows
+        )
+        if alive:
             continue
         end = day + timedelta(days=1)
         out[r["instrument_id"]] = min(end, out.get(r["instrument_id"], end))
@@ -613,7 +659,9 @@ def evaluate(
     )
     fired: list[str] = []
     if "catalog" in config.verdict_universe:
-        fired += catalog_guard(member_table, config.verdict_catalogs, days)
+        fired += catalog_guard(
+            member_table, config.verdict_catalogs, days, expected=catalog_sizes(config)
+        )
     if "indices" in config.verdict_universe:
         starts = first_snapshots(inputs.snapshots, config.verdict_indices, ctx.snapshot_precedence)
         fired += guards(

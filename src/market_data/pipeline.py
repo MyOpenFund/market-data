@@ -168,6 +168,7 @@ from market_data.resolve import mapping as _mapping
 from market_data.resolve.openfigi import figi_results, us_ticker_job
 from market_data.resolve.sec_funds import (
     form_types,
+    merge_ncen,
     parse_company_tickers,
     parse_ncen,
     parse_ncen_uit_ciks,
@@ -1519,15 +1520,18 @@ def gather_profile_inputs(
     sec: Any,
     figi_types_of: Callable[[Sequence[CatalogEntry]], Mapping[str, str]],
     *,
-    ncen_quarter: str,
+    ncen_quarters: Sequence[str],
     series_year: int,
 ) -> ProfileInputs:
     """SEC N-CEN data set, series/class file and company tickers, the EDGAR forms of the entries
     that are not open-end funds (trusts, pools, UITs), and OpenFIGI security types (composite
     FIGI → ``securityType``). Every SEC response is archived by ``sec`` before it is parsed."""
-    ncen_zip = sec.fetch_ncen(ncen_quarter)
-    ncen = parse_ncen(ncen_zip)
-    uit_ciks = frozenset(parse_ncen_uit_ciks(ncen_zip))
+    tables, uit_ciks = [], set()
+    for quarter in ncen_quarters:  # N-CEN is annual per fund: merge several quarterly sets
+        ncen_zip = sec.fetch_ncen(quarter)
+        tables.append(parse_ncen(ncen_zip))
+        uit_ciks |= parse_ncen_uit_ciks(ncen_zip)
+    ncen = merge_ncen(tables)
     series = parse_series_classes(sec.fetch_series_classes(series_year))
     ciks = parse_company_tickers(sec.fetch_company_tickers())
     forms: dict[str, set[str]] = {}
@@ -1535,7 +1539,9 @@ def gather_profile_inputs(
         cik = ciks.get(e.ticker)
         if e.legal_form != "open_end_fund" and cik and cik not in forms:
             forms[cik] = form_types(sec.fetch_submissions(cik))
-    return ProfileInputs(ncen, series, ciks, forms, dict(figi_types_of(entries)), uit_ciks)
+    return ProfileInputs(
+        ncen, series, ciks, forms, dict(figi_types_of(entries)), frozenset(uit_ciks)
+    )
 
 
 def catalog_first_sessions(prices: pa.Table, identifiers: pa.Table) -> dict[str, date]:
