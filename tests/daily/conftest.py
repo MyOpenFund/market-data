@@ -341,7 +341,11 @@ class DailyWorld:
     ntfy: FakeNtfy
 
     def config(self, **overrides) -> DailyConfig:
-        base = DailyConfig.from_env({"MOF_DAILY_VERDICT_INDICES": INDEX})
+        # the world's store holds no ETF catalogue: judge index members only (the catalogue's
+        # own tests live in test_catalog_verdict.py)
+        base = DailyConfig.from_env(
+            {"MOF_DAILY_VERDICT_INDICES": INDEX, "MOF_DAILY_VERDICT_UNIVERSE": "indices"}
+        )
         return dataclasses.replace(base, ntfy_url=NTFY_URL, **overrides)
 
     def deps(self, **overrides):
@@ -463,6 +467,7 @@ def daily_world(tmp_path, monkeypatch) -> DailyWorld:
         ("MOF_MARKET_TOKEN_SALT", SALT),
         ("MOF_MARKET_ADAPTERS", "massive,tiingo"),
         (STATE_DIR_ENV, "off"),
+        ("MOF_DAILY_VERDICT_UNIVERSE", "indices"),  # no catalogue in this store
     ):
         monkeypatch.setenv(name, str(value))
     for var in (
