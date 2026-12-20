@@ -20,7 +20,7 @@
   junction with the daily source is checked (was the first only).
 - `acceptance.compare_distributions`: two sources' distributions and splits per ex-date
   (0.5 % default tolerance).
-- Requires `myopenfund-open-data-store>=0.5.0,<0.6`.
+- Requires `myopenfund-open-data-store>=0.5.0,<0.6`; the image builds against 0.5.0 (`OPEN_DATA_STORE_VERSION`), so the NAS store stack moves to 0.5.0 with it.
 
 ## Earlier unreleased changes
 
