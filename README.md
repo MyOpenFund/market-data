@@ -123,8 +123,11 @@ member has a price that day the store's coverage counts the session `session_not
 never a delisting; fetch it again later (`report --index` without `--as-of` leaves out a
 session not closed yet).
 
-Load a history file (format below); `--previous-snapshots` restates snapshots already published,
-`--max-non-session-share` sets the tripwire for dates that are not exchange-local:
+Load a history file (format below). A published composition that the export corrects is restated
+at the load time, never backdated: the published snapshots are read from the store when it is
+configured (`OPEN_DATA_STORE_DATA_ROOT` and `OPEN_DATA_STORE_CATALOG` both set; a dry run reads
+them too), or from `--previous-snapshots PARQUET` when given. Publish a load before loading its
+correction. `--max-non-session-share` sets the tripwire for dates that are not exchange-local:
 
 ```
 market-data load-history --dir /private/exports/2026-11 --write

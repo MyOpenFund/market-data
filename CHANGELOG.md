@@ -24,6 +24,10 @@
 - **Fix: `map --write` is refused (exit 1) while an `instrument_identifiers` batch waits in the
   landing.** The second of two writing maps did not see the first's new ids and minted others for
   the same companies; once published, every later map was refused. Publish between the two.
+- **Fix: `load-history` reads the published index snapshots itself** when the store is configured:
+  a corrected past composition is dated at its load and the removed member leaves it (was: dated
+  back to the snapshot, the removed member kept, unless `--previous-snapshots` was given). An
+  identical reload lands no snapshot row.
 
 ## Earlier unreleased changes
 

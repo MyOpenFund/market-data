@@ -1037,6 +1037,80 @@ def test_restated_load_keeps_the_spans_of_the_full_snapshot_table(env, run):
     assert open_windows(env["cfg"]) == before
 
 
+JAN = date(2020, 1, 31)  # IDX1's first snapshot in the fixture export: AAA, BBB, DDD and EEE
+
+
+def snapshot_rows(capsys) -> int:
+    """The ``index_snapshots`` count of the last load's line."""
+    line = capsys.readouterr().out.strip().splitlines()[-1]
+    return int(dict(p.split("=", 1) for p in line.split() if "=" in p)["index_snapshots"])
+
+
+@pytest.mark.parametrize(
+    ("drop", "add"),
+    [(["DDD UQ Equity"], ["FFF UN Equity"]), (["DDD UQ Equity"], []), ([], ["FFF UN Equity"])],
+    ids=["swap", "drop", "add"],
+)
+def test_corrected_past_composition_is_dated_at_its_load(env, run, capsys, drop, add):
+    """A later export corrects a published composition: the past reads as it was published, the
+    present as corrected, whether or not the number of members changes."""
+    assert run(*HISTORY_ARGS, "--write") == EXIT_OK
+    assert publish_pending(env["cfg"]).exit_code == 0
+    corrected_from = datetime.now(UTC)
+    path = env["export"] / "index_snapshots.csv"
+    head, *lines = path.read_text().splitlines()
+    gone = {f"{JAN},IDX1,{m}," for m in drop}
+    assert gone <= set(lines)
+    lines = [x for x in lines if x not in gone] + [f"{JAN},IDX1,{m}," for m in add]
+    path.write_text("\n".join([head, *lines]) + "\n")
+    set_manifest(env, export_time="2020-04-05T18:00:00+00:00")
+    capsys.readouterr()
+    assert run(*HISTORY_ARGS) == EXIT_OK  # a dry run counts the rows a write lands
+    dry = snapshot_rows(capsys)
+    assert run(*HISTORY_ARGS, "--write") == EXIT_OK
+    assert snapshot_rows(capsys) == dry
+    done = publish_pending(env["cfg"])
+    assert done.exit_code == 0 and not done.quarantined
+
+    def members(as_of: datetime) -> list[dict]:
+        with Store.open(env["cfg"]) as store:
+            rows = store.read_asof("index_snapshots", as_of).to_pylist()
+        return [
+            r
+            for r in rows
+            if (r["valid_date"], r["index_code"]) == (JAN, "IDX1") and r["is_member"]
+        ]
+
+    then, now = members(corrected_from), members(datetime.now(UTC))
+    assert len(then) == 4 and {r["snapshot_size"] for r in then} == {4}
+    size = 4 - len(drop) + len(add)
+    assert len(now) == size and {r["snapshot_size"] for r in now} == {size}
+    symbols = [{r["source_symbol"] for r in rows} for rows in (then, now)]
+    assert len(symbols[0] - symbols[1]) == len(drop) and len(symbols[1] - symbols[0]) == len(add)
+
+
+def test_identical_reload_lands_no_snapshot(env, run, capsys):
+    assert run(*HISTORY_ARGS, "--write") == EXIT_OK
+    assert snapshot_rows(capsys) == 21
+    assert publish_pending(env["cfg"]).exit_code == 0
+    assert run(*HISTORY_ARGS, "--write") == EXIT_OK
+    assert snapshot_rows(capsys) == 0
+    assert pending(env["store"] / "landing", "index_snapshots_v1") == []
+
+
+def test_previous_snapshots_file_wins_over_the_store(env, run, capsys):
+    """``--previous-snapshots`` stays the operator's explicit choice: the store is not read."""
+    from open_data_store.contracts.standard.market import INDEX_SNAPSHOTS
+
+    assert run(*HISTORY_ARGS, "--write") == EXIT_OK
+    assert publish_pending(env["cfg"]).exit_code == 0
+    empty = env["root"] / "none.parquet"
+    pq.write_table(INDEX_SNAPSHOTS.schema.empty_table(), empty)
+    capsys.readouterr()
+    assert run(*HISTORY_ARGS, "--previous-snapshots", str(empty)) == EXIT_OK
+    assert snapshot_rows(capsys) == 21
+
+
 def test_history_delisting_is_corroborated_by_its_fetch_log(env, run):
     from open_data_store.market.coverage import delisting_exits
     from open_data_store.market.membership import membership_intervals

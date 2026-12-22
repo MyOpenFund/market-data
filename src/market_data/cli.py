@@ -12,7 +12,9 @@ adapters allowed). Published identifiers are read from the store (``OPEN_DATA_ST
 
 Commands:
 
-- ``load-history --dir PATH [--previous-snapshots PARQUET]``: a history-file export.
+- ``load-history --dir PATH [--previous-snapshots PARQUET]``: a history-file export. A snapshot
+  already published that the export changes is restated at the load time; the published ones are
+  read from the store when it is configured, unless ``--previous-snapshots`` gives them.
 - ``declare (--from-manifest DIR | --installed CODE [CODE ...])``: only a ``sources`` batch: a
   history manifest's declaration, or installed ones (``pipeline.declarations``), for rows
   already published (no reload). Without ``--write`` it lists what it would land.
@@ -87,6 +89,7 @@ from open_data_store.contracts.standard.market import (
     CATALOG_MEMBERS,
     INDEX_CALENDAR,
     INDEX_CHANGES,
+    INDEX_SNAPSHOTS,
     INSTRUMENT_IDENTIFIERS,
     INSTRUMENT_PROFILES,
     PRICES,
@@ -223,7 +226,12 @@ def _load_history(args: argparse.Namespace, run_id: str, started: datetime) -> p
     landing = reports = None
     if args.write:
         landing, reports = _write_needs(args)
-    previous = pq.read_table(args.previous_snapshots) if args.previous_snapshots else None
+    # a snapshot already published is restated at the load time, never backdated: the store's
+    # rows whenever it is configured (a dry run says what a write does), unless a file is given
+    if args.previous_snapshots:
+        previous = pq.read_table(args.previous_snapshots)
+    else:
+        previous = _store_latest(INDEX_SNAPSHOTS) if _store_configured() else None
     options = {}
     if args.max_non_session_share is not None:
         options["max_non_session_share"] = args.max_non_session_share
