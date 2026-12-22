@@ -40,6 +40,7 @@ from test_compositions_timeline import (
     real,
     same_history,
 )
+from test_compositions_timeline import rows as page_rows
 
 from market_data.compositions.pages import Change
 from market_data.compositions.rows import (
@@ -75,41 +76,69 @@ def opening(day: int) -> datetime:
 # --- dates of knowledge ---------------------------------------------------------------------------
 
 
+FIRST = "2026-11-03T03:30"  # of a history built weeks before
+BUILD = "2026-12-22T03:30"
+
+
 @pytest.mark.parametrize(
-    ("effective", "first_fetch", "first_seen", "at", "how"),
+    ("effective", "first_fetch", "first_seen", "last_run", "now", "at"),
     [
-        # history: on the first page read, whatever its date
-        ("2026-12-21", "2026-12-22T03:30", "2026-12-22T03:30", "2026-12-21T14:30", OPENING),
-        ("2016-06-20", "2026-12-22T03:30", "2026-12-22T03:30", "2016-06-20T13:30", OPENING),
-        # announced: read before the opening, or at its very instant
-        ("2026-12-21", "2026-11-03T03:30", "2026-12-15T03:30", "2026-12-21T14:30", OPENING),
-        ("2026-12-21", "2026-11-03T03:30", "2026-12-21T14:30", "2026-12-21T14:30", OPENING),
-        # late: Monday's change read on Thursday, or an hour after the opening
-        ("2026-12-14", "2026-11-03T03:30", "2026-12-17T03:30", "2026-12-17T03:30", FETCH),
-        ("2026-12-21", "2026-11-03T03:30", "2026-12-21T15:30", "2026-12-21T15:30", FETCH),
-        # late and older than the first page read, which did not have it: not history
-        ("2026-12-14", "2026-12-16T03:30", "2026-12-17T03:30", "2026-12-17T03:30", FETCH),
+        # history: on the first page read, whatever its date, in the run that builds it
+        ("2026-12-21", BUILD, BUILD, None, BUILD, "2026-12-21T14:30"),
+        ("2016-06-20", BUILD, BUILD, None, "2026-12-22T03:31", "2016-06-20T13:30"),
+        ("2016-06-20", BUILD, BUILD, "2026-12-21T03:30", BUILD, "2016-06-20T13:30"),  # was blocked
+        # not in the runs after it (a row left out of the first build, given back since)
+        ("2026-12-21", BUILD, BUILD, BUILD, "2026-12-23T03:30", None),
+        ("2026-12-21", BUILD, BUILD, "2026-12-22T03:31", "2026-12-23T03:30", None),
+        # on the first page, but still to come then, and the run before is not known
+        ("2026-12-21", "2026-12-15T03:30", "2026-12-15T03:30", None, BUILD, None),
+        # late and older than the first page read, which did not have it
+        ("2026-12-14", "2026-12-16T03:30", "2026-12-17T03:30", None, "2026-12-17T03:31", None),
+        # the first night after the opening: read before it, or at that instant
+        ("2026-12-21", FIRST, "2026-12-15T03:30", "2026-12-19T03:30", BUILD, "2026-12-21T14:30"),
+        ("2026-12-21", FIRST, "2026-12-21T14:30", "2026-12-21T03:30", BUILD, "2026-12-21T14:30"),
+        ("2026-12-21", FIRST, "2026-12-15T03:30", "2026-12-21T14:29", BUILD, "2026-12-21T14:30"),
+        # read an hour after the opening
+        ("2026-12-21", FIRST, "2026-12-21T15:30", "2026-12-21T03:30", BUILD, None),
+        # another run came since the opening, or it is not known
+        ("2026-12-21", FIRST, "2026-12-15T03:30", "2026-12-21T14:30", BUILD, None),
+        ("2026-12-21", FIRST, "2026-12-15T03:30", "2026-12-21T22:00", BUILD, None),
+        ("2026-12-21", FIRST, "2026-12-15T03:30", None, BUILD, None),
+        # Friday's change, a run blocked on Saturday, the next one on Sunday
+        ("2026-12-18", FIRST, "2026-12-15T03:30", "2026-12-19T03:30", "2026-12-20T03:30", None),
+        # a day has passed since the opening: a night had no run
+        ("2026-12-21", FIRST, "2026-12-15T03:30", "2026-12-21T03:30", "2026-12-22T14:30", None),
+        ("2026-12-21", FIRST, "2026-12-15T03:30", "2026-12-21T03:30", "2026-12-23T03:30", None),
+        # also on a weekend, although the next session has not opened
+        ("2026-12-18", FIRST, "2026-12-15T03:30", "2026-12-18T03:30", "2026-12-20T03:30", None),
         # no session that day: the next one
-        ("2026-12-25", "2026-11-03T03:30", "2026-12-15T03:30", "2026-12-28T14:30", OPENING),
-        ("2026-12-26", "2026-11-03T03:30", "2026-12-26T03:30", "2026-12-28T14:30", OPENING),
-        ("2015-01-01", "2026-12-22T03:30", "2026-12-22T03:30", "2015-01-02T14:30", OPENING),
-        ("2020-01-01", "2026-12-22T03:30", "2026-12-22T03:30", "2020-01-02T14:30", OPENING),
-        ("2026-12-31", "2026-12-22T03:30", "2026-12-22T03:30", "2026-12-31T14:30", OPENING),
+        (
+            "2026-12-25",
+            FIRST,
+            "2026-12-15T03:30",
+            "2026-12-28T03:30",
+            "2026-12-29T03:30",
+            "2026-12-28T14:30",
+        ),
+        ("2015-01-01", BUILD, BUILD, None, BUILD, "2015-01-02T14:30"),
+        ("2020-01-01", BUILD, BUILD, None, BUILD, "2020-01-02T14:30"),
     ],
 )
-def test_known_for(effective, first_fetch, first_seen, at, how):
+def test_known_for(effective, first_fetch, first_seen, last_run, now, at):
+    """``at``: the opening; None: the clock of the run."""
     got = known_for(
         date.fromisoformat(effective),
         first_fetch=utc(first_fetch),
         first_seen=utc(first_seen),
-        now=utc("2027-01-04T03:30"),
+        last_run=last_run and utc(last_run),
+        now=utc(now),
     )
-    assert got == Known(utc(at), *how)
+    assert got == (Known(utc(at), *OPENING) if at else Known(utc(now), *FETCH))
     assert got.at.utcoffset() == timedelta(0)
 
 
 def test_known_for_never_answers_in_the_future():
-    seen = {"first_fetch": utc("2026-11-03T03:30"), "first_seen": utc("2026-12-15T03:30")}
+    seen = {"first_fetch": utc(FIRST), "first_seen": utc("2026-12-15T03:30")}
     day = date(2026, 12, 21)
     with pytest.raises(ValueError, match="2026-12-21"):
         known_for(day, **seen, now=utc("2026-12-21T14:29"))
@@ -118,12 +147,12 @@ def test_known_for_never_answers_in_the_future():
         known_for(date(2026, 12, 25), **seen, now=utc("2026-12-26T03:30"))
     late = seen | {"first_seen": utc("2026-12-22T03:31")}
     with pytest.raises(ValueError, match="2026-12-21"):
-        known_for(day, **late, now=utc("2026-12-22T03:30"))
+        known_for(day, **late, now=utc(BUILD))
 
 
-@pytest.mark.parametrize("name", ["first_fetch", "first_seen", "now"])
+@pytest.mark.parametrize("name", ["first_fetch", "first_seen", "last_run", "now"])
 def test_known_for_wants_a_time_zone(name):
-    times = dict.fromkeys(("first_fetch", "first_seen", "now"), utc("2026-12-22T03:30"))
+    times = dict.fromkeys(("first_fetch", "first_seen", "last_run", "now"), utc(BUILD))
     with pytest.raises(ValueError, match=name):
         known_for(date(2026, 12, 21), **times | {name: datetime(2026, 12, 22, 3, 30)})
 
@@ -196,23 +225,37 @@ def lake(tmp_path) -> Lake:
 
 class Runs:
     """The runs of one index on a store, as the nightly step chains them: the rows that the store
-    lacks are worked out from what it holds, then landed."""
+    lacks are worked out from what it holds, then landed.
 
-    def __init__(self, store, first: dict[date, frozenset[str]], now: datetime) -> None:
-        self.store, self.first_fetch = store, now
+    What the store said at the clock of each run, blocked ones included, is kept: ``check`` reads
+    it again. Only the dates before the first one of that time may come since."""
+
+    def __init__(self, store, first: dict[date, frozenset[str]], now: datetime, checks=True):
+        self.store, self.first_fetch, self.checks = store, now, checks
+        self.last_run: datetime | None = None
+        self.reads: dict[datetime, list[dict[tuple, bool]]] = {}
         self.land(first, now)
 
     @property
     def published(self) -> dict[date, frozenset[str]]:
         return published_compositions(self.store.read(INDEX_SNAPSHOTS), "SPX")
 
+    def blocked(self, now: datetime) -> None:
+        """A run that lands nothing (a conflict), or a reader on a night without a run."""
+        self.reads[now] = [view(self.store.read(contract), contract, now) for contract in CONTRACTS]
+
     def land(self, compositions, now: datetime, seen=None, **options) -> tuple[int, int]:
         """The rows landed: snapshots, changes. ``seen``: when the changes of a date were first
         read, this run when not given."""
 
         def known(day: date) -> Known:
-            first_seen = (seen or {}).get(day, now)
-            return known_for(day, first_fetch=self.first_fetch, first_seen=first_seen, now=now)
+            return known_for(
+                day,
+                first_fetch=self.first_fetch,
+                first_seen=(seen or {}).get(day, now),
+                last_run=None if options.get("whole") else self.last_run,
+                now=now,
+            )
 
         have, dated = (self.store.read(contract) for contract in CONTRACTS)
         args = {"known": known, "fetched_at": now} | options
@@ -230,7 +273,25 @@ class Runs:
             f"{day} {kind} {symbol}" for day, kind, symbol in moves(self.published)
         }
         assert change_rows("SPX", {}, have, dated, **args).num_rows == 0
+        self.last_run = now
+        self.blocked(now)
+        if self.checks:
+            self.check()
         return tables[0].num_rows, tables[1].num_rows
+
+    def night(self, day: int, page, listing: str, corrections=()):
+        """A run through ``advance``; the rows of ``page`` are first read that night."""
+        opened = aug(day)
+        outcome = night(SMALL, self.published, page, members(listing), opened, corrections)
+        assert outcome.status not in ("conflict", "refused")
+        return outcome, self.land(outcome.compositions, clock(day))
+
+    def check(self) -> None:
+        for at, seen in self.reads.items():
+            first = min(key[-1] for key in seen[0])
+            for contract, before in zip(CONTRACTS, seen, strict=True):
+                again = view(self.store.read(contract), contract, at)
+                assert {key: flag for key, flag in again.items() if key[-1] >= first} == before, at
 
 
 def moves(compositions) -> set[tuple[date, str, str]]:
@@ -430,9 +491,11 @@ def test_a_late_row_restates_from_its_date(lake):
 def test_an_entry_moves_to_another_date(lake):
     """X was published on the 12th; three nights later the page says the 14th (a typo)."""
     runs = Runs(lake, held({10: "A B"}), clock(10))
-    runs.land(held({12: "A B X"}), clock(12))
-    runs.land(held({13: "A X"}), clock(13))
-    assert runs.land(held({12: "A B", 13: "A", 14: "A X"}), clock(17)) == (3 + 2 + 2, 2)
+    runs.night(12, page_rows("12 +X"), "A B X")
+    runs.night(13, page_rows("12 +X", "13 -B"), "A X")
+    outcome, landed = runs.night(17, page_rows("13 -B", "14 +X"), "A X")
+    assert outcome.compositions == held({12: "A B", 13: "A", 14: "A X"})
+    assert landed == (3 + 2 + 2, 2)
     snapshots, changes = lake.read(INDEX_SNAPSHOTS), lake.read(INDEX_CHANGES)
     assert active(changes) == {"2026-08-13 remove B", "2026-08-14 add X"}
     kept, moved = ("wikipedia", "B", "remove", aug(13)), ("wikipedia", "X", "add", aug(12))
@@ -449,20 +512,23 @@ def test_an_entry_moves_to_another_date(lake):
 
 
 def test_an_entry_taken_back_then_given_again(lake):
-    """X never came in, says a correction: X is dropped by a row of its own on each date, and its
-    change is retired. The correction was wrong: the entry comes back, known since that night."""
+    """The row for X lived from the night of the 12th to the 14th, and the list never showed it: X
+    is dropped by a row of its own on each date, and its change is retired. Then the row is back,
+    in the list too: the entry comes back, known since that night."""
     runs = Runs(lake, held({10: "A C"}), clock(10))
-    runs.land(held({12: "A C X"}), clock(12))
-    runs.land(held({14: "A B X"}), clock(14))
-    assert runs.land(held({12: "A C", 14: "A B"}), clock(20)) == (3 + 3, 1)
+    runs.night(12, page_rows("12 +X"), "A C")
+    runs.night(14, page_rows("12 +X", "14 +B -C"), "A B")
+    assert runs.published == held({10: "A C", 12: "A C X", 14: "A B X"})
+    outcome, landed = runs.night(17, page_rows("14 +B -C"), "A B")
+    assert outcome.compositions == held({12: "A C", 14: "A B"}) and landed == (3 + 3, 1)
     snapshots, changes = lake.read(INDEX_SNAPSHOTS), lake.read(INDEX_CHANGES)
     entry, dates = ("wikipedia", "X", "add", aug(12)), (aug(12), aug(14))
-    for at, there in ((clock(20) - MICROSECOND, True), (clock(20), False)):
+    for at, there in ((clock(17) - MICROSECOND, True), (clock(17), False)):
         assert view(changes, INDEX_CHANGES, at)[entry] is there
         assert {view(snapshots, INDEX_SNAPSHOTS, at)["X", day] for day in dates} == {there}
         assert ("X" in both(lake, at)) is there
     assert active(changes) == {"2026-08-14 add B", "2026-08-14 remove C"}
-    assert both(lake, clock(20)) == {
+    assert both(lake, clock(17)) == {
         "A": [(aug(10), None)],
         "B": [(aug(14), None)],
         "C": [(aug(10), aug(14))],
@@ -470,9 +536,29 @@ def test_an_entry_taken_back_then_given_again(lake):
     sizes = latest(snapshots, INDEX_SNAPSHOTS.natural_key)["snapshot_size"].to_pylist()
     assert set(sizes) == {2}
 
-    assert runs.land(held({12: "A C X", 14: "A B X"}), clock(24)) == (3 + 3, 1)
-    assert "X" not in both(lake, clock(24) - MICROSECOND)
-    assert both(lake, clock(24))["X"] == [(aug(12), None)]
+    assert runs.night(18, page_rows("12 +X", "14 +B -C"), "A B X")[1] == (3 + 3, 1)
+    assert "X" not in both(lake, clock(18) - MICROSECOND)
+    assert both(lake, clock(18))["X"] == [(aug(12), None)]
+
+
+def test_a_change_held_up_by_a_conflict_is_known_when_it_lands(lake):
+    """Announced for the 12th, blocked on the nights of the 12th and the 13th, landed on the 14th:
+    what the store said on the blocked nights stays. So does it for a row first read on one of
+    them, and for the change of the 14th, although only that night judges it: both are built on
+    the change of the 12th."""
+    runs = Runs(lake, held({10: "A B"}), clock(10))
+    for day in (12, 13):
+        runs.blocked(clock(day))
+        runs.last_run = clock(day)
+    seen = {aug(12): clock(11), aug(13): clock(13), aug(14): clock(11)}
+    new = held({12: "A B C", 13: "A B C X", 14: "A B C X Y"})
+    assert runs.land(new, clock(14), seen) == (3 + 4 + 5, 3)
+    snapshots, changes = lake.read(INDEX_SNAPSHOTS), lake.read(INDEX_CHANGES)
+    landed = {aug(day): {(clock(14), *FETCH)} for day in (12, 13, 14)}
+    assert known_dates(snapshots) == {aug(10): {(opening(10), *OPENING)}} | landed
+    assert known_dates(changes) == landed | {aug(14): {(opening(14), *OPENING)}}
+    for day in (12, 13):
+        assert both(lake, clock(day)) == {"A": [(aug(10), None)], "B": [(aug(10), None)]}
 
 
 def test_the_publisher_refuses_a_published_date_with_its_old_date_of_knowledge(lake):
@@ -517,12 +603,29 @@ def test_a_composition_is_not_known_before_the_one_it_is_built_on(runs):
 
 
 def test_nor_before_a_published_one_restated_since(runs):
-    """The 14th was restated on the night of the 24th. A later run lands the 17th, announced
-    before: it is built on what only that night knew."""
+    """The 14th was restated on the night of the 24th. The run after lands the 17th, announced
+    before: held up, it is known that night; and were its opening given, it would still be, being
+    built on what the store did not have."""
     runs.land(held({14: "A B C"}), clock(14))
     runs.land(held({14: "A B C X"}), clock(24))
-    runs.land(held({17: "A B C X Y"}), clock(25), {aug(17): clock(11)})
-    assert known_dates(runs.store.read(INDEX_SNAPSHOTS))[aug(17)] == {(clock(24), *FETCH)}
+    new, have = held({17: "A B C X Y"}), runs.store.read(INDEX_SNAPSHOTS)
+    args = {"known": lambda day: Known(opening(17), *OPENING), "fetched_at": clock(25)}
+    assert known_dates(snapshot_rows("SPX", new, have, **args)) == {aug(17): {(clock(25), *FETCH)}}
+    runs.land(new, clock(25), {aug(17): clock(11)})
+    for contract in CONTRACTS:
+        assert known_dates(runs.store.read(contract))[aug(17)] == {(clock(25), *FETCH)}
+
+
+def test_a_date_is_known_when_its_newest_row_is(runs):
+    """A left the composition of the 12th on the 14th, C came in on the 20th: the row of A is
+    older. A restatement dated between the two would hide behind the rows of the 20th."""
+    for members_, day in (("A B X", 12), ("B X", 14), ("B C X", 20)):
+        runs.land(held({12: members_}), clock(day))
+    have = runs.store.read(INDEX_SNAPSHOTS)
+    args = {"known": lambda day: None, "fetched_at": clock(17)}
+    for table in (have, have.take(list(range(have.num_rows))[::-1])):
+        with pytest.raises(ValueError, match="2026-08-21T03:30"):
+            snapshot_rows("SPX", held({12: "B X"}), table, **args)
 
 
 def test_a_date_between_published_ones_is_a_restatement(runs):
@@ -542,9 +645,9 @@ def test_a_date_between_published_ones_is_a_restatement(runs):
         aug(12): {(clock(19), *FETCH)},
         aug(17): {(clock(19), *FETCH)},
     }
-    # the 10th, the first date until now, becomes an entry: known like its composition
+    # the 10th, the first date until now, becomes an entry: the store had not said it
     assert known_dates(change_rows("SPX", new, have, None, **args)) == {
-        aug(10): {(opening(10), *OPENING)},
+        aug(10): {(clock(19), *FETCH)},
         aug(12): {(clock(19), *FETCH)},
     }
 
@@ -595,9 +698,12 @@ def test_a_restatement_must_come_after_what_it_replaces(runs):
         with pytest.raises(ValueError, match="2026-08-14T13:30"):
             change_rows("SPX", {}, have.filter(pc.field("source_symbol") != "C"), changes, **args)
         # nothing to restate: the time is not used
-        for new in ({}, held({10: "A B", 14: "A B C"}), held({17: "A"})):
-            assert snapshot_rows("SPX", new, have, **args).num_rows == len(new.get(aug(17), ()))
-            assert change_rows("SPX", new, have, changes, **args).num_rows == 2 * (aug(17) in new)
+        for new in ({}, held({10: "A B", 14: "A B C"})):
+            assert snapshot_rows("SPX", new, have, **args).num_rows == 0
+            assert change_rows("SPX", new, have, changes, **args).num_rows == 0
+        # and nothing is known after the run
+        with pytest.raises(ValueError, match="2026-08-17T13:30"):
+            snapshot_rows("SPX", held({17: "A"}), have, **args)
     args = {"known": known, "fetched_at": datetime(2026, 8, 20)}
     with pytest.raises(ValueError, match="fetched_at"):
         snapshot_rows("SPX", {}, have, **args)
@@ -626,12 +732,15 @@ def test_a_history_built_again_restates_every_published_date(runs):
 
 
 def test_changes_lost_before_they_were_published_come_back(runs):
-    """The run was killed between its two batches, on either side."""
+    """The run was killed between its two batches, on either side. The changes are known when they
+    land: the reads of that night did not have them."""
     new, seen = held({14: "A B C"}), {aug(14): clock(11)}
     runs.land(new, clock(14), seen)
     have, changes = (runs.store.read(contract) for contract in CONTRACTS)
     args = {"known": lambda day: Known(opening(day.day), *OPENING), "fetched_at": clock(15)}
-    assert change_rows("SPX", {}, have, None, **args).equals(changes)
+    lost = change_rows("SPX", {}, have, None, **args)
+    assert active(lost) == active(changes) == {"2026-08-14 add C"}
+    assert known_dates(lost) == {aug(14): {(clock(15), *FETCH)}}
     # the snapshots are the ones lost: their change waits for them, or is retired by a date after
     first = have.filter(pc.field("valid_date") == aug(10))
     assert change_rows("SPX", new, first, changes, **args).num_rows == 0
@@ -640,6 +749,11 @@ def test_changes_lost_before_they_were_published_come_back(runs):
     changes_now = pa.concat_tables([changes, taken_back])
     back = change_rows("SPX", {}, have, changes_now, **args | {"fetched_at": clock(16)})
     assert back["is_active"].to_pylist() == [True]
+    assert known_dates(back) == {aug(14): {(clock(16), *FETCH)}}
+    # the same when the retired change is of a date without snapshots, whatever ``known`` says
+    dropped = pa.concat_tables([changes, change_rows("SPX", {}, first, changes, **args)])
+    assert active(dropped) == set()
+    back = change_rows("SPX", new, first, dropped, **args | {"fetched_at": clock(16)})
     assert known_dates(back) == {aug(14): {(clock(16), *FETCH)}}
     # a store without any composition says nothing about the changes
     assert change_rows("SPX", {}, None, changes, **args).num_rows == 0
@@ -724,15 +838,17 @@ def opening_of(day: date) -> datetime:
 
 
 def months_of_nights(seed: int) -> tuple[Memory, int, int]:
-    """Seven weeks of nights through ``advance`` on an invented index: rows announced, read on
-    their day or up to 4 days late, late lists, nights off, weekly snapshots, and one false entry
-    that a correction takes back three days later. The store, how many published dates were
-    restated and how many changes retired.
+    """Seven weeks of runs through ``advance`` on an invented index: rows announced, read on their
+    day or up to 4 days late, late lists, weekly snapshots, one false entry that a correction takes
+    back three days later. A run on most nights, weekends included, sometimes one more in the
+    evening, after the close; one in five is blocked, besides the real conflicts. The store, how
+    many published dates were restated and how many changes retired.
 
     The checks know the pages and their dates, not the module: no entry or exit shows in the store
-    before its opening and its first reading, and no night changes the compositions an earlier one
-    read. (It may add a change to what an earlier one read: announced in time, it made sense only
-    with a row that came late.)"""
+    before its opening and its first reading, and what the store said at the clock of any run, of a
+    blocked one, or of a night without a run, is what it says of that time in the end. (Not so on
+    the day itself, between the opening and the run that judges it: that is what the opening
+    means.)"""
     dice, store = random.Random(seed), Memory()
     truth, changes = invented(dice)
     truth = {day: composition | {"STAYS"} for day, composition in truth.items()}
@@ -743,45 +859,49 @@ def months_of_nights(seed: int) -> tuple[Memory, int, int]:
     false = Change(wrong, "add", "FALSE")
     review = Correction("SPX", wrong, "ignore_add", "FALSE", None, "https://example.com/notice")
 
-    def after(day: date) -> datetime:
-        return datetime(day.year, day.month, day.day, 3, 30, tzinfo=UTC) + timedelta(days=1)
+    def at(day: date, hours: float) -> datetime:
+        return datetime(day.year, day.month, day.day, tzinfo=UTC) + timedelta(hours=hours)
 
     first_read: dict[tuple[date, str, str], datetime] = {}
-    runs, views, restated = Runs(store, {start: truth[start]}, after(start)), [], 0
-    while day < date(2026, 9, 11):
+    runs, restated = Runs(store, {start: truth[start]}, at(start, 27.5), checks=False), 0
+    opened = start
+    while day < date(2026, 9, 14):
         day += timedelta(days=1)
-        if opening_of(day).date() != day or dice.random() < 0.15:
-            continue
-        now = after(day)
+        last = day >= date(2026, 9, 11)  # the end is quiet
+        opened = day if opening_of(day).date() == day else opened
         page = [c for c in changes if c.effective + delay[c] <= day]
         page += [false] if wrong <= day else []
         listing = set(truth[start])
         for c in changes:
             if c.effective + list_delay[c.effective] <= day:
                 (listing.add if c.kind == "add" else listing.discard)(c.symbol)
-        for c in page:
-            first_read.setdefault((c.effective, c.kind, c.symbol), now)
         fixes = (review,) if wrong + timedelta(days=3) <= day else ()
-        had = runs.published
-        outcome = night(SMALL, had, page, members(" ".join(sorted(listing))), day, fixes)
-        if outcome.status in ("conflict", "refused"):
-            continue
-        whole = had | outcome.compositions
-        seen: dict[date, datetime] = {}
-        for d, *change in moves(whole):
-            seen[d] = max(first_read[d, *change], seen.get(d, after(start)))
-        runs.land(outcome.compositions, now, seen)
-        assert runs.published == whole
-        restated += len(had.keys() & outcome.compositions.keys())
-        if (day - max(whole)).days > 7:
-            runs.land({day: whole[max(whole)]}, now)
-        views.append((now, [view(store.read(c), c, now) for c in CONTRACTS]))
+        for now, share in ((at(day, 21), 0.2), (at(day, 27.5), 0.85)):
+            if dice.random() > share and not last:
+                if now == at(day, 27.5):
+                    runs.blocked(now)
+                continue
+            for c in page:
+                first_read.setdefault((c.effective, c.kind, c.symbol), now)
+            had = runs.published
+            outcome = night(SMALL, had, page, members(" ".join(sorted(listing))), opened, fixes)
+            if outcome.status in ("conflict", "refused") or (dice.random() < 0.2 and not last):
+                runs.blocked(now)
+                runs.last_run = now
+                continue
+            whole = had | outcome.compositions
+            seen: dict[date, datetime] = {}
+            for d, *change in moves(whole):
+                seen[d] = max(first_read[d, *change], seen.get(d, at(start, 0)))
+            runs.land(outcome.compositions, now, seen)
+            assert runs.published == whole
+            restated += len(had.keys() & outcome.compositions.keys())
+            if (opened - max(whole)).days > 7:
+                runs.land({opened: whole[max(whole)]}, now)
     assert outcome.status == "good" and same_history(runs.published, truth)
 
+    runs.check()
     snapshots, dated = (store.read(contract) for contract in CONTRACTS)
-    for moment, (compositions, some) in views:
-        assert view(snapshots, INDEX_SNAPSHOTS, moment) == compositions, moment
-        assert some.items() <= view(dated, INDEX_CHANGES, moment).items(), moment
     for r in dated.to_pylist():
         key = r["valid_date"], r["change"], r["source_symbol"]
         assert r["known_at"] >= max(opening_of(key[0]), first_read[key]), key
@@ -796,6 +916,9 @@ def test_months_of_nights():
     done = [months_of_nights(seed) for seed in range(30)]
     assert sum(restated for _, restated, _ in done) > 50
     assert sum(retired for *_, retired in done) > 20
+    # the opening is still what an ordinary night gives to an announced change
+    how = [basis for store, *_ in done for basis in store.read(INDEX_CHANGES)["known_at_basis"]]
+    assert 0.2 < sum(basis.as_py() == "effective_date" for basis in how) / len(how) < 0.8
 
 
 def test_months_of_nights_in_a_real_store(lake):
