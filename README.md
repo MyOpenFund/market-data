@@ -452,7 +452,9 @@ Otherwise:
 
 - a fact that the pages lack or have wrong: a row in the file of `MOF_COMPOSITIONS_CORRECTIONS`
   (`index_code,effective,action,symbol,new_symbol,reference`; `action`: `add`, `remove`, `rename`,
-  `ignore_add`, `ignore_remove`; a public reference is required);
+  `ignore_add`, `ignore_remove`; a public reference is required). A ticker change of a member of both
+  indices needs a row for each. A wrong date needs two: the right one, and an `ignore_*` on the
+  page's, which would else read as the ticker passing to another company that day;
 - a change dated just before the first build, which the page did not have yet that day (it shows
   as `set_aside`): `market-data compositions --rebuild --write` walks back again. What differs is
   restated with today's date of knowledge.
@@ -460,6 +462,21 @@ Otherwise:
 `--rebuild` with the same `--since` changes nothing that is right already. With an earlier
 `--since`, the dates it adds are history, known at their own opening: a read as of a past night then
 finds compositions that it did not find that night.
+
+**Corrections since 2015.** The page of changes says nothing of a company that changes its ticker:
+the S&P 500 of 2016 would hold `META`, which was `FB` then. It also dates some changes on the day of
+the notice, or on the session at whose close they happen. The package ships what was found since
+2015 (`data/index_compositions/corrections.csv`), each with a public page that gives its date (the
+company, an exchange, the SEC or S&P itself): 48 ticker changes; the companies replaced by the one
+they merged into (MeadWestvaco, WestRock and Smurfit Westrock; Praxair, Mylan, Paramount); two
+tickers that passed to another company inside the index (`CB`, `JCI`); 24 entries and exits dated
+one to three sessions off (`OKTA` and `KVUE`: 4 November 2026). With them the list contradicts none
+of the changes since 2015, on the S&P 500 as on the Nasdaq-100. Three members, `D`, `SRE` and
+`TROW`, are dated by the list years after their entry: they are held from the start, as they were.
+As a check, the S&P 500 of the end of September 2015, 2019 and 2022 was compared with the holdings
+that an index fund filed with the SEC: the same companies, two of 2022 apart that entered on the
+next session. A new version of the package may bring corrections for a past you have built already:
+`compositions --rebuild --write` applies them.
 
 **Your own compositions come first.** File sources precede `wikipedia` in the derived precedence,
 date by date: your composition holds on its own date and until Wikipedia's next one. Set
@@ -478,12 +495,16 @@ between the newest file composition and Wikipedia's (`composition_differs_SPX_3`
   already published.
 - *Survivors.* A member that left before your first prices has no instrument: it stays listed and
   is counted (`unresolved_members` on the line), but a backtest on the resolved members alone sees
-  the survivors only. Of the 508 symbols of the S&P 500 in June 2016, 126 were no longer in the
-  index at the start of 2024: in a store whose prices begin there, they name no instrument.
+  the survivors only. Of the 505 members of the S&P 500 at the end of June 2016, 134 had left or been
+  replaced before 2024: in a store whose prices begin there, they name no instrument.
 - *Weights*: none (`weight` is null). Other indices: none.
 - A row missing from the page of changes. The S&P 500 list dates its members' entries, which shows
   most of them; the Nasdaq-100 list has no dates. A ticker that was renamed stays under its new
-  name in the past until a correction says when.
+  name in the past until a correction says when: those of the Nasdaq-100 members that left it before
+  today are not reviewed yet.
+- A date a session or two off. The entries that the S&P 500 list dates were checked against the page,
+  and the differences settled by the index provider's notices; an exit, or the entry of a member that
+  has left since, was checked for part of 2015 and 2016 only.
 
 **Parameters.** The settings above are those of the job (`MOF_COMPOSITIONS_*`, also read by the
 command, the conflict limit apart). The others are constants of `market_data.compositions`, each
@@ -492,10 +513,10 @@ with the measure behind it (S&P 500 pages of 2026-12-21, changes since 2015):
 | Constant | Value | Why |
 |---|---|---|
 | `timeline.TRUST_SESSIONS` | 11 sessions | How far from now a page row is believed without a review, before and after: the longest usual notice (S&P 500 quarterly changes, announced on a Friday evening for the Monday two weeks later). A wrong year looks the same beyond. |
-| `timeline.MAX_UNDATED` | 5 % | First build refused when the page lacks more of the entries that the list dates: 3.7 % measured, 2.1 % once four renames are corrected; at least 6.8 % with any one year of rows removed. |
-| `timeline.MAX_CONTRADICTIONS` | 3 % (`SPX`), 0.5 % (`NDX`) | First build refused when the list contradicts more of the changes: 1.3 % measured (0.6 % corrected) for the S&P 500, 0 of 257 for the Nasdaq-100, whose list has no dates: with the rows of any one year since 2016 removed, 0.8 % at least. A page that lacks the rows of its first year only is not seen. |
+| `timeline.MAX_UNDATED` | 4 % | First build refused when the page lacks more of the entries that the list dates: 1.6 % measured, 3.7 % without the corrections; at least 6.3 % with any one year of rows removed. |
+| `timeline.MAX_CONTRADICTIONS` | 3 % (`SPX`), 0.5 % (`NDX`) | First build refused when the list contradicts more of the changes: none measured for the S&P 500 (1.3 % without the corrections) nor for the Nasdaq-100 (0 of 257), whose list has no dates: with the rows of any one year since 2016 removed, 0.8 % at least. A page that lacks the rows of its first year only is not seen. |
 | `timeline.advance(max_unexplained=)` | 3 symbols | More symbols unexplained than this: `refused` instead of `conflict`. |
-| `step.FILL_DAYS` | 30 days | The same members are dated again between two changes further apart: readers close a composition after 45 days, and 28 gaps are longer (91 days at most). |
+| `step.FILL_DAYS` | 30 days | The same members are dated again between two changes further apart: readers close a composition after 45 days, and 21 gaps are longer (91 days at most). |
 | `step.REPLAY_DAYS` | 45 days | How far back a conflict is followed in the archive: the readers' own limit. |
 | `pages.INDEX_PAGES` | 495 to 505 companies, 97 to 106 symbols | Size of the lists of `SPX` and `NDX`; outside, the page is not used. |
 | `pages.MAX_TRIES`, `BACKOFF_S`, `MAX_WAIT_S` | 3 tries, 5 s then doubled, 120 s | Per page, unless Wikipedia's `Retry-After` says otherwise; a longer wait is not waited out. |

@@ -112,26 +112,16 @@ def test_backward_contradictions(spx):
     assert again.contradictions == outcome.contradictions
 
 
-# the four renames since 2015 whose old ticker the page keeps
-RENAMES = tuple(
-    Correction("SPX", day, "rename", old, new, "https://example.com/notice")
-    for day, old, new in (
-        (date(2023, 7, 10), "RE", "EG"),
-        (date(2024, 2, 1), "CDAY", "DAY"),
-        (date(2024, 3, 25), "FLT", "CPAY"),
-        (date(2026, 6, 24), "SATS", "ECHO"),
-    )
-)
 SINCE_2015 = {"since": date(2015, 1, 2), "opened": date(2026, 12, 21), "lag_sessions": 5}
 
 
-@pytest.mark.parametrize("corrections", [(), RENAMES], ids=["as is", "renames corrected"])
+@pytest.mark.parametrize("corrections", [(), load_corrections()], ids=["as is", "corrected"])
 def test_a_first_build_from_a_page_cut_short_is_refused(spx, corrections):
     """The contradictions do not show it: fewer rows, fewer of them. The entries that the list
-    dates do: 7 or 4 of 190 are not in the whole page, 13 at least without one year."""
+    dates do: 7 or 3 of 190 are not in the whole page, 12 at least without one year."""
     listing, changes = spx
     outcome = first_build(SPX, listing, changes, corrections, **SINCE_2015)
-    assert (outcome.status, len(outcome.undated)) == ("list_late", 4 if corrections else 7)
+    assert (outcome.status, len(outcome.undated)) == ("list_late", 3 if corrections else 7)
     cut = {year: [c for c in changes if c.effective.year != year] for year in range(2015, 2027)}
     cut["before 2020"] = [c for c in changes if c.effective.year >= 2020]
     cut["one in two"] = changes[::2]
@@ -139,7 +129,7 @@ def test_a_first_build_from_a_page_cut_short_is_refused(spx, corrections):
         limits = {"max_contradictions": 1}  # not the reason here
         outcome = first_build(SPX, listing, left, corrections, **SINCE_2015, **limits)
         assert (outcome.status, outcome.compositions) == ("refused", {}), name
-        assert len(outcome.undated) >= 13, name
+        assert len(outcome.undated) >= 12, name
 
 
 def test_a_first_build_from_a_list_without_dates(spx):
@@ -988,6 +978,25 @@ def test_a_row_for_a_ticker_renamed_that_day():
         assert built.set_aside == ()
 
 
+def test_a_ticker_renamed_and_taken_that_day_after_its_own_entry():
+    """OLD entered on the 6th; on the 12th it becomes NEW, and another company takes OLD. The two
+    entries of OLD are not two dates for one: the rename is the exit between them."""
+    fixes = (fix(12, "rename", "OLD", "NEW"),)
+    changes = rows("6 +OLD", "12 +OLD", "20 -NEW")
+    true = {3: "A", 6: "A OLD", 12: "A NEW OLD", 20: "A OLD"}
+    built = build(changes, "A OLD", fixes)
+    settled(built, true)
+    assert built.set_aside == ()
+    settled(small(true, changes, "A OLD", 31, fixes), {})
+    # night after night, and when the entry of the other company is a correction
+    last = nights({3: "A"}, (6, ("6 +OLD",), "A OLD"), (12, ("6 +OLD", "12 +OLD"), "A NEW OLD"),
+                  corrections=fixes)  # fmt: skip
+    assert [o.compositions for o in last] == [held({6: "A OLD"}), held({12: "A NEW OLD"})]
+    fixes += (fix(12, "add", "OLD"),)
+    settled(build(rows("6 +OLD", "20 -NEW"), "A OLD", fixes), true)
+    settled(small(true, rows("6 +OLD", "20 -NEW"), "A OLD", 31, fixes), {})
+
+
 def test_corrections_of_another_index_are_not_read():
     other = replace(fix(12, "remove", "A"), index_code="NDX")
     settled(small({10: "A B"}, (), "A B", 12, (other,)), {})
@@ -1174,32 +1183,19 @@ def test_the_night_after_a_first_build_changes_nothing():
 HEADER = "index_code,effective,action,symbol,new_symbol,reference\n"
 
 
-def test_the_shipped_corrections():
-    assert load_corrections() == (
-        Correction(
-            "SPX",
-            date(2026, 6, 24),
-            "rename",
-            "SATS",
-            "ECHO",
-            "https://ir.echostar.com/news-releases/news-release-details/"
-            "echostar-changing-stocker-ticker-sats-echo-marking-companys-next",
-        ),
-    )
-
-
 def test_an_operator_adds_rows(tmp_path):
     path = tmp_path / "mine.csv"
-    shipped = load_corrections()[0]
+    shipped = load_corrections()
+    last = [c for c in shipped if c.action == "rename"][-1]
     path.write_text(
         "\ufeff"  # as a spreadsheet saves it
         + HEADER
         + "NDX,2026-08-12,ignore_add,BRK.B,,https://example.com/a\n"
-        + f"SPX,2026-06-24,rename,SATS,ECHO,{shipped.reference}\n",  # shipped since
+        + f"SPX,{last.effective},rename,{last.symbol},{last.new_symbol},r\n",  # shipped since
         encoding="utf-8",
     )
     assert load_corrections(path) == (
-        shipped,
+        *shipped,
         Correction("NDX", aug(12), "ignore_add", "BRK.B", None, "https://example.com/a"),
     )
 

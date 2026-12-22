@@ -20,7 +20,7 @@ A conflict
   night's rows are those the links follow while the conflict lasts.
 
 Dates without a change
-- ``FILL_DAYS``: readers close a composition after 45 days, and 28 gaps between two changes of the
+- ``FILL_DAYS``: readers close a composition after 45 days, and 21 gaps between two changes of the
   S&P 500 since 2015 are longer. The same members are repeated between two dates further apart.
 - ``links.cut_days``: a ticker passes from one company to another inside the index. The same
   members are repeated on that day: readers look a ticker up on the date of a composition, and

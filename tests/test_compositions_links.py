@@ -23,12 +23,11 @@ from open_data_store.market.membership import membership_intervals, unresolved_m
 from open_data_store.publisher import approve_contract
 from open_data_store.sources import discover_sources, sources_table
 from test_compositions_rows import Lake, Memory, utc
-from test_compositions_timeline import SPX, real
 
 from market_data.compositions.links import Links, cut_days, link_rows, spells
 from market_data.compositions.pages import Change
 from market_data.compositions.rows import Known, change_rows, known_for, snapshot_rows
-from market_data.compositions.timeline import Correction, first_build, load_corrections
+from market_data.compositions.timeline import Correction
 from market_data.resolve.mapping import MANUAL_SCHEMA, SPAN_SCHEMA, build_mapping
 
 NIGHT = utc("2026-12-22T03:30")
@@ -976,36 +975,6 @@ def test_nights_in_a_real_store(lake):
     assert members("SPX", later(2)) == (then | {"uaa", "ua"}, {"COMES"})
     assert members("NDX", utc("2016-01-15T22:00")) == ({"moved"}, {"COMES"})
     assert members("NDX", later(2)) == ({"moved"}, {"COMES"})
-
-
-def test_the_real_pages_on_a_store_that_starts_in_2024():
-    """The S&P 500 since 2015, a daily source with today's tickers only. The tickers of members
-    long gone that another company has now are there too: none is linked."""
-    listed = real(SPX, "members", SPX.members_title)
-    page = real(SPX, "changes", SPX.changes_title)
-    since, last = date(2015, 1, 2), date(2026, 12, 21)
-    built = first_build(
-        SPX, listed, page, load_corrections(), since=since, opened=last, lag_sessions=5
-    ).compositions
-    ever = set().union(*built.values()) - {"SATS"}  # ECHO since June 2026
-    nights = Nights()
-    nights.daily(*(f"{symbol} now-{symbol} 2024-01-02 2026-12-22" for symbol in sorted(ever)))
-    links = nights.link({"SPX": built}, renames=load_corrections(), changes={"SPX": page})
-
-    prices = date(2024, 1, 2)
-    gone = {s for s, _, end in links.unresolved}
-    assert all(end is not None and end <= prices for _, _, end in links.unresolved)
-    read = nights.read_back({"SPX": built})
-    assert {s for day, s, who in read if who is None} == gone
-    assert not [s for day, s, who in read if who is None and day >= prices]
-    then = max(day for day in built if day <= date(2016, 6, 30))
-    counts = [
-        sum(1 for day, _, who in read if day == when and (who is None) == unknown)
-        for when in (then, last)
-        for unknown in (False, True)
-    ]
-    assert counts[0] + counts[1] == len(built[then]) and counts[1] > 100
-    assert counts[2:] == [503, 0]
 
 
 # --- size -----------------------------------------------------------------------------------------

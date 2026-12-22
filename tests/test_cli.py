@@ -25,6 +25,7 @@ from market_data.adapters._quota import STATE_DIR_ENV
 from market_data.archive import RawArchive
 from market_data.cli import EXIT_DEGRADED, EXIT_ERROR, EXIT_OK, main, make_wikipedia
 from market_data.compositions.pages import INDEX_PAGES, Change
+from market_data.compositions.timeline import load_corrections
 from market_data.reports import RunSummary
 
 HISTORY = Path(__file__).parent / "fixtures" / "history_file"
@@ -1880,8 +1881,14 @@ def test_declare_refuses_two_declarations_of_one_code(tmp_path):
 
 @pytest.fixture
 def wiki(env, monkeypatch) -> Wikipedia:
-    """A fake Wikipedia behind the command: two small indices, one entry two weeks ago. The first
-    date is recent: the reviewed corrections before it are not about these indices."""
+    """A fake Wikipedia behind the command: two small indices, one entry two weeks ago. The
+    corrections of the package are about the real ones: only the operator's file counts."""
+    shipped = load_corrections()
+    monkeypatch.setattr(
+        cli,
+        "load_corrections",
+        lambda extra: tuple(c for c in load_corrections(extra) if c not in shipped),
+    )
     for code in INDEX_PAGES:
         monkeypatch.setitem(INDEX_PAGES, code, replace(INDEX_PAGES[code], low=1, high=20))
     fake, entry = Wikipedia(), ago(14)

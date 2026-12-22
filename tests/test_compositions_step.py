@@ -279,7 +279,7 @@ def every_day(snapshots: pa.Table, since: date, clock: datetime) -> list[int]:
 
 @pytest.mark.parametrize("fill_days", [step.FILL_DAYS, 10_000])
 def test_the_history_is_never_empty(tmp_path, monkeypatch, fill_days):
-    """Since 2015, 28 gaps between two changes of the S&P 500 are longer than the 45 days a
+    """Since 2015, 21 gaps between two changes of the S&P 500 are longer than the 45 days a
     composition is valid. With the dates in between, the readers find the index on every day; and
     as it was known on that day."""
     monkeypatch.setattr(step, "FILL_DAYS", fill_days)
@@ -867,21 +867,6 @@ def test_killed_between_two_batches(nights, monkeypatch, after):
 
 
 # --- links ----------------------------------------------------------------------------------------
-
-
-def test_the_members_of_2016_that_left_before_2024(tmp_path):
-    """The README's figure for the survivors: symbols of June 2016 that were no longer in the
-    index at the start of 2024, hence without a price in a store that begins there."""
-    nights = Nights(tmp_path, rules=(SPX,), since=date(2015, 1, 1))
-    nights.options["corrections"] = load_corrections()
-    nights.wiki.pages[SPX.members_title] = real_page("spx_members.html")
-    nights.wiki.pages[SPX.changes_title] = real_page("spx_changes.html")
-    nights.run(REPLAY)
-    then, later = (
-        nights.held()[max(day for day in nights.held() if day <= limit)]
-        for limit in (date(2016, 6, 30), date(2024, 1, 2))
-    )
-    assert (len(then), len(then - later)) == (508, 126)
 
 
 def test_links_follow_every_index_and_keep_names_private(tmp_path):

@@ -51,6 +51,10 @@
   (`composition_conflict`), and so does a failure of the step (`composition_error`), which never
   stops the night. Other settings: `MOF_COMPOSITIONS_SINCE`, `_LAG_SESSIONS`,
   `_REFRESH_DAYS`, `_CORRECTIONS`.
+- **Compositions since 2015 under the tickers of the time.** The package ships 102 reviewed
+  corrections with their public references (ticker changes, mergers, dates a few sessions off): the
+  list of members contradicts none of the changes since 2015 any more. A history already built keeps its old tickers until `compositions --rebuild --write`.
+  An entry that a later rename and its successor hid (`FOX`, September 2015) is found again.
 
 ## Earlier unreleased changes
 
