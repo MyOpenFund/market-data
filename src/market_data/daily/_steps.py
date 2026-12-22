@@ -370,11 +370,23 @@ def catalog_sizes(config: DailyConfig) -> dict[str, int]:
 
 
 def catalog_exits(
-    identifiers: pa.Table, delistings: Mapping[str, date], daily_code: str
+    identifiers: pa.Table,
+    delistings: Mapping[str, date],
+    daily_code: str,
+    active: Mapping[str, set[str]] | None,
 ) -> dict[str, date]:
     """Instrument → exclusive end date (delisting day + 1) from the daily source's delisting
     evidence (ticker → last day). A ticker maps through the daily source's ``source_symbol``
-    windows valid on its delisting day, never through a ticker label: tickers are reused."""
+    windows valid on its delisting day, never through a ticker label: tickers are reused.
+
+    No exit while the newest active list (``active``: ticker → composite FIGIs) still carries
+    the instrument: its composite FIGI under any ticker (a rename the mapper may not follow), or
+    the delisted ticker without a composite FIGI (nothing says it is another security). No exit
+    at all without an active list. The instrument then stays a member and its gaps are seen."""
+    if active is None:
+        return {}
+    listed = set().union(*active.values())
+    figis = composite_figis(identifiers)
     rows = (
         mapping_rows(identifiers, daily_code)
         .select(["instrument_id", "id_value", "valid_date", "valid_to"])
@@ -385,6 +397,8 @@ def catalog_exits(
         ticker = r["id_value"].split(":", 1)[1]
         day = delistings.get(ticker)
         if day is None or r["valid_date"] > day or (r["valid_to"] and day >= r["valid_to"]):
+            continue
+        if figis.get(r["instrument_id"], set()) & listed or active.get(ticker) == set():
             continue
         # a rename, not an exit: another daily-source window of the instrument runs past the day
         alive = any(

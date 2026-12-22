@@ -32,6 +32,10 @@
   active list gives the member's composite FIGI to other tickers only, or the ticker to another
   composite FIGI, the request is dropped (counted in `skipped_conflict`) and the gap stays (was:
   the prices of the company that took the ticker were stored as the member's, outcome `ok`).
+- **Fix: a renamed catalogue ETF no longer leaves the nightly verdict silently.** An ETF whose
+  ticker is in Massive's inactive list keeps its place while the newest active list still carries
+  it (its composite FIGI under any ticker, or its ticker without one), and when there is no active
+  list: its missing sessions degrade the night (`unmapped` or `missing`).
 
 ## Earlier unreleased changes
 

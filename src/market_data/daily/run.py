@@ -395,8 +395,9 @@ class _Night:
     def members(self, view: StoreView, ctx: Context):
         exits = None
         if "catalog" in self.config.verdict_universe:
+            proofs = self.evidence(ctx)
             exits = _steps.catalog_exits(
-                view.identifiers, self.evidence(ctx).delistings, self.daily.source_code
+                view.identifiers, proofs.delistings, self.daily.source_code, proofs.active
             )
         return _steps.members(
             view,

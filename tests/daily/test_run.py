@@ -1169,3 +1169,58 @@ def test_fallback_asks_a_member_s_ticker_listed_without_a_figi(daily_world):
 def test_ticker_lost(active, lost):
     assert run_module._ticker_lost("XX-B", {"F1"}, active) is lost
     assert run_module._ticker_lost("XX-B", set(), active) is False  # no FIGI to compare
+
+
+def _etf_catalog(world, monkeypatch) -> str:
+    """The ETF ``ETF1`` and AAA published as the two members of the catalogue ``cat1``; ETF1's
+    instrument."""
+    from open_data_store.contracts.standard.market import CATALOG_MEMBERS, INSTRUMENT_PROFILES
+
+    from market_data.daily import _steps
+
+    ids = world.read("instrument_identifiers").to_pylist()
+    (etf,) = {r["instrument_id"] for r in ids if r["id_value"] == "massive:ETF1"}
+    stamp = dict(
+        known_at=datetime.now(UTC),
+        known_at_kind="collected",
+        known_at_basis="load_time",
+        source_code="mof_catalog",
+        valid_date=world.cal.history[0],
+    )
+    both = [etf, world.instrument_of("AAA")]
+    profile = dict(instrument_type="etf", status="active", inception_date=world.cal.history[0])
+    _land(world, INSTRUMENT_PROFILES, [{**stamp, **profile, "instrument_id": i} for i in both])
+    _land(world, CATALOG_MEMBERS, [{**stamp, "catalog_code": "cat1", "instrument_id": i}
+                                   for i in both])  # fmt: skip
+    monkeypatch.setattr(_steps, "catalog_sizes", lambda config: {"cat1": 2})
+    return etf
+
+
+@pytest.mark.parametrize("renamed", [True, False], ids=["renamed", "liquidated"])
+def test_renamed_catalogue_etf_stays_in_the_verdict(daily_world, monkeypatch, renamed):
+    """Massive moves ETF1 to its inactive list. Listed as ETF2 (same composite FIGI, a ticker the
+    mapper refuses to give a second series of the instrument): its session is a gap. Listed
+    nowhere: an exit, as before."""
+    w = daily_world
+    last = w.cal.due[-1]
+    etf = {"ticker": "ETF1", "type": "ETF", "composite_figi": "BBG000SYNE01"}
+    w.massive.extra = ["ETF1"]
+    w.massive.active = [*_listed(), etf]
+    w.catch_up(w.cal.due[-2])
+    instrument = _etf_catalog(w, monkeypatch)
+    w.massive.extra = ["ETF2"] if renamed else []
+    w.massive.active = [*_listed(), *([{**etf, "ticker": "ETF2"}] if renamed else [])]
+    w.massive.inactive = [{**etf, "delisted_utc": f"{w.cal.due[-2].isoformat()}T00:00:00Z"}]
+    result = w.run(
+        deps=_aged_symbols(w),
+        publication_delay=w.cal.delay_until(last),
+        verdict_universe=frozenset({"indices", "catalog"}),
+        verdict_catalogs=("cat1",),
+    )
+    report = _report(w)
+    gaps = [(g["instrument_id"], g["session"], g["cls"]) for g in report["gaps"]]
+    if renamed:
+        assert (result.outcome, report["reasons"]) == ("degraded", ["unmapped"])
+        assert gaps == [(instrument, last.isoformat(), "unmapped")]
+    else:
+        assert (result.outcome, gaps) == ("ok", [])
