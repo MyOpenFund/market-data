@@ -114,21 +114,56 @@ def test_backward_contradictions(spx):
     assert again.contradictions == outcome.contradictions
 
 
-@pytest.mark.parametrize("missing", ["before 2020", "2021", "one row in two"])
-def test_a_first_build_from_a_page_cut_short_is_refused(spx, missing):
-    """The contradictions do not show it: fewer rows, fewer of them."""
+# the four renames since 2015 whose old ticker the page keeps
+RENAMES = tuple(
+    Correction("SPX", day, "rename", old, new, "https://example.com/notice")
+    for day, old, new in (
+        (date(2023, 7, 10), "RE", "EG"),
+        (date(2024, 2, 1), "CDAY", "DAY"),
+        (date(2024, 3, 25), "FLT", "CPAY"),
+        (date(2026, 6, 24), "SATS", "ECHO"),
+    )
+)
+SINCE_2015 = {"since": date(2015, 1, 2), "opened": date(2026, 12, 21), "lag_sessions": 5}
+
+
+@pytest.mark.parametrize("corrections", [(), RENAMES], ids=["as is", "renames corrected"])
+def test_a_first_build_from_a_page_cut_short_is_refused(spx, corrections):
+    """The contradictions do not show it: fewer rows, fewer of them. The entries that the list
+    dates do: 7 or 4 of 190 are not in the whole page, 13 at least without one year."""
     listing, changes = spx
-    left = {
-        "before 2020": [c for c in changes if c.effective.year >= 2020],
-        "2021": [c for c in changes if c.effective.year != 2021],
-        "one row in two": changes[::2],
-    }[missing]
-    options = {"since": date(2015, 1, 2), "opened": date(2026, 12, 21), "lag_sessions": 5}
-    outcome = first_build(SPX, listing, left, (), **options)
-    assert (outcome.status, outcome.compositions) == ("refused", {})
-    assert len(outcome.undated) > 0.08 * 190
-    outcome = first_build(SPX, listing, left, (), **options, max_undated=0.5)
-    assert outcome.status in ("good", "list_late")
+    outcome = first_build(SPX, listing, changes, corrections, **SINCE_2015)
+    assert (outcome.status, len(outcome.undated)) == ("list_late", 4 if corrections else 7)
+    cut = {year: [c for c in changes if c.effective.year != year] for year in range(2015, 2027)}
+    cut["before 2020"] = [c for c in changes if c.effective.year >= 2020]
+    cut["one in two"] = changes[::2]
+    for name, left in cut.items():
+        limits = {"max_contradictions": 1}  # not the reason here
+        outcome = first_build(SPX, listing, left, corrections, **SINCE_2015, **limits)
+        assert (outcome.status, outcome.compositions) == ("refused", {}), name
+        assert len(outcome.undated) >= 13, name
+
+
+def test_a_first_build_from_a_list_without_dates(spx):
+    """The same pages read as the Nasdaq-100 ones: what is left to see that rows are missing."""
+    rule = replace(NDX, low=495, high=520)
+    listing = tuple(replace(m, cik=None, added=None) for m in spx[0])
+    changes = spx[1]
+
+    def status(left, **options) -> str:
+        return first_build(rule, listing, left, (), **SINCE_2015 | options).status
+
+    assert status(changes) == "list_late"
+    since_2015 = [c for c in changes if c.effective.year >= 2015]
+    assert since_2015[0].effective > date(2015, 1, 2)
+    assert status(since_2015) == "refused"  # nothing says what came before its oldest row
+    assert status(since_2015, since=since_2015[0].effective) == "list_late"
+    assert status([c for c in changes if c.effective.year >= 2020]) == "refused"
+    assert status(()) == "refused"
+    # one in two: 43 contradictions for some 260 changes; 7 for 521 in the whole page
+    assert status(changes[::2]) == "refused"
+    assert status(changes[::2], max_contradictions=0.5) == "list_late"
+    assert status(changes, max_contradictions=0.01) == "refused"
 
 
 def test_the_shipped_correction_settles_2026(spx):
@@ -229,13 +264,47 @@ def small(published, changes, listing, opened, corrections=(), **options) -> Out
     return night(SMALL, held(published), changes, listing, opened, corrections, **options)
 
 
-def applied(outcome: Outcome) -> list[str]:
+# the real pages begin long before any first date
+OLDEST = Change(date(2007, 1, 3), "remove", "GONE", "Gone Inc.")
+
+
+def build(changes, listing, corrections=(), since=3, opened=31, rule=SMALL, **options) -> Outcome:
+    """A first build; the limit on the contradictions is for pages of hundreds of rows."""
+    if isinstance(listing, str):
+        listing = members(listing)
+    since, opened = (aug(d) if isinstance(d, int) else d for d in (since, opened))
+    options = {
+        "since": since,
+        "opened": opened,
+        "lag_sessions": 5,
+        "max_contradictions": 1,
+    } | options
+    return first_build(rule, listing, (OLDEST, *changes), corrections, **options)
+
+
+def applied(outcome: Outcome, changes: str = "applied") -> list[str]:
     sign = {"add": "+", "remove": "-"}
-    return [f"{c.effective.day} {sign[c.kind]}{c.symbol}" for c in outcome.applied]
+    return [f"{c.effective.day} {sign[c.kind]}{c.symbol}" for c in getattr(outcome, changes)]
 
 
-def settled(outcome: Outcome, expected: Mapping[int, str], status: str = "good") -> None:
-    assert (outcome.status, outcome.compositions) == (status, held(expected))
+def withdrawn(outcome: Outcome) -> list[str]:
+    return applied(outcome, "withdrawn")
+
+
+def nights(published: Mapping[int, str], *steps, **options) -> list[Outcome]:
+    """Several nights in a row, each (day, page rows, list), landing what each one gives."""
+    outcomes = []
+    for day, changes, listing in steps:
+        outcomes.append(small(published, rows(*changes), listing, day, **options))
+        new = outcomes[-1].compositions.items()
+        published = published | {d.day: " ".join(sorted(c)) for d, c in new}
+    return outcomes
+
+
+def settled(outcome: Outcome, expected: Mapping, status: str = "good") -> None:
+    if not all(isinstance(day, date) for day in expected):
+        expected = held(expected)
+    assert (outcome.status, outcome.compositions) == (status, expected)
 
 
 def blocked(outcome: Outcome, status: str = "conflict") -> None:
@@ -399,12 +468,14 @@ def test_the_page_gives_its_own_row_for_a_rename_days_later():
     assert applied(outcome) == ["12 +NEW", "12 -OLD"]
     settled(small(published | {12: "A NEW"}, rows("12 +NEW -OLD"), "A NEW", 19), {})
     settled(small(published, rows("13 +NEW -OLD"), "A NEW", 18), {})  # the same day
-    # dated after we saw it: the published date stays, the rows are counted
+    # dated after we saw it: the list was early
     outcome = small(published, rows("14 +NEW -OLD"), "A NEW", 18)
-    settled(outcome, {})
-    assert outcome.contradictions == {2026: 2} and outcome.set_aside == rows("14 +NEW -OLD")
-    # announced for the coming days: the composition has NEW already, the list is not early
-    settled(small(published, rows("20 +NEW -OLD"), "A NEW", 14), {})
+    settled(outcome, {13: "A OLD", 14: "A NEW"})
+    assert outcome.set_aside == () and withdrawn(outcome) == ["13 +NEW", "13 -OLD"]
+    # and the same for a date still to come
+    outcome = small(published, rows("20 +NEW -OLD"), "A NEW", 14)
+    settled(outcome, {13: "A OLD"}, "list_early")
+    settled(small(published | {13: "A OLD"}, rows("20 +NEW -OLD"), "A NEW", 20), {20: "A NEW"})
 
 
 # several rows, late rows --------------------------------------------------------------------------
@@ -485,20 +556,160 @@ def test_a_late_row_for_a_symbol_that_has_left():
 
 
 def test_a_date_moved_by_the_page():
-    """Published on the 14th, the page now says the 12th; then the 17th."""
+    """Published on the 14th, the page now says the 12th, or the 17th."""
     published = {10: "A", 14: "A X"}
-    settled(small(published, rows("12 +X"), "A X", 18), {12: "A X"})
-    outcome = small(published, rows("17 +X"), "A X", 18)
-    settled(outcome, {})  # a published entry goes away by a correction only
-    assert outcome.set_aside == rows("17 +X")
+    earlier = small(published, rows("12 +X"), "A X", 18)
+    settled(earlier, {12: "A X"})
+    assert (applied(earlier), withdrawn(earlier)) == (["12 +X"], ["14 +X"])
+    later = small(published, rows("17 +X"), "A X", 18)
+    settled(later, {14: "A", 17: "A X"})
+    assert (applied(later), withdrawn(later)) == (["17 +X"], ["14 +X"])
+    assert (earlier.set_aside, later.set_aside) == ((), ())
+    # the same change at two dates needs nothing between them: here X left, and came in again
+    published = {3: "A", 5: "A X", 10: "A"}
+    settled(small(published, rows("10 -X", "14 +X"), "A X", 14), {14: "A X"})
+    settled(small(published, rows("10 -X", "14 +X"), "A", 13), {})
+    # and an earlier date that is too old to be believed moves nothing
+    published = {3: "A", 19: "A X", 21: "A B X"}
+    outcome = small(published, rows("4 +X", "21 +B"), "A B X", 21)
+    settled(outcome, {})
+    assert outcome.set_aside == rows("4 +X")
 
 
-def test_a_row_withdrawn_by_the_page_stays_until_a_review():
-    """One evening the page said that A had left; the row is gone, the list still has A."""
-    published = {10: "A B", 12: "B"}
-    settled(small({10: "A B"}, rows("12 -A"), "A B", 12), {12: "B"}, "list_late")
-    blocked(small(published, (), "A B", 13))
-    settled(small(published, (), "A B", 13, (fix(12, "ignore_remove", "A"),)), {12: "A B"})
+def test_a_date_moved_too_far_is_not_the_same_change():
+    """Eleven sessions between the 5th and the 20th, twelve between the 6th and the 24th."""
+    published = {3: "A", 5: "A X"}
+    settled(small(published, rows("20 +X"), "A X", 20), {5: "A", 20: "A X"})
+    settled(small({3: "A", 6: "A X"}, rows("24 +X"), "A X", 21), {})  # X is in
+    settled(small({3: "A", 6: "A X"}, rows("24 +X"), "A", 21), {6: "A"})  # denied by the list
+
+
+def test_a_closing_postponed_twice():
+    """A leaves for X on the 12th, then the 14th, then the 20th. The list follows the page."""
+    first, second, third = (12, ["12 +X -A"]), (13, ["14 +X -A"]), (17, ["20 +X -A"])
+    out = nights(
+        {10: "A B"},
+        (*first, "B X"),
+        (*second, "A B"),
+        (14, second[1], "A B"),
+        (*third, "A B"),
+        (19, third[1], "B X"),
+        (20, third[1], "B X"),
+        (31, third[1], "B X"),
+    )
+    settled(out[0], {12: "B X"})
+    settled(out[1], {12: "A B"})
+    assert (applied(out[1]), withdrawn(out[1])) == ([], ["12 +X", "12 -A"])
+    settled(out[2], {14: "B X"}, "list_late")
+    settled(out[3], {14: "A B"})
+    settled(out[4], {}, "list_early")
+    settled(out[5], {20: "B X"})
+    settled(out[6], {})
+
+
+def test_a_ticker_corrected_the_next_day():
+    """ "Y" typed for "X", landed the same evening; the list shows X from the third day."""
+    for line in ("12 +Y -A", "12 +Y -Z"):  # one ticker wrong, or both
+        out = nights(
+            {10: "A B Z"},
+            (12, [line], "A B Z"),
+            (13, ["12 +X -A"], "A B Z"),
+            (14, ["12 +X -A"], "B X Z"),
+        )
+        settled(out[1], {12: "B X Z"}, "list_late")
+        settled(out[2], {})
+    assert (applied(out[1]), withdrawn(out[1])) == (["12 +X", "12 -A"], ["12 +Y", "12 -Z"])
+
+
+@pytest.mark.parametrize("line", ["12 -A", "12 +Z", "12 +Z -A", "11 -A", "12 +Y +Z -A"])
+def test_a_false_row_that_lived_one_night(line):
+    """Landed the evening it was in the page, with a list "late". The next night both pages agree
+    that it did not happen."""
+    out = nights(
+        {10: "A B"}, (12, [line], "A B"), (13, [], "A B"), (14, [], "A B"), (31, [], "A B")
+    )
+    day = int(line.split()[0])
+    assert out[0].status == "list_late" and list(out[0].compositions) == [aug(day)]
+    settled(out[1], {day: "A B"})
+    assert withdrawn(out[1]) == applied(out[0]) and applied(out[1]) == []
+    settled(out[2], {})
+    settled(out[3], {})
+    # it comes back with its row
+    settled(small({10: "A B", day: "A B"}, rows(line), "A B", 14), out[0].compositions, "list_late")
+
+
+def test_the_page_cut_in_half_one_night():
+    """The rows of 12 August are gone on the 13th and back on the 14th."""
+    whole = ["12 +X +Y -A -B"]
+    # the list still late: the night cannot tell it from a false row, and the next one heals
+    out = nights(
+        {10: "A B C"},
+        (12, whole, "A B C"),
+        (13, [], "A B C"),
+        (14, whole, "A B C"),
+        (17, whole, "C X Y"),
+    )
+    settled(out[1], {12: "A B C"})
+    settled(out[2], {12: "C X Y"}, "list_late")
+    settled(out[3], {})
+    # the list up to date: nothing is taken back
+    published = {3: "A B C D", 4: "A B C", 12: "C X Y"}
+    for day in (12, 13, 31):
+        outcome = small(published, (), "C X Y", day)
+        settled(outcome, {})
+        assert outcome.withdrawn == ()
+
+
+def test_an_old_change_is_taken_back_by_a_correction_only():
+    """Landed on the 5th; twelve sessions later the row is gone and the list shows A again."""
+    published = {3: "A B", 5: "B"}
+    settled(small(published, (), "A B", 20), {5: "A B"})
+    blocked(small(published, (), "A B", 21))
+    blocked(small(published, (), "A B", 20, trust_sessions=10))
+    settled(small(published, (), "A B", 21, (fix(5, "ignore_remove", "A"),)), {5: "A B"})
+
+
+def test_the_list_says_nothing_of_what_followed_it():
+    """The list was read before the change (Wikipedia gave the other page only): no evidence."""
+    published = {10: "A B", 13: "B"}
+    blocked(small(published, (), "A B", 14, list_read=aug(12)))
+    settled(small(published, (), "A B", 14, list_read=aug(13)), {13: "A B"})
+
+
+def test_the_list_speaks_of_the_last_change_only():
+    """X in on the 12th and out on the 14th. The page loses both rows: that the list lacks X says
+    nothing of the entry. If it has X, only the exit did not happen."""
+    published = {10: "A", 12: "A X", 14: "A"}
+    settled(small(published, (), "A", 17), {})
+    settled(small(published, (), "A X", 17), {14: "A X"})
+    # a return that the page announces is not that change at another date
+    settled(small({10: "A X", 12: "A"}, rows("19 +X"), "A X", 13), {12: "A X"})
+    settled(small({10: "A X", 12: "A"}, rows("19 +X"), "A", 13), {})
+
+
+def test_one_out_and_one_in_go_together():
+    """B became Z. The page loses the row, the list has both: nothing says that Z came in beside
+    B. With other changes that day each symbol is judged alone."""
+    blocked(small({10: "A B", 12: "A Z"}, (), "A B Z", 13))
+    settled(small({10: "A B", 12: "A Z"}, (), "A B", 13), {12: "A B"})
+    settled(small({10: "A B C", 12: "A Y Z"}, (), "A C Y Z", 13), {12: "A C Y Z"})
+    # renamed on the 12th, and the page announces that it leaves, under its old ticker
+    published = {10: "A OLD", 12: "A NEW"}
+    settled(small(published, rows("20 -OLD"), "A NEW", 13), {})
+    blocked(small(published, rows("20 -OLD"), "A NEW", 20))
+    # an exit of the same day that the page moves is not one of them
+    blocked(small({10: "A B M", 12: "A Z"}, rows("14 -M"), "A B M Z", 13))
+
+
+def test_changes_withdrawn_one_after_the_other():
+    """E left on the 7th and came back on the 14th; of the three rows the page has only that of
+    its next exit left. The night after with the same pages gives the same."""
+    published = {3: "A E", 7: "A", 14: "A E"}
+    outcome = small(published, rows("19 -E"), "A", 17)
+    settled(outcome, {7: "A E"}, "list_early")
+    settled(small({3: "A E", 7: "A E", 14: "A E"}, rows("19 -E"), "A", 17), {}, "list_early")
+    whole = rows("7 -E", "14 +E", "19 -E")  # the page is back
+    settled(small({3: "A E", 7: "A E", 14: "A E"}, whole, "A E", 18), {7: "A"})
 
 
 def test_two_entries_far_apart_miss_an_exit():
@@ -514,10 +725,7 @@ def test_two_entries_far_apart_miss_an_exit():
 def test_two_dates_for_one_entry():
     """The later row counts, as when walking back; what is published stays."""
     changes = rows("12 +X", "14 +X")
-    since, opened = aug(10), aug(18)
-    built = first_build(
-        SMALL, members("A X"), changes, (), since=since, opened=opened, lag_sessions=5
-    )
+    built = build(changes, "A X", since=10, opened=18)
     settled(built, {10: "A", 12: "A", 14: "A X"})
     assert built.contradictions == {2026: 1}
     for published in ({10: "A", 14: "A X"}, {10: "A", 12: "A X"}):
@@ -525,6 +733,10 @@ def test_two_dates_for_one_entry():
         settled(outcome, {})
         assert outcome.contradictions == {2026: 1}
     settled(small({10: "A"}, changes, "A X", 18), {14: "A X"})
+    # five sessions apart at most
+    published = {3: "A", 5: "A X"}
+    settled(small(published, rows("5 +X", "12 +X"), "A X", 14), {})
+    blocked(small(published, rows("5 +X", "13 +X"), "A X", 14))
 
 
 def test_an_old_row_is_not_acted_on_without_a_review():
@@ -570,10 +782,7 @@ def test_one_symbol_in_and_out_on_one_day():
     settled(small({10: "A X"}, changes, "A B X", 12), {12: "A B X"})
     settled(small({10: "A"}, changes, "A B", 12), {12: "A B"})
     blocked(small({10: "A"}, changes, "A B X", 12))
-    since, opened = aug(10), aug(14)
-    built = first_build(
-        SMALL, members("A B X"), changes, (), since=since, opened=opened, lag_sessions=5
-    )
+    built = build(changes, "A B X", since=10, opened=14)
     settled(built, {10: "A X", 12: "A B X"})
     # two share classes, two symbols: nothing special
     settled(small({10: "A UA.C"}, rows("12 +UA -UA.C"), "A UA", 12), {12: "A UA"})
@@ -627,7 +836,7 @@ def test_an_ignored_entry_already_published_is_taken_back():
     blocked(small(published, changes, "A B", 20))
     outcome = small(published, changes, "A B", 20, (fix(12, "ignore_add", "X"),))
     settled(outcome, {12: "A", 14: "A B"})
-    assert outcome.applied == ()
+    assert outcome.applied == () and withdrawn(outcome) == ["12 +X"]
     settled(
         small({10: "A", 12: "A", 14: "A B"}, changes, "A B", 20, (fix(12, "ignore_add", "X"),)), {}
     )
@@ -696,12 +905,16 @@ def test_a_correction_against_what_was_published_that_day():
 
 
 def test_a_ticker_that_goes_back():
-    """X came in, was seen as Y the next day, and is X again: the entry of X two days ago is no
-    reason for a late list."""
+    """X came in and was seen as Y the next day; the list has X again."""
     listing = members("A X", same={"Y": "X"})
     previous = members("A Y", same={"Y": "X"})
     published = {10: "A", 12: "A X", 13: "A Y"}
     outcome = small(published, rows("12 +X"), listing, 14, previous=previous)
+    settled(outcome, {13: "A X"})  # it never was Y
+    # too long ago to be taken back, it is renamed again; the entry of X two days ago is no reason
+    # for a late list
+    options = {"previous": previous, "trust_sessions": 0}
+    outcome = small(published, rows("12 +X"), listing, 14, **options)
     settled(outcome, {14: "A X"}, "renamed")
 
 
@@ -727,10 +940,7 @@ def test_a_rename_of_a_history_built_without_it():
     outcome = small(published, changes, "A B NEW", 31, fixes)
     settled(outcome, {})
     assert [c.symbol for c in outcome.set_aside] == ["OLD", "NEW", "OLD"]
-    since, opened = aug(3), aug(31)
-    built = first_build(
-        SMALL, members("A B NEW"), changes, fixes, since=since, opened=opened, lag_sessions=5
-    )
+    built = build(changes, "A B NEW", fixes, since=3, opened=31)
     settled(built, {3: "A", 5: "A OLD", 12: "A NEW", 31: "A B NEW"})
 
 
@@ -740,10 +950,7 @@ def test_two_renames_on_one_day_may_pass_a_ticker_on():
     settled(small({10: "A UA UA.C"}, (), "A UA UAA", 12, fixes), {12: "A UA UAA"})
     settled(small({10: "A UA UA.C", 12: "A UA UAA"}, (), "A UA UAA", 12, fixes), {})
     changes = rows("5 +UA.C", "20 -UA -UAA")
-    since, opened = aug(3), aug(31)
-    built = first_build(
-        SMALL, members("A"), changes, fixes, since=since, opened=opened, lag_sessions=5
-    )
+    built = build(changes, "A", fixes, since=3, opened=31)
     settled(built, {3: "A UA", 5: "A UA UA.C", 12: "A UA UAA", 20: "A"})
 
 
@@ -774,11 +981,6 @@ def test_corrections_of_another_index_are_not_read():
 
 
 # the first build ----------------------------------------------------------------------------------
-
-
-def build(changes, listing: str, corrections=(), since=3, opened=31, **options) -> Outcome:
-    options = {"since": aug(since), "opened": aug(opened), "lag_sessions": 5} | options
-    return first_build(SMALL, members(listing), changes, corrections, **options)
 
 
 def test_first_build_walks_back_from_the_list():
@@ -832,28 +1034,25 @@ def test_first_build_compares_the_entry_dates_of_the_list():
     def dated(**added: int):
         return tuple(replace(m, added=aug(added.get(m.symbol, 1))) for m in members("A B X"))
 
-    options = {"since": aug(10), "opened": aug(31), "lag_sessions": 5}
     changes = rows("12 +X")
-    settled(first_build(SMALL, dated(X=12), changes, (), **options), {10: "A B", 12: "A B X"})
+    settled(build(changes, dated(X=12), since=10), {10: "A B", 12: "A B X"})
     for fine in (dated(X=14), dated(X=12, B=10)):  # a few days apart; not after the first date
-        assert first_build(SMALL, fine, changes, (), **options).undated == ()
-    outcome = first_build(SMALL, dated(X=12, B=24), changes, (), **options)
+        assert build(changes, fine, since=10).undated == ()
+    outcome = build(changes, dated(X=12, B=24), since=10)
     blocked(outcome, "refused")
     assert [m.symbol for m in outcome.undated] == ["B"]
-    outcome = first_build(SMALL, dated(X=12, B=24), changes, (), **options, max_undated=0.5)
+    outcome = build(changes, dated(X=12, B=24), since=10, max_undated=0.5)
     settled(outcome, {10: "A B", 12: "A B X"})
     assert [m.symbol for m in outcome.undated] == ["B"]
     # the page's row is a few days before the first date: OKTA, 10-30 in one, 11-04 in the other
-    outcome = first_build(SMALL, dated(X=12), rows("7 +X"), (), **options)
+    outcome = build(rows("7 +X"), dated(X=12), since=10)
     settled(outcome, {10: "A B X"})
     assert outcome.undated == ()
 
 
 def test_first_build_outside_the_bounds_is_refused():
-    options = {"since": aug(3), "opened": aug(12), "lag_sessions": 5}
     rule = replace(SMALL, low=3, high=4)
-    outcome = first_build(rule, members("A B C D"), rows("12 -A -B"), (), **options)
-    blocked(outcome, "refused")
+    blocked(build(rows("12 -A -B"), "A B C D", opened=12, rule=rule), "refused")
 
 
 # arguments ----------------------------------------------------------------------------------------
@@ -929,15 +1128,8 @@ def test_nights_with_late_pages_end_on_the_true_history(seed):
                 assert (again.status, again.compositions) == (outcome.status, {})
         day += timedelta(days=1)
     assert outcome.status == "good" and same_history(published, truth)
-    built = first_build(
-        SMALL,
-        members(" ".join(sorted(listing))),
-        tuple(changes),
-        (),
-        since=date(2026, 7, 20),
-        opened=last,
-        lag_sessions=5,
-    )
+    listing = members(" ".join(sorted(listing)))
+    built = build(changes, listing, since=date(2026, 7, 20), opened=last)
     assert built.status == "good" and same_history(built.compositions, truth)
 
 
@@ -953,9 +1145,9 @@ def test_the_night_after_a_first_build_changes_nothing():
             for _ in range(dice.randint(0, 14))
         )
         listing = members(" ".join(dice.sample("ABCDEFGH", dice.randint(2, 8))))
-        options = {"opened": aug(21), "lag_sessions": 5, "trust_sessions": dice.choice((0, 3, 11))}
+        options = {"opened": aug(21), "trust_sessions": dice.choice((0, 3, 11))}
         since = dice.choice(days[:20])
-        built = first_build(SMALL, listing, changes, (), since=since, **options)
+        built = build(changes, listing, since=since, **options)
         if built.compositions:
             accepted += 1
             again = night(SMALL, built.compositions, changes, listing, **options)

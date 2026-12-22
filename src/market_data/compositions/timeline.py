@@ -3,18 +3,29 @@ corrections file).
 
 The dated changes say when, today's list of members checks the result. ``first_build`` walks back
 from the list; ``advance`` then only moves forward from what is published. Two pages that disagree
-beyond the tolerances are a ``conflict`` (``refused`` when many symbols do, or when the size makes
-no sense): no date is given, and what is published stays.
+beyond the tolerances are a ``conflict``: no date is given, and what is published stays.
+``refused`` is a conflict too for the caller, with a stronger suspicion: many symbols disagree, the
+size makes no sense, or the page of changes is cut short. On neither may a caller land anything,
+a snapshot that only refreshes the date included: the next runs count from the newest one.
 
 What is followed
 - The page's rows and the corrections. An ``ignore_*`` correction takes a row out, and takes its
   published change back. A correction for an entry or an exit replaces the dates the page gives
-  for it. A row that disappears from the page takes nothing back: a damaged page looks the same.
+  for it.
 - One row for one entry or exit: of two entries of a symbol without an exit between them (or the
   reverse), the later one. Two changes of one symbol on one day (a share class replaced by
   another under the same ticker) leave it as it was.
 - In date order from the first published date, each change on the composition the earlier ones
   give: an entry and an exit that arrive the same night are both applied.
+
+What happens to a published change without its row, at most ``trust_sessions`` sessions old
+- The page gives the same change at another date within ``trust_sessions`` sessions: it moves
+  there, earlier or later, a coming date included.
+- The list does not show it either: nothing says any more that it happened, it is taken back from
+  its date on (a false row lived one night). It comes back with its row.
+- The list shows it: only the row is missing, it stays, as every older one does. A page cut in
+  half looks the same, and only a correction takes an old change back.
+A rename we saw in the list never had a row: the same rules hold for its exit and entry together.
 
 What is tolerated between the composition and the list
 - late: the list does not show the symbol's last change, which is at most ``lag_sessions``
@@ -33,8 +44,9 @@ What is not followed is in ``Outcome.set_aside``, counted by year in ``contradic
 What the pages cannot say
 - A row missing from the page of changes. ``advance`` sees it in the list the day it matters.
   Walking back nothing contradicts it, unless the list dates its members' entries (S&P 500):
-  those the page does not have are in ``Outcome.undated``, and too many of them, the page cut
-  short, are ``refused``. The Nasdaq-100 list has no dates.
+  those the page does not have are in ``Outcome.undated``, and too many of them are ``refused``.
+  The Nasdaq-100 list has no dates: there, only a page that begins after the first date, or that
+  the list contradicts too often, is known to be cut short.
 """
 
 from __future__ import annotations
@@ -57,6 +69,7 @@ from market_data.index_calendar import RULES
 
 __all__ = [
     "ACTIONS",
+    "MAX_CONTRADICTIONS",
     "MAX_UNDATED",
     "TRUST_SESSIONS",
     "Correction",
@@ -69,9 +82,13 @@ __all__ = [
 # How far from now a page row is believed without a review: the longest usual notice, that of the
 # quarterly S&P 500 changes (announced on a Friday evening for the Monday two weeks later).
 TRUST_SESSIONS = 11
-# Share of the entries dated by the list that the page may lack in a first build. Measured on
-# 2026-12-21: 4 % since 2015 (renames mostly), 10 % with the rows of one year removed.
-MAX_UNDATED = 0.08
+# First build: the share of the entries dated by the list that the page may lack. Measured on the
+# S&P 500 pages of 2026-12-21, since 2015: 3.7 %, or 2.1 % once the renames RE, FLT, CDAY and SATS
+# are corrected; with the rows of any one year removed at least 8.4 %, or 6.8 %.
+MAX_UNDATED = 0.05
+# First build: the share of the changes since the first date that the list may contradict. Same
+# pages: 1.3 %, or 0.6 %.
+MAX_CONTRADICTIONS = 0.03
 _OPPOSITE = {"add": "remove", "remove": "add"}
 _IGNORE = ("ignore_add", "ignore_remove")
 ACTIONS = (*_OPPOSITE, "rename", *_IGNORE)
@@ -185,6 +202,8 @@ class Outcome:
     # first build: the members that came in after its first date, says the list, by an entry the
     # page does not have: the compositions hold them from the first date
     undated: tuple[Listed, ...] = ()
+    # published changes these dates no longer hold: moved to another date, or taken back
+    withdrawn: tuple[Change, ...] = ()
 
 
 @dataclass(frozen=True, order=True)
@@ -265,25 +284,36 @@ class _Sessions:
         """At most ``lag`` sessions apart."""
         return abs(bisect_right(self._days, a) - bisect_right(self._days, b)) <= self._lag
 
+    def same_change(self, a: date, b: date) -> bool:
+        """At most ``trust`` sessions apart: two dates the page may give for one change."""
+        return self.recent(min(a, b), max(a, b))
+
+    def seen(self, day: date) -> bool:
+        """The list was read on ``day`` or later: it may say something about that day."""
+        return day <= self._read
+
 
 class _Book:
     """What is followed for one index at ``opened``, from ``first``, the first date held.
-    ``published``: the changes between the published compositions."""
+    ``published``: the changes between the published compositions, the last one of ``newest``."""
 
     def __init__(
         self,
         rule: IndexPages,
         changes: Iterable[Change],
         corrections: Iterable[Correction],
-        members: Iterable[Listed],
+        listed: Sequence[Listed],
         sessions: _Sessions,
         first: date,
         opened: date,
+        *,
+        previous: Sequence[Listed] = (),
         published: Set[_Key] = frozenset(),
+        newest: date | None = None,
     ) -> None:
         self.sessions, self.first, self.opened = sessions, first, opened
         self._names = {(c.effective, c.kind, c.symbol): c.name for c in changes}
-        self._members = {m.symbol: m.name for m in members}
+        self._members = {m.symbol: m.name for m in (*previous, *listed)}
         mine = [c for c in corrections if c.index_code == rule.index_code]
         self.renames: dict[date, dict[str, str]] = defaultdict(dict)
         for c in mine:
@@ -307,34 +337,94 @@ class _Book:
         rows += [_Row(*key, "review") for key in review if _twin(key) not in review]
         rows += [_Row(*key, "rename") for key in sides if _twin(key) not in sides | review]
         rows.sort()
-        self.published = published - ignored - {_twin(key) for key in review}
-        self.rows: list[_Row] = []  # one per entry or exit
-        self.doubles: list[_Row] = []  # the other dates given for them
-        self._one_date_each([row for row in rows if row.effective <= opened])
-        self.on: dict[date, list[_Row]] = defaultdict(list)
-        for row in self.rows:
-            self.on[row.effective].append(row)
-        self.last = {row.symbol: row for row in sorted(self.rows)}
         self.announced: dict[str, list[_Row]] = defaultdict(list)
         for row in rows:
             if row.effective > opened:
                 self.announced[row.symbol].append(row)
+        rows = [row for row in rows if row.effective <= opened]
+        self.published = published - ignored - {_twin(key) for key in review}
+        members = {m.symbol for m in listed}
+        # one withdrawn, the change before it is the last of its symbol, to look at in its turn
+        while gone := self._withdrawn(rows, members, newest or opened):
+            self.published -= gone
+        self.rows: list[_Row] = []  # one per entry or exit
+        self.doubles: list[_Row] = []  # the other dates given for them
+        self._one_date_each(rows)
+        self.on: dict[date, list[_Row]] = defaultdict(list)
+        for row in self.rows:
+            self.on[row.effective].append(row)
+        self.last = {row.symbol: row for row in sorted(self.rows)}
         dated = {*self.on, *self.renames, *(row.effective for row in self.doubles)}
         self.days = {day for day in dated if first <= day <= opened}
 
-    def _one_date_each(self, rows: Iterable[_Row]) -> None:
-        """Fills ``rows`` and ``doubles``: along the changes of a symbol, published ones included,
-        a run of entries without an exit (or the reverse) is one change dated several times."""
+    def _runs(self, rows: Iterable[_Row]) -> dict[str, list[tuple[str, list[tuple]]]]:
+        """Along the changes of each symbol, published ones included, the runs of entries without
+        an exit between them, or the reverse: one change, dated once or several times. A run is
+        its kind and its dates, each with the row that gives it, None for a published one."""
         lines: dict[str, list[tuple]] = defaultdict(list)
         for day, kind, symbol in self.published:
             lines[symbol].append((day, 0, kind, None))
         for row in rows:
             lines[row.symbol].append((row.effective, 1, row.kind, row))
+        runs = {}
         for symbol, line in lines.items():
             line.sort(key=itemgetter(0, 1))
             # what precedes the first date is not replayed: it replaces nothing after it
-            for (kind, _), run in groupby(line, key=lambda e: (e[2], e[0] >= self.first)):
-                run = list(run)
+            grouped = groupby(line, key=lambda e: (e[2], e[0] >= self.first))
+            runs[symbol] = [
+                (kind, [(d, row) for d, _, _, row in run]) for (kind, _), run in grouped
+            ]
+        return runs
+
+    def _withdrawn(self, rows: Iterable[_Row], members: Set[str], newest: date) -> set[_Key]:
+        """The published changes without a row, not old, that the page dates otherwise or that
+        the list does not show either. A reviewed one is given back by its correction."""
+        rowless = {
+            key
+            for key in self.published - self._names.keys()
+            if self.sessions.recent(key[0], self.opened)
+        }
+        if not rowless:
+            return set()
+        moved: set[_Key] = set()
+        denied: set[_Key] = set()
+        for symbol, runs in self._runs(rows).items():
+            for kind, run in runs:
+                keys = {(day, kind, symbol) for day, row in run if row is None} & rowless
+                if not keys:
+                    continue
+                dates = [
+                    row.effective
+                    for _, row in run
+                    if row and row.source == "page" and self.sessions.recent(row.effective, newest)
+                ]
+                last = run is runs[-1][1]
+                coming = self.announced[symbol][0] if last and symbol in self.announced else None
+                if coming and coming.kind == kind:
+                    dates.append(coming.effective)
+                for key in keys:
+                    if any(self.sessions.same_change(key[0], day) for day in dates[-1:]):
+                        moved.add(key)
+                    elif (
+                        last  # else the list shows a later change, and nothing about this one
+                        and self.sessions.seen(key[0])
+                        and (symbol in members) != (kind == "add")
+                    ):
+                        denied.add(key)
+        # One out and one in are one change, a rename or a replacement: both go or none does. Else
+        # a company renamed days before it leaves would be there under its two tickers.
+        for left in (rowless, rowless - moved):
+            for day in {day for day, *_ in moved | denied}:
+                pair = {key for key in left if key[0] == day}
+                if sorted(kind for _, kind, _ in pair) == ["add", "remove"]:
+                    if not pair <= moved | denied:
+                        moved, denied = moved - pair, denied - pair
+        return moved | denied
+
+    def _one_date_each(self, rows: Iterable[_Row]) -> None:
+        """Fills ``rows`` and ``doubles``: one date for each entry and each exit."""
+        for symbol, runs in self._runs(rows).items():
+            for kind, run in runs:
                 given = [row for *_, row in run if row is not None]
                 renamed = [row for row in given if row.source == "rename"]
                 reviewed = [row for row in given if row.source == "review"]
@@ -439,6 +529,7 @@ def _outcome(
     held: Mapping[date, frozenset[str]] | None = None,
     applied: Iterable[_Key] = (),
     undated: Iterable[Listed] = (),
+    withdrawn: Iterable[_Key] = (),
 ) -> Outcome:
     symbols = {m.symbol for m in listed}
     set_aside = book.named({row.key for row in aside})
@@ -453,6 +544,7 @@ def _outcome(
         contradictions=dict(Counter(c.effective.year for c in set_aside)),
         set_aside=set_aside,
         undated=tuple(undated),
+        withdrawn=book.named(withdrawn),
     )
 
 
@@ -481,6 +573,7 @@ def first_build(
     list_read: date | None = None,
     trust_sessions: int = TRUST_SESSIONS,
     max_undated: float = MAX_UNDATED,
+    max_contradictions: float = MAX_CONTRADICTIONS,
 ) -> Outcome:
     """The compositions at ``since`` and at every later date with a change, walking back from
     today's list. ``opened`` is the last session whose opening is not after the run's clock;
@@ -516,7 +609,7 @@ def first_build(
     for day in reversed(days[1:]):
         held[day] = frozenset(state)
         for row in book.on.get(day, ()):
-            if row.source != "rename" and row.shown(state):
+            if row.source != "rename":
                 _put(state, _OPPOSITE[row.kind], row.symbol)
         _rename(state, {new: old for old, new in book.renames.get(day, {}).items()})
     held = {since: frozenset(state)} | dict(sorted(held.items()))
@@ -524,7 +617,13 @@ def first_build(
     aside = book.not_followed(held)
     moves = {move for last, day in pairwise(held) for move in _moves(held[last], held[day], day)}
     undated, dated = book.undated(listed)
-    if not _plausible(rule, members, listed) or len(undated) > max_undated * dated:
+    given = sum(row.effective >= since for row in (*book.rows, *book.doubles))
+    if (
+        not _plausible(rule, members, listed)
+        or since < min((c.effective for c in changes), default=opened)
+        or len(undated) > max_undated * dated
+        or len(aside) > max_contradictions * given
+    ):
         return _outcome(book, "refused", members, listed, aside, undated=undated)
     unfit = any(row.source != "page" for row in {*aside} - {*book.doubles})
     if doubtful or unfit or book.unsettled(aside, moves, days[-1]):
@@ -566,8 +665,18 @@ def advance(
     sessions = _Sessions(rule.index_code, newest, opened, list_read, *limits)
     turns = {day: _moves(published[last], published[day], day) for last, day in pairwise(dates)}
     every_turn = {move for moves in turns.values() for move in moves}
-    known = (*previous, *listed)
-    book = _Book(rule, changes, corrections, known, sessions, first, opened, every_turn)
+    book = _Book(
+        rule,
+        changes,
+        corrections,
+        listed,
+        sessions,
+        first,
+        opened,
+        previous=previous,
+        published=every_turn,
+        newest=newest,
+    )
 
     state, timeline = set(published[first]), {}
     for day in sorted(book.days | published.keys()):
@@ -609,7 +718,8 @@ def advance(
             applied |= {(opened, "remove", *gone), (opened, "add", *came)}
     if unexplained or unsettled:
         return _outcome(book, "conflict", expected, listed, aside)
-    return _outcome(book, status, expected, listed, aside, held, applied)
+    withdrawn = every_turn - moves
+    return _outcome(book, status, expected, listed, aside, held, applied, (), withdrawn)
 
 
 def _renamed(
