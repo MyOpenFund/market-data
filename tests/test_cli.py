@@ -2040,6 +2040,23 @@ def test_compositions_first_date_and_correction(env, run, wiki, monkeypatch, tmp
     assert held["SPX", ago(45)] == {"AAA", "LEFT"} and held["NDX", ago(45)] == {"AAA"}
 
 
+def test_compositions_name_what_completes_a_history(env, run, wiki, capsys):
+    assert run("compositions", "--write", "--since", str(ago(45))) == EXIT_OK
+    assert publish_pending(env["cfg"]).exit_code == 0
+    assert "cut_short" not in capsys.readouterr().out
+    assert run("compositions", "--write") == EXIT_OK
+    said = capsys.readouterr()
+    assert " history_cut_short=SPX,NDX(--rebuild) " in said.out
+    assert f"SPX: the history in the store begins on {ago(45)}, after {ago(60)}" in said.err
+    assert f"compositions --rebuild --write --since {ago(60)} completes it" in said.err
+    assert run("compositions", "--rebuild", "--write", "--since", str(ago(60))) == EXIT_OK
+    assert publish_pending(env["cfg"]).exit_code == 0
+    assert run("compositions", "--write") == EXIT_OK
+    said = capsys.readouterr()
+    assert "cut_short" not in said.out and "begins on" not in said.err
+    assert min(day for _, day in published(env)) == ago(60)
+
+
 def test_compositions_compared_with_a_file_source(env, run, wiki, monkeypatch, capsys):
     """Wikipedia's rows since two months ago, a file source that goes back more than a year: the
     default first date does not follow ``MOF_COMPOSITIONS_SINCE``, set after the export."""

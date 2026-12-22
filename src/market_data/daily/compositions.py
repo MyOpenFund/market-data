@@ -201,7 +201,8 @@ class CompositionStep:
         withdrawn = {
             f"composition_withdrawn_{code}_{len(names)}" for code, names in report.withdrawn.items()
         }
-        return {*report.reasons, *withdrawn}
+        short = {f"composition_history_cut_short_{code}_see_rebuild" for code in report.short}
+        return {*report.reasons, *withdrawn, *short}
 
     def lines(self) -> list[str]:
         """The notification's: ``SPX +LNG +ROIV -ARE -MOS``. Public tickers; with

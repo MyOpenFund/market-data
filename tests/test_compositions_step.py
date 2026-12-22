@@ -859,8 +859,17 @@ def test_killed_between_two_batches(nights, monkeypatch, after):
             nights.compute(at(7), max_batch_rows=5)
     nights.store.publish(nights.landing, nights.clock())
     assert nights.said() == dict([(6, "A B C D"), (7, "A B C D E")][-after:])
-    assert nights.run(10).status == {"SPX": "good"}
-    nights.run(11, rebuild=True)
+    # nothing else would ever say it: each later run names what completes it, and stays "ok"
+    for day in (10, 11):
+        report = nights.run(day)
+        assert report.status == {"SPX": "good"}
+        assert report.short == {"SPX": aug(8 - after)}
+        assert nights.result.outcome == "ok"
+        assert "history_cut_short=SPX(--rebuild)" in nights.result.line()
+    assert nights.compute(at(11), write=False).short == report.short  # a dry run too
+    report = nights.run(11, rebuild=True)
+    assert (report.short, "cut_short" in nights.result.line()) == ({}, False)
+    assert nights.run(12).short == {}
     assert nights.said() == {3: "A B", 5: "A B C", 6: "A B C D", 7: "A B C D E"}
     for day in (3, 5, 6, 7):
         assert nights.known(aug(day)) == {(OPENING, opening(day))}, day
@@ -888,6 +897,26 @@ def test_links_follow_every_index_and_keep_names_private(tmp_path):
     nights.daily("QUIET quiet 2026-08-07")
     assert nights.run(10).unresolved_today == ()
     assert nights.landed == {"instrument_identifiers": 1}
+
+
+def test_a_history_that_begins_after_the_first_date(tmp_path):
+    """A first date moved back since: the store cannot have what comes before. Moved forward, or a
+    first build that begins on it, session or not: nothing to say."""
+    nights = Nights(tmp_path, rules=(SMALL, SMALL_NDX), since=aug(8))  # a Saturday
+    nights.page("A B")
+    nights.page("A M", rule=SMALL_NDX)
+    assert nights.run(10, rules=(SMALL,)).short == {}
+    nights.run(11, rules=(SMALL_NDX,), since=aug(3))
+    assert nights.run(12).short == {}
+    assert nights.run(12, since=aug(10)).short == {}
+    assert nights.run(13, since=aug(3)).short == {"SPX": aug(8)}
+    # said too when a page is refused, or when the two disagree
+    nights.wiki.down()
+    assert nights.run(14, since=aug(3)).short == {"SPX": aug(8)}
+    nights.wiki.down(None)
+    nights.page("A B X Y")
+    report = nights.run(17, since=aug(3))
+    assert (report.status["SPX"], report.short) == ("conflict", {"SPX": aug(8)})
 
 
 def test_the_members_without_an_instrument_by_year(tmp_path):

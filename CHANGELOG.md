@@ -61,6 +61,9 @@
 - **`compositions --compare`**: every composition of your file sources since 2015 against Wikipedia's
   of the same date, by instrument, whatever the first date of Wikipedia's in the store. Asks nothing,
   lands nothing; counts by index and year, names in the private run directory only.
+- **A composition history cut short is said**: when the store's begins after `MOF_COMPOSITIONS_SINCE`
+  (a first build killed on its way, or a date moved back), on the command's line and in the notes of
+  the night, with what completes it (`--rebuild`). It degrades nothing.
 
 ## Earlier unreleased changes
 

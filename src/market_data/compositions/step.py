@@ -240,6 +240,9 @@ class IndexRun:
     unavailable: bool = False  # a page asked was not read, also when what is left is a conflict
     unusable: bool = False  # the newest page was read, and cannot be used
     first: bool = False  # these rows are the first of the index
+    # the oldest composition of the store, when it is after the first date asked: a first build
+    # killed between two batches (the newest are landed first), or a date moved back since
+    short: date | None = None
     pages: tuple[tuple[str, int, datetime], ...] = ()  # title, revision, when read
     problems: tuple[str, ...] = ()  # page titles and reasons
     outcome: Outcome | None = None
@@ -346,7 +349,12 @@ class _Index:
         answers = {read.title: (asked or {}).get(read.title) for read in reads}
         problems = [said for said in answers.values() if isinstance(said, str)]
         problems += [read.unusable for read in reads if read.unusable]
-        common: dict[str, Any] = {"unusable": any(read.unusable for read in reads)}
+        oldest = min(self.published, default=shared.since)
+        common: dict[str, Any] = {
+            "unusable": any(read.unusable for read in reads),
+            # built again, the history gets its beginning
+            "short": oldest if oldest > shared.since and not shared.rebuild else None,
+        }
         if tonight is None:
             absent = [
                 f"Wikipedia page {read.title!r}: no usable answer in the archive"

@@ -303,7 +303,7 @@ class StepResult:
     extra_reasons: tuple[str, ...] = ()
     # settings that shape the rows (a build's ``volume_rounding``): on the line and the record, so
     # a rebuild under another setting can be told apart (it conflicts with published rows). For
-    # ``compositions``: the status of each index
+    # ``compositions``: the status of each index, and those whose history is cut short
     parameters: Mapping[str, str] = field(default_factory=dict)
     # counts by index and year: on the record only, too many for the line (``compositions``)
     by_year: Mapping[str, Mapping[str, Mapping[str, int]]] = field(default_factory=dict)
@@ -1135,6 +1135,8 @@ class CompositionReport:
     # published entries and exits moved to another date or taken back, with their dates
     withdrawn: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     unusable: tuple[str, ...] = ()  # the indices whose newest page was read, and cannot be used
+    # the first composition of the store, where it is after the first date asked (``--rebuild``)
+    short: Mapping[str, date] = field(default_factory=dict)
     reasons: tuple[str, ...] = ()  # the step-level ones
     problems: tuple[str, ...] = field(default=(), repr=False)  # why a page was not used
     unresolved_today: tuple[str, ...] = field(default=(), repr=False)  # private: current members
@@ -1307,6 +1309,7 @@ def compositions(
         members_by_year=worked.by_year,
         withdrawn={code: i.withdrawn for code, i in indices.items() if i.withdrawn},
         unusable=tuple(code for code, i in indices.items() if i.unusable),
+        short={code: i.short for code, i in indices.items() if i.short},
         reasons=tuple(reason for reason, holds in reasons.items() if holds),
         problems=tuple(f"{code}: {p}" for code, i in indices.items() for p in i.problems),
         unresolved_today=_compositions.unresolved_today(worked.links, worked.clock),
@@ -1322,6 +1325,8 @@ def compositions(
         "unresolved_members": report.unresolved,
         "unresolved_today": len(report.unresolved_today),
     }
+    # a note, not a reason: what is published is right, its past is missing
+    short = {"history_cut_short": f"{','.join(report.short)}(--rebuild)"} if report.short else {}
     result = StepResult(
         "compositions",
         summarize_safely(run_id, started_at=started, written=written),
@@ -1330,7 +1335,7 @@ def compositions(
         counts,
         run,
         extra_reasons=report.reasons,
-        parameters=report.status,
+        parameters=dict(report.status) | short,
         by_year=_by_year(worked),
     )
     return result, report

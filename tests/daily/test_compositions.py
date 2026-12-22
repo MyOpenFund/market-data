@@ -212,6 +212,21 @@ def test_a_withdrawn_entry_is_said(spx):
     assert spx.night(due[-1], ntfy_max_names=0).exit_code == 0
 
 
+def test_a_history_cut_short_is_said_every_night(spx):
+    """A first build killed on its way leaves its newest dates; the nights that follow are good."""
+    due = spx.world.cal.due
+    priced(spx, 3)
+    assert spx.night(due[-2]).exit_code == 0
+    assert not [note for note in spx.report()["notes"] if "cut_short" in note]
+    result = spx.night(due[-1], compositions_since=due[-40])
+    report = spx.report()
+    assert (result.outcome, report["composition_status"]) == ("ok", {"SPX": "good"})
+    assert "composition_history_cut_short_SPX_see_rebuild" in report["notes"]
+    line = next(step for step in report["steps"] if step.startswith("compositions: "))
+    assert "history_cut_short=SPX(--rebuild)" in line
+    assert "composition_history_cut_short_SPX_see_rebuild" in result.report_paths[1].read_text()
+
+
 def test_no_name_in_the_notification_when_it_must_not_have_any(spx):
     priced(spx)
     spx.page("AAA BBB CCC", (spx.world.cal.due[-1], "+DDD"))

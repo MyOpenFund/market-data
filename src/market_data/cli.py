@@ -595,6 +595,14 @@ def _compositions(args: argparse.Namespace, run_id: str, started: datetime) -> p
             client.close()
     for problem in report.problems:  # page titles and reasons
         print(f"compositions: {problem}", file=sys.stderr)
+    since = settings["since"]
+    for code, first in report.short.items():
+        print(
+            f"compositions: {code}: the history in the store begins on {first}, after {since} (a "
+            "first build cut short, or an earlier first date asked since): compositions --rebuild "
+            f"--write --since {since} completes it",
+            file=sys.stderr,
+        )
     return result
 
 

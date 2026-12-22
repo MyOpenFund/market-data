@@ -459,6 +459,12 @@ Otherwise:
   as `set_aside`): `market-data compositions --rebuild --write` walks back again. What differs is
   restated with today's date of knowledge.
 
+**A history cut short.** A first build lands its newest dates first: killed on its way, it leaves a store
+that goes on from there without its past. Each later run then says so, without degrading:
+`history_cut_short=SPX(--rebuild)` on the line, `composition_history_cut_short_SPX_see_rebuild` in the
+notes of the night's report. So it does when `MOF_COMPOSITIONS_SINCE` was moved back since. The same
+`market-data compositions --rebuild --write` completes the past.
+
 `--rebuild` with the same `--since` changes nothing that is right already. With an earlier
 `--since`, the dates it adds are history, known at their own opening: a read as of a past night then
 finds compositions that it did not find that night.
