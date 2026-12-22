@@ -21,3 +21,4 @@ stable. `tests/test_public_api.py` imports every name listed here.
 
 - `market-data profiles [--catalog CODE] [--ncen-quarter YYYYqN] [--series-year YEAR]
   [--identifiers FILE] [--write]`.
+- `market-data compositions [--index SPX NDX] [--since DATE] [--from-archive] [--rebuild] [--write]`.

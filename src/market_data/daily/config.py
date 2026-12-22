@@ -12,7 +12,10 @@ from typing import Any
 
 from open_data_store.market.membership import DEFAULT_STALENESS_DAYS
 
+from market_data.compositions.pages import INDEX_PAGES, SOURCE, IndexPages, user_agent_from_env
 from market_data.compositions.step import FILL_DAYS
+
+OFF = "off"  # ``MOF_DAILY_COMPOSITIONS``: the night reads no composition itself
 
 
 class ConfigError(ValueError):
@@ -167,7 +170,19 @@ _SPEC: dict[str, tuple[str, str | None, Callable[[str], Any], str]] = {
     ),
     "dump_retention_days": ("MOF_DAILY_DUMP_RETENTION_DAYS", "30", _int(1), "integer >= 1"),
     "ntfy_max_names": ("MOF_DAILY_NTFY_MAX_NAMES", "5", _int(0), "integer >= 0"),
-    # read by ``market-data compositions`` (``composition_settings``)
+    "compositions": (
+        "MOF_DAILY_COMPOSITIONS",
+        OFF,
+        _choice(OFF, SOURCE),
+        f"{OFF} or {SOURCE}",
+    ),
+    "compositions_conflict_sessions": (
+        "MOF_COMPOSITIONS_CONFLICT_SESSIONS",
+        "5",
+        _int(0),
+        "integer >= 0",
+    ),
+    # read by ``market-data compositions`` too (``composition_settings``)
     "compositions_since": ("MOF_COMPOSITIONS_SINCE", "2015-01-01", _date, "a date, YYYY-MM-DD"),
     "compositions_lag_sessions": ("MOF_COMPOSITIONS_LAG_SESSIONS", "5", _int(0), "integer >= 0"),
     "compositions_refresh_days": (
@@ -211,6 +226,8 @@ class DailyConfig:
     publish_lock_wait_s: float
     dump_retention_days: int
     ntfy_max_names: int
+    compositions: str  # OFF, or the source the night reads the index members from
+    compositions_conflict_sessions: int
     compositions_since: date  # first date of a first build
     compositions_lag_sessions: int
     compositions_refresh_days: int
@@ -234,7 +251,38 @@ class DailyConfig:
         values, errors = _read(source, _SPEC)
         if errors:
             raise ConfigError("invalid daily-job configuration: " + "; ".join(errors))
-        return cls(**values)
+        config = cls(**values)
+        errors = config.composition_errors()
+        if config.compositions != OFF:
+            try:
+                user_agent_from_env(source)
+            except ValueError as exc:  # names the variable, never its value
+                errors.append(str(exc))
+        if errors:
+            raise ConfigError("invalid daily-job configuration: " + "; ".join(errors))
+        return config
+
+    def composition_rules(self) -> list[IndexPages]:
+        """The checked indices whose members Wikipedia gives."""
+        return [INDEX_PAGES[code] for code in self.verdict_indices if code in INDEX_PAGES]
+
+    def composition_errors(self) -> list[str]:
+        """Settings that make no sense together: the compositions would be read, and used by
+        nothing. Empty while they are not read."""
+        if self.compositions == OFF:
+            return []
+        errors = []
+        if self.snapshot_precedence and SOURCE not in self.snapshot_precedence:
+            errors.append(
+                f"MOF_DAILY_SNAPSHOT_PRECEDENCE: must include {SOURCE} (last) while "
+                f"MOF_DAILY_COMPOSITIONS is {SOURCE}, else its compositions are ignored"
+            )
+        if not self.composition_rules():
+            errors.append(
+                f"MOF_DAILY_COMPOSITIONS: {SOURCE} gives {' and '.join(INDEX_PAGES)}, and "
+                "MOF_DAILY_VERDICT_INDICES has neither"
+            )
+        return errors
 
 
 def _read(source: Mapping[str, str], names: Iterable[str]) -> tuple[dict[str, Any], list[str]]:

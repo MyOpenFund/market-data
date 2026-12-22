@@ -163,3 +163,14 @@ def test_unresolved_members_counted() -> None:
     verdict = replace(_verdict([]), reasons=("members_unresolved",), unresolved=3)
     _, body, _ = ntfy_message("degraded", verdict, None, 5)
     assert "members_unresolved 3" in body
+
+
+def test_index_changes_below_the_body_whatever_the_outcome() -> None:
+    lines = ["SPX +LNG +ROIV -ARE -MOS", "NDX t_0123456789abcdef0123"]
+    assert ntfy_message("ok", None, None, 5, lines) == (
+        "market-data: ok", "ok\nSPX +LNG +ROIV -ARE -MOS", "min")  # fmt: skip
+    rows = [("a", date(2026, 1, 5), "missing", "AAA")]
+    _, body, prio = ntfy_message("degraded", _verdict(rows), None, 5, lines)
+    assert body.splitlines()[-1] == "SPX +LNG +ROIV -ARE -MOS" and prio == "high"
+    _, body, prio = ntfy_message("error", None, "OSError", 5, lines)
+    assert (body, prio) == ("error: OSError\nSPX +LNG +ROIV -ARE -MOS", "urgent")

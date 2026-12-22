@@ -13,12 +13,13 @@ import shlex
 import shutil
 import subprocess
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from open_data_store.config import StoreConfig
+from open_data_store.contracts.base import Contract
 from open_data_store.contracts.standard.market import (
     CORPORATE_ACTIONS,
     FETCH_LOG,
@@ -176,11 +177,13 @@ def publish_market(
     retries: int,
     wait_s: float,
     sleep: Callable[[float], None] = time.sleep,
+    tables: Sequence[str] | None = None,
 ) -> PublishReport:
-    """Publish the market tables, waiting out a busy publisher lock; raise on anything but clean."""
+    """Publish the market tables (``tables``: those of the run, ``MARKET_TABLES`` when None),
+    waiting out a busy publisher lock; raise on anything but clean."""
     attempt = 0
     while True:
-        rep = publish_pending(cfg, tables=MARKET_TABLES)
+        rep = publish_pending(cfg, tables=MARKET_TABLES if tables is None else tables)
         if rep.fatal != LOCK_BUSY:
             break
         if attempt >= retries:
@@ -198,8 +201,11 @@ def publish_market(
     return rep
 
 
-def fingerprint_mismatches(store: Store) -> FingerprintCheck:
-    """Compare the installed market contracts with the approvals in the catalogue (read-only).
+def fingerprint_mismatches(
+    store: Store, contracts: Sequence[Contract] | None = None
+) -> FingerprintCheck:
+    """Compare the installed market contracts (``MARKET_CONTRACTS`` when None) with the approvals
+    in the catalogue (read-only).
 
     `unapproved` lists contracts with no approved row for their (name, major): they cannot
     publish. `differs` lists approved majors whose installed fingerprint matches no approved row:
@@ -214,7 +220,7 @@ def fingerprint_mismatches(store: Store) -> FingerprintCheck:
     for name, major, fp in rows:
         approved.setdefault((name, major), set()).add(fp)
     out = FingerprintCheck()
-    for c in MARKET_CONTRACTS:
+    for c in MARKET_CONTRACTS if contracts is None else contracts:
         fps = approved.get((c.name, c.major))
         if not fps:
             out.unapproved.append(c.table_name)

@@ -197,3 +197,24 @@ def test_issue_ticker_token_refused(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="issues") as e:
         write_daily_report(tmp_path, "r", d)
     assert TOKEN not in str(e.value)
+
+
+def test_composition_keys(tmp_path: Path) -> None:
+    status = {"NDX": "good", "SPX": "list_late"}
+    changes = {"SPX": ["+BRK.B", "+LNG 2026-12-18", "-ARE"]}
+    data = _data() | {"composition_status": status, "composition_changes": changes}
+    js, md = write_daily_report(tmp_path, "r4", data)
+    assert json.loads(js.read_text())["composition_changes"] == changes
+    assert "- Compositions: NDX good; SPX list_late +BRK.B +LNG 2026-12-18 -ARE" in md.read_text()
+    off = _data() | {"composition_status": {}, "composition_changes": {}}
+    _, md = write_daily_report(tmp_path, "r5", off)
+    assert "Compositions" not in md.read_text()  # the step off: as before
+    for key, bad in (
+        ("composition_status", {"SPX": "two words"}),
+        ("composition_status", ["good"]),
+        ("composition_changes", {"SPX": "+LNG"}),
+        ("composition_changes", {"SPX": ["LNG"]}),
+        ("composition_changes", {"SPX": [f"+{TOKEN}"]}),
+    ):
+        with pytest.raises(ValueError, match=key):
+            write_daily_report(tmp_path, "r6", data | {key: bad})

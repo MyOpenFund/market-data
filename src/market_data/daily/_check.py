@@ -12,9 +12,10 @@ from typing import TYPE_CHECKING
 
 from market_data.adapters import massive as _massive_module
 from market_data.adapters import tiingo as _tiingo_module
-from market_data.daily import _steps
+from market_data.compositions.pages import user_agent_from_env
+from market_data.daily import _steps, compositions
 from market_data.daily._steps import PreconditionError
-from market_data.daily.config import DailyConfig
+from market_data.daily.config import OFF, ConfigError, DailyConfig
 from market_data.daily.exceptions import ExceptionsFileError, load_exceptions
 from market_data.resolve.mapping import MANUAL_MAPPING_ENV
 
@@ -42,6 +43,30 @@ def _hard_links(path: Path) -> bool:
         return True
     except OSError:
         return False
+
+
+def _composition_problems(
+    config: DailyConfig, deps: DailyDeps, source: Mapping[str, str]
+) -> list[str]:
+    """What would refuse the night's composition step (nothing is asked of Wikipedia)."""
+    problems = config.composition_errors()
+    try:
+        user_agent_from_env(source)
+    except ValueError as exc:  # names the variable, never its value
+        problems.append(str(exc))
+    try:
+        compositions.corrections(config)
+    except ConfigError as exc:
+        problems.append(str(exc))
+    try:
+        missing = compositions.unapproved(deps.store_config)
+    except Exception:  # noqa: BLE001 - said already: the catalogue is unreachable
+        missing = []
+    if missing:
+        problems.append(
+            f"compositions: contracts not approved in the catalogue: {', '.join(missing)}"
+        )
+    return problems
 
 
 def check(
@@ -112,6 +137,8 @@ def check(
                 _steps.check_preconditions(view, code)
             except PreconditionError as exc:
                 problems.append(f"preconditions: {exc}")
+    if config.compositions != OFF:
+        problems += _composition_problems(config, deps, source)
     try:
         load_exceptions(config.exceptions_path)
     except ExceptionsFileError as exc:

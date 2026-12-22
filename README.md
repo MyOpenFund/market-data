@@ -81,6 +81,7 @@ source only. Errors are `ApiError` subclasses (`MissingKeyError`, `UnknownInstru
 | `MOF_MARKET_MANUAL_MAPPING` | `map` | Optional path to a reviewed CSV (`source_code`, `source_symbol`, `instrument_id` or `composite_figi`, `valid_date`, `valid_to`, `link_reason`) that overrides the automatic mapping for the series it names. Private. |
 | `MOF_MARKET_VOLUME_ROUNDING` | Massive and Tiingo adapters | How a decimal (fractional-share) volume becomes the store's whole-share `volume`: `nearest` (default, ties to even), `floor`, or `reject` (the row is kept out as `bad_volume`, the behaviour before 0.1.2). The raw archive keeps the exact value. Pick it once per store: a rebuild under another rule conflicts with published rows. |
 | `MOF_SEC_USER_AGENT` | `profiles` | Required by `profiles`: the User-Agent the SEC's fair-access policy asks for, a name and a contact address (e.g. `Jane Doe jane@example.org`). Never defaulted, never logged. |
+| `MOF_WIKIPEDIA_USER_AGENT` | `compositions`, `daily` with `MOF_DAILY_COMPOSITIONS=wikipedia` | Required to ask Wikipedia: the User-Agent Wikimedia's policy asks for, a tool name and a contact (e.g. `my-market-store/1.0 (jane@example.org)`). Never defaulted, never logged. |
 | `MOF_MARKET_STATE_DIR` | Tiingo adapter | Where the provider quota state is kept across runs (`off` disables it). Default: the user cache directory + `myopenfund/market-data`. |
 | `OPEN_DATA_STORE_DATA_ROOT` | CLI, `prices(profile="server")` | The store's data root; batches are dropped in its `landing/` (default for `--landing`). |
 | `OPEN_DATA_STORE_CATALOG` | CLI, `prices(profile="server")` | The store's catalogue (published identifiers, coverage reads). |
@@ -111,6 +112,8 @@ between the steps that read the store:
    published mapping), publish;
 3. `index-reference --export DIR --public-changes FILE... --write`, publish (after `map`, before
    `report`; rerun it each quarter, see below);
+   Without an export, `compositions --write`, publish (after `map`) gives the members of the
+   S&P 500 and the Nasdaq-100 (see "Index compositions from Wikipedia");
 4. `report --index CODE --write` (with `--precedence my_export massive` once a provider
    overlaps the history: two sources for one instrument and session refuse a coverage without
    it).
@@ -309,6 +312,15 @@ has no price, so the next run asks it again. Any other 401 or 403 stays an error
 default schedule and delay the session is asked after 22:00 ET, when its trade date is over: a
 403 there, even this one (Massive later than usual), stays an error.
 
+**Index members from Wikipedia.** With `MOF_DAILY_COMPOSITIONS=wikipedia` (off by default: it
+calls a third party under your contact) a first step reads the members of the S&P 500 and the
+Nasdaq-100, lands and publishes them before the night takes its clock, then links them to
+instruments again after the night's map: a member that enters today is judged tonight. See "Index
+compositions from Wikipedia", which also says what the report and the notification show. The job
+refuses to start, before any request, when `MOF_WIKIPEDIA_USER_AGENT` is missing, when
+`MOF_DAILY_SNAPSHOT_PRECEDENCE` is set without `wikipedia`, or when `MOF_DAILY_VERDICT_INDICES` has
+neither index; `daily --check` says the same.
+
 **First watched night.** A member lacking a price before the junction (the export's last session
 to the daily source's first) may make the first dry run show `session_not_published` cells and
 the first `--write` ask Massive for a few earlier sessions; this resolves itself.
@@ -345,6 +357,12 @@ to take the default (a variable set but empty is an error for those that have on
 | `MOF_DAILY_PUBLISH_LOCK_WAIT_S` | `300` | finite number > 0 | Seconds between those retries. |
 | `MOF_DAILY_DUMP_RETENTION_DAYS` | `30` | integer >= 1 | Days the catalogue dumps are kept. |
 | `MOF_DAILY_NTFY_MAX_NAMES` | `5` | integer >= 0 | Most names listed in a notification (0: counts only). |
+| `MOF_DAILY_COMPOSITIONS` | `off` | off or wikipedia | `wikipedia`: each night reads the members of the checked indices that Wikipedia gives (`SPX`, `NDX`). |
+| `MOF_COMPOSITIONS_SINCE` | `2015-01-01` | a date, YYYY-MM-DD | First date of the first build of an index; of no effect once the store holds one (`compositions --rebuild` starts again). Next to an export of your own: the first session after its newest composition. |
+| `MOF_COMPOSITIONS_LAG_SESSIONS` | `5` | integer >= 0 | Sessions the list of members may take to show a dated change, its own day included. |
+| `MOF_COMPOSITIONS_CONFLICT_SESSIONS` | `5` | integer >= 0 | A conflict between the two pages of an index that lasts more sessions than this degrades the night (`composition_conflict`). |
+| `MOF_COMPOSITIONS_REFRESH_DAYS` | `7` | integer in 1..30 | Days without a change after which the same members are dated again, when both pages were read. |
+| `MOF_COMPOSITIONS_CORRECTIONS` | unset | path | Your own reviewed corrections, added to those of the package. |
 | `MOF_MARKET_EXCEPTIONS` | unset | path | Reviewed exceptions file (below). Unset: no exceptions. The NAS recipe sets it. |
 | `NTFY_URL` | unset | text | Notification endpoint, treated as a secret and never printed. Unset: no notification (`daily --check` prints a note). The NAS recipe sets it. |
 
@@ -366,8 +384,9 @@ cells); the `gaps` (non-ok cells: instrument id, session, class, public ticker);
 degrading, reason `members_unresolved`); `calls` (fetches per provider, i.e. archived fetch
 results, plus `openfigi_jobs`, the OpenFIGI jobs sent; the map step line shows the same sent
 count as `openfigi_jobs` and the jobs offered as `openfigi_offered`); the publish counts, the
-compositions, the precedence, the fallback plan, the notes, the step lines and `run` (wall-clock
-`seconds` and the process's `peak_rss_mib`).
+compositions, the precedence, the fallback plan, the notes, the step lines, `run` (wall-clock
+`seconds` and the process's `peak_rss_mib`), and `composition_status` and `composition_changes`
+(per index, empty while `MOF_DAILY_COMPOSITIONS` is `off`).
 
 **Notification.** With `--write`, a short message goes to `NTFY_URL` after each run with its status and counts,
 naming at most `MOF_DAILY_NTFY_MAX_NAMES` instruments: the tickers of `missing` and `unmapped`
@@ -379,6 +398,112 @@ written) sends a best-effort urgent message naming the error type only.
 under `deploy/nas/`; see its README. The image runs `market-data daily --write` on
 `DAILY_CRON`, default `30 4 * * 2-6` with `TZ=Europe/Paris` (04:30 Tuesday to Saturday, after
 each US session is published). `OPENFIGI_API_KEY` is optional in the CLI (the NAS recipe requires it).
+
+## Index compositions from Wikipedia
+
+`market-data compositions` gives the members of the S&P 500 (`SPX`) and the Nasdaq-100 (`NDX`) at
+any date since 2015, and keeps them up to date, without any private export:
+
+```
+export MOF_WIKIPEDIA_USER_AGENT="my-market-store/1.0 (jane@example.org)"
+market-data compositions            # dry run: names the pages, computes on those archived so far
+market-data compositions --write    # four requests, one at a time
+open-data-store publish
+```
+
+Run it after `map`: it links each index symbol to an instrument through your Massive mapping. The
+nightly job does the same by itself with `MOF_DAILY_COMPOSITIONS=wikipedia`. It writes
+`index_snapshots`, `index_changes` and `wikipedia:<symbol>` rows of `instrument_identifiers`, all
+under the source `wikipedia`; the store must have approved `index_snapshots:1` and
+`index_changes:1`. `--write` is refused while a batch of these tables waits in the landing. Every
+page read is kept in the raw archive (`wikipedia/`, some 1.4 MB a night for the two indices), with
+the times of the runs; the dates of knowledge depend on them: do not prune it.
+
+**How it decides.** An index has two pages: its dated changes say when, its list of today's
+members checks the result. The first run walks back from the list to `MOF_COMPOSITIONS_SINCE`; the
+next ones only move forward. Two pages that disagree are never settled in silence:
+
+| Status | Meaning | Lands |
+|---|---|---|
+| `good` | The two pages agree. | what is new |
+| `list_late`, `list_early` | The list does not show a change of the last sessions yet, or shows one announced for the coming days. | what is new |
+| `renamed` | One symbol out, one in, the same company (its CIK; without one, the same instrument in your mapping). | the rename, dated on the last session |
+| `unavailable` | A page was refused, or cannot be read tonight. The archived one is used: a change announced there still applies on its day. The compositions are not refreshed, so that they grow old if it lasts. | a change that is due |
+| `conflict`, `refused` | The pages disagree (`refused`: on many symbols, or a page is cut short). | nothing for this index |
+| `error` | No usable page at all yet. | nothing for this index |
+
+The command exits 3 on the last three. In the nightly job they are notes of the report
+(`wikipedia_unavailable`, `wikipedia_page_unusable`, `composition_conflict`) and the last good
+composition stays; the night degrades only when a conflict lasts more than
+`MOF_COMPOSITIONS_CONFLICT_SESSIONS` sessions, or by the usual guard when the newest composition,
+of any source, is more than `MOF_DAILY_MAX_SNAPSHOT_AGE_DAYS` days old. The notification names the
+changes of the day, on `ok` nights too: `SPX +LNG +ROIV -ARE -MOS` (all of them;
+`MOF_DAILY_NTFY_MAX_NAMES=0` leaves their number only). An entry or exit that a night moves to
+another date or takes back is said as well (`SPX withdrawn +XYZ 2026-12-18`, note
+`composition_withdrawn_SPX_1`).
+
+**A conflict that stays.** The run's `compositions.json`, in its directory under
+`MOF_MARKET_REPORTS/runs/`, names what differs. Wikipedia usually corrects itself in a day or two.
+Otherwise:
+
+- a fact that the pages lack or have wrong: a row in the file of `MOF_COMPOSITIONS_CORRECTIONS`
+  (`index_code,effective,action,symbol,new_symbol,reference`; `action`: `add`, `remove`, `rename`,
+  `ignore_add`, `ignore_remove`; a public reference is required);
+- a change dated just before the first build, which the page did not have yet that day (it shows
+  as `set_aside`): `market-data compositions --rebuild --write` walks back again. What differs is
+  restated with today's date of knowledge.
+
+**Your own compositions come first.** File sources precede `wikipedia` in the derived precedence,
+date by date: your composition holds on its own date and until Wikipedia's next one. Set
+`MOF_COMPOSITIONS_SINCE` to the first session after your newest one and nothing you loaded is ever
+replaced; an export loaded later wins on its dates. The report notes how many instruments differ
+between the newest file composition and Wikipedia's (`composition_differs_SPX_3`; no note: none).
+
+**What it does not say**
+
+- *Dates of knowledge.* The rebuilt history assumes that each change was public before the opening
+  of its day, as index providers announce them; it is not what Wikipedia displayed at the time.
+  After the first build, a change is known at that opening only when the page had it before and the
+  run is the first since; anything read late, held up by a conflict, corrected or refreshed is known
+  at the time of its run, so that what a past run read never changes. When the archive has lost
+  the page of the first build, `--rebuild` treats as history only what is older than the first date
+  already published.
+- *Survivors.* A member that left before your first prices has no instrument: it stays listed and
+  is counted (`unresolved_members` on the line), but a backtest on the resolved members alone sees
+  the survivors only. On the real S&P 500 pages, with a made-up mapping of the tickers priced
+  since 2024, a third of the members of mid-2016 have no instrument (174 of 508).
+- *Weights*: none (`weight` is null). Other indices: none.
+- A row missing from the page of changes. The S&P 500 list dates its members' entries, which shows
+  most of them; the Nasdaq-100 list has no dates. A ticker that was renamed stays under its new
+  name in the past until a correction says when.
+
+**Parameters.** The settings above are those of the job (`MOF_COMPOSITIONS_*`, also read by the
+command, the conflict limit apart). The others are constants of `market_data.compositions`, each
+with the measure behind it (S&P 500 pages of 2026-12-21, changes since 2015):
+
+| Constant | Value | Why |
+|---|---|---|
+| `timeline.TRUST_SESSIONS` | 11 sessions | How far from now a page row is believed without a review, before and after: the longest usual notice (S&P 500 quarterly changes, announced on a Friday evening for the Monday two weeks later). A wrong year looks the same beyond. |
+| `timeline.MAX_UNDATED` | 5 % | First build refused when the page lacks more of the entries that the list dates: 3.7 % measured, 2.1 % once four renames are corrected; at least 6.8 % with any one year of rows removed. |
+| `timeline.MAX_CONTRADICTIONS` | 3 % | First build refused when the list contradicts more of the changes: 1.3 % measured (0.6 % corrected); Nasdaq-100: 0 of 257. |
+| `timeline.advance(max_unexplained=)` | 3 symbols | More symbols unexplained than this: `refused` instead of `conflict`. |
+| `step.FILL_DAYS` | 30 days | The same members are dated again between two changes further apart: readers close a composition after 45 days, and 28 gaps are longer (91 days at most). |
+| `step.REPLAY_DAYS` | 45 days | How far back a conflict is followed in the archive: the readers' own limit. |
+| `pages.INDEX_PAGES` | 495 to 505 companies, 97 to 106 symbols | Size of the lists of `SPX` and `NDX`; outside, the page is not used. |
+| `pages.MAX_TRIES`, `BACKOFF_S`, `MAX_WAIT_S` | 3 tries, 5 s then doubled, 120 s | Per page, unless Wikipedia's `Retry-After` says otherwise; a longer wait is not waited out. |
+
+A first date in 2010 or before is refused as long as `MAX_UNDATED` is not raised: the pages are too
+thin there.
+
+**Licence.** The compositions derive from Wikipedia, by its contributors, under
+[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). If you show or republish them, credit
+"Wikipedia contributors" with a link to the pages ([List of S&P 500
+companies](https://en.wikipedia.org/wiki/List_of_S%26P_500_companies), [Historical components of the
+S&P 500](https://en.wikipedia.org/wiki/Historical_components_of_the_S%26P_500), [List of NASDAQ-100
+companies](https://en.wikipedia.org/wiki/List_of_NASDAQ-100_companies), [Historical components of the
+Nasdaq-100](https://en.wikipedia.org/wiki/Historical_components_of_the_Nasdaq-100); each run's
+`compositions.json` has the revisions), say that you changed them, and share the result under the same
+licence. The code stays MIT.
 
 ## ETF catalogue (`profiles`)
 
@@ -594,6 +719,7 @@ Sources this package registers:
 | `tiingo` | Tiingo terms of service, personal use | no | no | no |
 | `openfigi` | OpenFIGI terms of service (attribution: OpenFIGI) | yes | yes | not stated |
 | `sec` | SEC EDGAR public data (attribution: SEC EDGAR) | yes | yes | not stated |
+| `wikipedia` | CC BY-SA 4.0 (attribution: Wikipedia contributors; share-alike) | yes | yes | not stated |
 | `manual` | your reviewed manual mapping (origin `operator`) | not stated | not stated | not stated |
 
 ## Upgrading (breaking changes)

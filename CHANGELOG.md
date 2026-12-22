@@ -37,6 +37,19 @@
   ticker is in Massive's inactive list keeps its place while the newest active list still carries
   it (its composite FIGI under any ticker, or its ticker without one), and when there is no active
   list: its missing sessions degrade the night (`unmapped` or `missing`).
+- **Index compositions from Wikipedia.** New command **`market-data compositions`**: the members of
+  the S&P 500 and the Nasdaq-100 since 2015, dated, checked (dated changes against the list of
+  members) and linked to instruments, without any private export. New source `wikipedia` (CC BY-SA
+  4.0, attribution required). Requires `MOF_WIKIPEDIA_USER_AGENT`, and `index_snapshots:1` and
+  `index_changes:1` approved in the store.
+- **`daily` reads them itself with `MOF_DAILY_COMPOSITIONS=wikipedia`; off by default**, and then
+  nothing changes but two empty report keys (`composition_status`, `composition_changes`). When it is
+  on: the job also publishes the `index_snapshots` and `index_changes` batches waiting in the
+  landing (a history load's included); a `MOF_DAILY_SNAPSHOT_PRECEDENCE` that is set must include
+  `wikipedia`, last, or the job refuses to start; a conflict between the two pages of an index that
+  lasts more than `MOF_COMPOSITIONS_CONFLICT_SESSIONS` sessions degrades the night
+  (`composition_conflict`). Other settings: `MOF_COMPOSITIONS_SINCE`, `_LAG_SESSIONS`,
+  `_REFRESH_DAYS`, `_CORRECTIONS`.
 
 ## Earlier unreleased changes
 
