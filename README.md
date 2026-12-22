@@ -143,11 +143,15 @@ published; `--no-existing` is required for a first mapping and refused once the 
 identifiers, unless `--allow-remint`, which is dangerous: every instrument gets a new id;
 `--openfigi` asks OpenFIGI;
 `--listings` asks OpenFIGI the exchange of each instrument without one, by its composite FIGI, and
-adds its exchange-qualified ticker: once per instrument, a re-run asks nothing more):
+adds its exchange-qualified ticker: once per instrument, a re-run asks nothing more). Publish
+between two writing maps: `map --write` is refused while an `instrument_identifiers` batch waits in
+the landing, since the new ids in it cannot be read yet and would be minted a second time:
 
 ```
 market-data map --openfigi --write
+open-data-store publish
 market-data map --listings --write
+open-data-store publish
 ```
 
 A history file's labels (ticker, ISIN, name...) of a delisted listing are dated to its life (first

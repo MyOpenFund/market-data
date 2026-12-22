@@ -21,6 +21,9 @@
 - `acceptance.compare_distributions`: two sources' distributions and splits per ex-date
   (0.5 % default tolerance).
 - Requires `myopenfund-open-data-store>=0.5.0,<0.6`; the image builds against 0.5.0 (`OPEN_DATA_STORE_VERSION`), so the NAS store stack moves to 0.5.0 with it.
+- **Fix: `map --write` is refused (exit 1) while an `instrument_identifiers` batch waits in the
+  landing.** The second of two writing maps did not see the first's new ids and minted others for
+  the same companies; once published, every later map was refused. Publish between the two.
 
 ## Earlier unreleased changes
 

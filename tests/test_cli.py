@@ -206,6 +206,38 @@ def test_second_map_reads_the_published_identifiers(env, run):
     assert second == first
 
 
+@pytest.mark.parametrize("again", [("map", "--write"), ("map", "--write", "--no-existing")])
+def test_map_write_is_refused_while_identifiers_wait_in_the_landing(env, run, capsys, again):
+    """Two writing maps before one publish: the second does not see the first's new ids and
+    would mint others for the same companies."""
+    assert run(*HISTORY_ARGS, "--write") == EXIT_OK
+    assert run("map", "--write", "--no-existing") in (EXIT_OK, EXIT_DEGRADED)
+    before = tree(env["root"])
+    capsys.readouterr()
+    assert run(*again) == EXIT_ERROR
+    assert "instrument_identifiers batch is waiting" in capsys.readouterr().err
+    assert tree(env["root"]) == before  # nothing written: no batch, no run record
+    assert run("map", "--no-existing") in (EXIT_OK, EXIT_DEGRADED)  # a dry run still computes
+    assert publish_pending(env["cfg"]).exit_code == 0
+    assert run("map", "--write") in (EXIT_OK, EXIT_DEGRADED)
+    assert publish_pending(env["cfg"]).exit_code == 0
+    with Store.open(env["cfg"]) as store:
+        rows = store.read_asof("instrument_identifiers").to_pylist()
+    holders: dict[str, set[str]] = {}
+    for r in rows:
+        if r["id_scheme"] == "composite_figi":
+            holders.setdefault(r["id_value"], set()).add(r["instrument_id"])
+    assert holders and all(len(ids) == 1 for ids in holders.values())
+
+
+def test_map_write_ignores_an_unfinished_identifiers_batch(env, run):
+    """What an interrupted writer leaves (``.tmp-``) never reaches the store: no refusal."""
+    assert run(*HISTORY_ARGS, "--write") == EXIT_OK
+    waiting = env["store"] / "landing" / INSTRUMENT_IDENTIFIERS.table_name
+    (waiting / ".tmp-interrupted").mkdir(parents=True)
+    assert run("map", "--write", "--no-existing") in (EXIT_OK, EXIT_DEGRADED)
+
+
 def _published_ids(env) -> list[str]:
     with Store.open(env["cfg"]) as store:
         return sorted(store.read_asof("instrument_identifiers")["instrument_id"].to_pylist())

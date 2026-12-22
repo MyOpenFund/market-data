@@ -25,7 +25,8 @@ Commands:
   archived symbols and prices of every allowed adapter; ``--no-existing`` is required for a
   first mapping (no published identifiers), so ids are never re-minted by accident; on a store
   that already holds identifiers it is refused unless ``--allow-remint`` (dangerous: every
-  instrument gets a new id).
+  instrument gets a new id). ``--write`` is refused while an ``instrument_identifiers`` batch
+  waits in the landing (its ids are not published yet: they would be minted a second time).
 - ``build --source massive|tiingo [--identifiers PARQUET] [--all-symbols]``: limited to the
   source's mapped universe (``--all-symbols``: every archived symbol, an explicit choice).
 - ``index-reference --export DIR --public-changes FILE [FILE ...] [--horizon-years N]``: the
@@ -345,6 +346,15 @@ def _map(args: argparse.Namespace, run_id: str, started: datetime) -> pipeline.S
     reports = _reports(args)
     if args.write:
         landing, reports = _write_needs(args)
+        waiting = landing / INSTRUMENT_IDENTIFIERS.table_name
+        # the publisher's rule: a ``.tmp-`` directory is an unfinished batch, never published
+        if waiting.is_dir() and any(
+            p.is_dir() and not p.name.startswith(".tmp-") for p in waiting.iterdir()
+        ):
+            raise UsageError(
+                "an instrument_identifiers batch is waiting in the landing: publish it first; "
+                "this map would not see its new ids and would mint others for the same companies"
+            )
     from_store = args.existing is None and not args.no_existing
     if args.existing is not None:
         existing = _identifiers(args.existing)
