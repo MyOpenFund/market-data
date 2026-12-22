@@ -48,6 +48,13 @@ and writes nothing (a dry run):
     reference, evidence) and the confirmation counts (per index and year) go to the run
     directory (``INDEX_CONFIRMED_FILE``, ``INDEX_COUNTS_FILE``); the step's line carries totals
     only. The calendar's first year is the first snapshot year of the ruled indices.
+``compositions``
+    The members of the S&P 500 and the Nasdaq-100 from their Wikipedia pages
+    (``compositions.step``): ``index_snapshots``, ``index_changes`` and the ``wikipedia:<symbol>``
+    rows of ``instrument_identifiers``, one batch each. What the store holds already is not
+    written again. An index whose two pages disagree lands nothing and does not stop the other
+    one. Statuses and counts are on the line; the names (what differs, what has no instrument)
+    go to the run directory (``COMPOSITIONS_FILE``).
 ``report``
     The newest piece of each step merged into one ``RunSummary`` with the store's coverage of
     one index (``store_coverage``) when the caller computed it, written as
@@ -152,6 +159,11 @@ from market_data.build import (
     build_fetch_log,
     build_prices,
 )
+from market_data.compositions import step as _compositions
+from market_data.compositions.links import Links
+from market_data.compositions.pages import SOURCE as WIKIPEDIA
+from market_data.compositions.pages import IndexPages, PageArchive, WikipediaClient
+from market_data.compositions.timeline import Correction
 from market_data.etf_catalog import CATALOG_CODE, CatalogEntry
 from market_data.index_calendar import DEFAULT_HORIZON_YEARS, RULES, calendar_table
 from market_data.index_changes import (
@@ -178,12 +190,14 @@ from market_data.resolve.sec_funds import (
 __all__ = [
     "CALENDAR_SOURCE",
     "CHANGES_SOURCE",
+    "COMPOSITIONS_FILE",
     "DEFAULT_MIC",
     "INDEX_CONFIRMED_FILE",
     "INDEX_COUNTS_FILE",
     "PRODUCER",
     "STEPS",
     "STEP_SCOPES",
+    "CompositionReport",
     "FetchPlan",
     "PlannedRequest",
     "StepResult",
@@ -192,6 +206,7 @@ __all__ = [
     "archive_spans",
     "build",
     "changed_declarations",
+    "compositions",
     "corroborating_codes",
     "declarations",
     "declare",
@@ -225,11 +240,16 @@ DECLARATION_FILE = "sources.parquet"  # a history load's declaration, for ``map`
 INDEX_COUNTS_FILE = "index_changes_counts.parquet"  # index-reference's private counts
 # index-reference's private confirmed detail (member ids, reasons, references: never published)
 INDEX_CONFIRMED_FILE = "index_changes_confirmed.parquet"
+COMPOSITIONS_FILE = "compositions.json"  # compositions' private detail (names)
 CALENDAR_SOURCE = "index_rules"  # the rule-derived review calendar's source code
 CHANGES_SOURCE = "index_public"  # the confirmed public changes' source code
 STEPS = ("load-history", "declare", "fetch", "map", "build", "index-reference", "report")
 # A fetch step that archived nothing of its kind (a step-level reason, not a report one).
 FETCHES_NOT_RECORDED = "fetches_not_recorded"
+# The step-level reasons of ``compositions``.
+COMPOSITION_CONFLICT = "composition_conflict"  # the two pages of an index disagree
+WIKIPEDIA_UNAVAILABLE = "wikipedia_unavailable"  # a page was not read, or never was
+WIKIPEDIA_UNUSABLE = "wikipedia_page_unusable"  # a page was read, and cannot be used
 # The reasons a step is judged on (``report``: all of them).
 STEP_SCOPES: Mapping[str, tuple[str, ...]] = {
     "load-history": ("fetch_logs_not_recorded", "failed_fetches", "unusable_cash_actions"),
@@ -238,6 +258,7 @@ STEP_SCOPES: Mapping[str, tuple[str, ...]] = {
     "map": ("mapping_not_recorded", "unresolved_identifiers", "ambiguous_identifiers"),
     "build": ("fetch_logs_not_recorded", "failed_fetches", "unusable_cash_actions"),
     "index-reference": (),
+    "compositions": (),  # its reasons are step-level
     "profiles": (),
     "report": REASONS,
 }
@@ -273,7 +294,8 @@ class StepResult:
     # step-level reasons outside the summary's vocabulary (a fetch that recorded nothing)
     extra_reasons: tuple[str, ...] = ()
     # settings that shape the rows (a build's ``volume_rounding``): on the line and the record, so
-    # a rebuild under another setting can be told apart (it conflicts with published rows)
+    # a rebuild under another setting can be told apart (it conflicts with published rows). For
+    # ``compositions``: the status of each index
     parameters: Mapping[str, str] = field(default_factory=dict)
 
     @property
@@ -1081,6 +1103,180 @@ def index_reference(
         "transitions_unconfirmed": sum(confirmed.counts["transitions_unconfirmed"].to_pylist()),
     }
     return StepResult("index-reference", summary, write, None, counts, run)
+
+
+# --- compositions (chantier 7) -------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CompositionReport:
+    """What a ``compositions`` run says of each index (index code -> ...)."""
+
+    # good | list_late | list_early | renamed | conflict | refused (``timeline.Outcome``), or
+    # unavailable (a page not read in this run: the archived one is used) | error (no page at all)
+    status: Mapping[str, str]
+    # ("+LNG", "-ARE"): the last session's; an earlier one's, brought late: "+LNG 2026-12-18"
+    changes: Mapping[str, tuple[str, ...]]
+    conflict_sessions: Mapping[str, int]  # sessions since the conflict began (0: none, or tonight)
+    unresolved: int  # memberships without instrument, past ones included
+    # published entries and exits moved to another date or taken back, with their dates
+    withdrawn: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    reasons: tuple[str, ...] = ()  # the step-level ones
+    problems: tuple[str, ...] = field(default=(), repr=False)  # why a page was not used
+    unresolved_today: tuple[str, ...] = field(default=(), repr=False)  # private: current members
+    # the links again, after a map: from the new identifiers and a clock later than the run's.
+    # None: the rows of an index are lost, leave the links alone
+    link_again: Callable[[pa.Table, datetime], Links] | None = field(default=None, repr=False)
+
+
+def _composition_detail(worked: _compositions.Worked) -> dict[str, Any]:
+    """The private record of a run: the pages used, and every name behind the counts."""
+
+    def lines(changes: Iterable[Any]) -> list[str]:
+        return [f"{c.effective} {c.kind} {c.symbol}" for c in changes]
+
+    indices = {}
+    for code, index in worked.indices.items():
+        indices[code] = {
+            "status": index.status,
+            "conflict_sessions": index.conflict_sessions,
+            "pages": [
+                {"title": title, "revision": revision, "read_at": at.isoformat()}
+                for title, revision, at in index.pages
+            ],
+            "problems": list(index.problems),
+            "changes": list(index.changes),
+            "withdrawn": list(index.withdrawn),
+        }
+        if (outcome := index.outcome) is not None:
+            indices[code] |= {
+                "outcome": outcome.status,
+                "differences_with_the_list": list(outcome.differences),
+                "applied": lines(outcome.applied),
+                "set_aside": lines(outcome.set_aside),
+                "undated_entries": [f"{m.added} {m.symbol}" for m in outcome.undated],
+            }
+    return {
+        "clock": worked.clock.isoformat(),
+        "indices": indices,
+        "unresolved": [
+            [symbol, first.isoformat(), None if end is None else end.isoformat()]
+            for symbol, first, end in worked.links.unresolved
+        ],
+    }
+
+
+def compositions(
+    rules: Sequence[IndexPages],
+    *,
+    client: WikipediaClient | None,
+    archive: PageArchive,
+    snapshots: pa.Table,
+    changes: pa.Table,
+    identifiers: pa.Table,
+    published: Mapping[str, SourceInfo],
+    corrections: Sequence[Correction],
+    daily_code: str,
+    since: date,
+    now: Callable[[], datetime],
+    run_id: str,
+    write: bool,
+    landing: Path | None,
+    reports: Path | None,
+    lag_sessions: int = 5,
+    refresh_days: int = 7,
+    rebuild: bool = False,
+) -> tuple[StepResult, CompositionReport]:
+    """The compositions of ``rules``' indices (see the module docstring and
+    ``compositions.step``). ``client``: None computes on the archived pages only, as a dry run
+    does. ``snapshots``, ``changes`` and ``identifiers``: the store's rows, every index and
+    source; no batch of these three tables may wait in the landing, its rows would be worked out a
+    second time with another date of knowledge. ``corrections``: all of them. ``daily_code``: the
+    source whose mapping says which instrument a ticker is. ``since``: the first date of a first
+    build. ``now``: the clock, read again once the pages are there.
+
+    A page that is refused, late or wrong degrades the step, never fails it."""
+    if write and (landing is None or reports is None):
+        raise ValueError("compositions --write needs a landing root and a reports directory")
+    if client is not None and not write:
+        raise ValueError("a dry run asks nothing of Wikipedia: no client without write")
+    started = now()
+    worked = _compositions.work_out(
+        rules,
+        client=client,
+        archive=archive,
+        snapshots=snapshots,
+        changes=changes,
+        identifiers=identifiers,
+        corrections=corrections,
+        daily_code=daily_code,
+        since=since,
+        now=now,
+        lag_sessions=lag_sessions,
+        refresh_days=refresh_days,
+        rebuild=rebuild,
+        trace=write,
+    )
+    written = run = None
+    if write:
+        assert landing is not None and reports is not None
+        run = _run_dir(reports, run_id)
+        detail = json.dumps(_composition_detail(worked), indent=2) + "\n"
+        (run / COMPOSITIONS_FILE).write_text(detail, encoding="utf-8")
+        written = _write(
+            # the links first: they are nothing without a composition, which would be unresolved
+            # without them
+            (
+                (INSTRUMENT_IDENTIFIERS, worked.links.rows),
+                (INDEX_SNAPSHOTS, worked.snapshots),
+                (INDEX_CHANGES, worked.changes),
+            ),
+            landing=landing,
+            run_id=run_id,
+            declared={**published, **declarations()},
+            published=published,
+            known_at=worked.clock,
+        )
+    indices = worked.indices
+    reasons = {
+        COMPOSITION_CONFLICT: any(i.status in _compositions.BLOCKED for i in indices.values()),
+        WIKIPEDIA_UNAVAILABLE: any(
+            i.unavailable or i.status == _compositions.ERROR for i in indices.values()
+        ),
+        WIKIPEDIA_UNUSABLE: any(i.unusable for i in indices.values()),
+    }
+    report = CompositionReport(
+        status={code: i.status for code, i in indices.items()},
+        changes={code: i.changes for code, i in indices.items() if i.changes},
+        conflict_sessions={code: i.conflict_sessions for code, i in indices.items()},
+        unresolved=len(worked.links.unresolved),
+        withdrawn={code: i.withdrawn for code, i in indices.items() if i.withdrawn},
+        reasons=tuple(reason for reason, holds in reasons.items() if holds),
+        problems=tuple(f"{code}: {p}" for code, i in indices.items() for p in i.problems),
+        unresolved_today=_compositions.unresolved_today(worked.links, worked.clock),
+        link_again=worked.link_again,
+    )
+    counts = {
+        "requests": worked.requests,
+        "snapshots": worked.snapshots.num_rows,
+        "changes": worked.changes.num_rows,
+        "links": worked.links.rows.num_rows,
+        "withdrawn": sum(map(len, report.withdrawn.values())),
+        "conflict_sessions": max(report.conflict_sessions.values(), default=0),
+        "unresolved_members": report.unresolved,
+        "unresolved_today": len(report.unresolved_today),
+    }
+    result = StepResult(
+        "compositions",
+        summarize_safely(run_id, started_at=started, written=written),
+        write,
+        WIKIPEDIA,
+        counts,
+        run,
+        extra_reasons=report.reasons,
+        parameters=report.status,
+    )
+    return result, report
 
 
 def mapped_symbols(identifiers: pa.Table, source_code: str) -> list[str]:

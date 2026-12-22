@@ -20,7 +20,7 @@ import math
 import os
 import re
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
@@ -58,6 +58,7 @@ BACKOFF_S = 5.0
 # A longer Retry-After is not waited out: the page is not available for this run.
 MAX_WAIT_S = 120.0
 _DAY_S = 86_400.0
+_STAMP = "%Y%m%dT%H%M%S%fZ"  # an archived answer's name starts with its UTC time
 
 
 @dataclass(frozen=True)
@@ -170,7 +171,7 @@ class PageArchive:
         digest = hashlib.sha256(body).hexdigest()
         directory = self._dir(title)
         directory.mkdir(parents=True, exist_ok=True)
-        path = directory / f"{fetched_at:%Y%m%dT%H%M%S%fZ}-{digest[:16]}.bin"
+        path = directory / f"{fetched_at.strftime(_STAMP)}-{digest[:16]}.bin"
         meta = {"title": title, "status": status, "sha256": digest,
                 "fetched_at": fetched_at.isoformat()}  # fmt: skip
         _publish(path, body)
@@ -181,8 +182,13 @@ class PageArchive:
     def pages(self, title: str) -> list[Page]:
         """The pages read so far, oldest first. Refusals and answers without a page are left out;
         an answer that is no longer what was archived raises ``ValueError``."""
-        out = []
-        for sidecar in sorted(self._dir(title).glob("*.json")):  # the name starts with the time
+        return list(self.read(title))
+
+    def read(self, title: str, *, newest_first: bool = False) -> Iterator[Page]:
+        """``pages``, each read from the disk when it is asked for: a night needs the last few of
+        an archive that grows by one page of 0.3 to 0.65 MB a night."""
+        sidecars = self._dir(title).glob("*.json")
+        for sidecar in sorted(sidecars, reverse=newest_first):  # the name starts with the time
             meta = json.loads(sidecar.read_bytes())
             # another title can share the directory where file names ignore case
             if meta["title"] != title or meta["status"] != 200:
@@ -192,10 +198,17 @@ class PageArchive:
             if hashlib.sha256(body).hexdigest() != meta["sha256"]:
                 raise ValueError(f"archived Wikipedia answer {path} is missing or corrupted")
             try:
-                out.append(_page(title, body, datetime.fromisoformat(meta["fetched_at"])))
+                yield _page(title, body, datetime.fromisoformat(meta["fetched_at"]))
             except WikipediaError:
                 continue
-        return out
+
+    def last_answer(self, title: str) -> datetime | None:
+        """The time of the newest answer, whatever its status; None before the first one. An
+        answer whose sidecar was never written counts: a run was there."""
+        names = [path.name for path in self._dir(title).glob("*.bin")]
+        if not names:
+            return None
+        return datetime.strptime(max(names).partition("-")[0], _STAMP).replace(tzinfo=UTC)
 
 
 class WikipediaClient:

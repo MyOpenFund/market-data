@@ -40,6 +40,15 @@ Commands:
   again. Reasons and references are published null; the confirmed detail and the counts per
   index and year go to the run directory; the line carries totals only. Run it after ``map``,
   before ``report``.
+- ``compositions [--index SPX NDX] [--since D] [--from-archive] [--rebuild]``: the members of the
+  two indices from their Wikipedia pages (``pipeline.compositions``), with the settings
+  ``MOF_COMPOSITIONS_*`` of ``daily.config``. ``--write`` asks the pages (four requests, one at a
+  time, ``MOF_WIKIPEDIA_USER_AGENT``) and lands what the store lacks; ``--from-archive`` uses the
+  archived pages only; ``--since`` is the first date of the first build, of no use later without
+  ``--rebuild``, which walks back from today's list again. A dry run asks nothing: it names the
+  pages a write would ask and computes on the archived ones. ``--write`` is refused while a batch of
+  ``index_snapshots``, ``index_changes`` or ``instrument_identifiers`` waits in the landing. Two
+  pages that disagree, or a page that is not available: exit 3. Run it after ``map``.
 - ``daily [--write] [--check] [--allow-degraded]``: the nightly job (``daily.run``): a dry run
   prints the plan and the verdict on what is stored; ``--write`` fetches, publishes the market
   tables, writes ``daily-<run_id>-report.json`` / ``.md`` and sends the ntfy alert, under the job
@@ -104,6 +113,13 @@ from open_data_store.sources import SourceInfo
 from market_data import pipeline
 from market_data.adapters.base import Adapter, allowed_adapters, load_adapters
 from market_data.archive import ARCHIVE_ENV, RawArchive
+from market_data.compositions.pages import (
+    INDEX_PAGES,
+    PageArchive,
+    WikipediaClient,
+    user_agent_from_env,
+)
+from market_data.compositions.timeline import load_corrections
 from market_data.etf_catalog import CATALOG_CODE, load_catalog
 from market_data.index_calendar import DEFAULT_HORIZON_YEARS
 from market_data.index_changes import PUBLIC_CHANGES_COLUMNS
@@ -127,6 +143,11 @@ def make_adapter(source: str) -> Adapter:
     if source not in allowed_adapters():
         raise UsageError(f"adapter {source!r} is not allowed: add it to MOF_MARKET_ADAPTERS")
     return load_adapters([source])[source]
+
+
+def make_wikipedia(archive: PageArchive) -> WikipediaClient:
+    """The Wikipedia client, under the operator's own User-Agent."""
+    return WikipediaClient(user_agent_from_env(), archive=archive)
 
 
 def _close(adapter: Adapter) -> None:
@@ -189,6 +210,15 @@ def _store_latest(contract: Contract) -> pa.Table:
 def _store_identifiers() -> pa.Table:
     """The published identifiers (every source: the mapper runs on the store host)."""
     return _store_latest(INSTRUMENT_IDENTIFIERS)
+
+
+def _waiting(landing: Path, contract: Contract) -> bool:
+    """A batch of ``contract`` waits in the landing (the publisher's rule: a ``.tmp-`` directory is
+    an unfinished batch, never published)."""
+    batches = landing / contract.table_name
+    return batches.is_dir() and any(
+        p.is_dir() and not p.name.startswith(".tmp-") for p in batches.iterdir()
+    )
 
 
 def _store_configured() -> bool:
@@ -354,11 +384,7 @@ def _map(args: argparse.Namespace, run_id: str, started: datetime) -> pipeline.S
     reports = _reports(args)
     if args.write:
         landing, reports = _write_needs(args)
-        waiting = landing / INSTRUMENT_IDENTIFIERS.table_name
-        # the publisher's rule: a ``.tmp-`` directory is an unfinished batch, never published
-        if waiting.is_dir() and any(
-            p.is_dir() and not p.name.startswith(".tmp-") for p in waiting.iterdir()
-        ):
+        if _waiting(landing, INSTRUMENT_IDENTIFIERS):
             raise UsageError(
                 "an instrument_identifiers batch is waiting in the landing: publish it first; "
                 "this map would not see its new ids and would mint others for the same companies"
@@ -494,6 +520,84 @@ def _index_reference(
     )
 
 
+def _compositions(args: argparse.Namespace, run_id: str, started: datetime) -> pipeline.StepResult:
+    from market_data.adapters.massive import MassiveAdapter
+    from market_data.daily.config import composition_settings
+
+    try:
+        settings = composition_settings()
+        corrections = load_corrections(settings.pop("corrections"))
+    except OSError as exc:
+        raise UsageError(f"MOF_COMPOSITIONS_CORRECTIONS: not read ({type(exc).__name__})") from None
+    except ValueError as exc:  # a setting (``ConfigError``), or the rows of the corrections file
+        raise UsageError(str(exc)) from None
+    if args.since is not None:
+        settings["since"] = args.since
+    rules = [INDEX_PAGES[code] for code in dict.fromkeys(args.index)]
+    archive = PageArchive(_archive(args).root)
+    landing = reports = client = None
+    if args.write:
+        landing, reports = _write_needs(args)
+        if not _store_configured():
+            raise UsageError("--write needs the store: what it holds already must not land twice")
+        for contract in (INDEX_SNAPSHOTS, INDEX_CHANGES, INSTRUMENT_IDENTIFIERS):
+            if _waiting(landing, contract):
+                raise UsageError(
+                    f"a batch of {contract.name} is waiting in the landing: publish it first, its "
+                    "rows would be worked out a second time"
+                )
+        if not args.from_archive:
+            try:
+                client = make_wikipedia(archive)
+            except ValueError as exc:
+                raise UsageError(str(exc)) from None
+    try:
+        stored = _store_configured()
+        result, report = pipeline.compositions(
+            rules,
+            client=client,
+            archive=archive,
+            snapshots=_rows(INDEX_SNAPSHOTS, stored),
+            changes=_rows(INDEX_CHANGES, stored),
+            identifiers=_rows(INSTRUMENT_IDENTIFIERS, stored),
+            published=_published_sources(),
+            corrections=corrections,
+            daily_code=MassiveAdapter.source_code,
+            now=lambda: datetime.now(UTC),
+            run_id=run_id,
+            write=args.write,
+            landing=landing,
+            reports=reports,
+            rebuild=args.rebuild,
+            **settings,
+        )
+    finally:
+        if client is not None:
+            client.close()
+    for problem in report.problems:  # page titles and reasons
+        print(f"compositions: {problem}", file=sys.stderr)
+    return result
+
+
+def _rows(contract: Contract, stored: bool) -> pa.Table:
+    return _store_latest(contract) if stored else contract.schema.empty_table()
+
+
+def _compositions_plan(args: argparse.Namespace) -> bool:
+    """The pages a write would ask, printed; False when none is archived: a dry run has nothing
+    to compute on."""
+    archive, archived = PageArchive(_archive(args).root), False
+    for rule in (INDEX_PAGES[code] for code in dict.fromkeys(args.index)):
+        for title in (rule.members_title, rule.changes_title):
+            newest = next(archive.read(title, newest_first=True), None)
+            have = "none"
+            if newest is not None:
+                archived = True
+                have = f"revision {newest.revision}, read {newest.fetched_at:%Y-%m-%d %H:%M} UTC"
+            print(f"  would ask {title!r} (archived: {have})")
+    return archived
+
+
 def _coverage(args: argparse.Namespace):
     """The store's coverage of ``--index`` (None without ``--index``: ``coverage_not_run``)."""
     if args.index is None:
@@ -626,6 +730,7 @@ _BODIES: dict[str, Body] = {
     "map": _map,
     "build": _build,
     "index-reference": _index_reference,
+    "compositions": _compositions,
     "profiles": _profiles,
     "report": _report,
 }
@@ -695,6 +800,10 @@ def _run(step: str, args: argparse.Namespace) -> int:
     try:
         if step == "fetch" and not args.write:
             return _fetch_plan(args)
+        if step == "compositions" and not (args.write or args.from_archive):
+            if not _compositions_plan(args):
+                print("compositions: plan (dry run); no page archived yet, nothing to compute on")
+                return EXIT_OK
         result = _BODIES[step](args, run_id, started)
     except UsageError as exc:
         print(f"{step}: usage: {exc}", file=sys.stderr)
@@ -807,6 +916,33 @@ def _parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_HORIZON_YEARS,
         help=f"calendar years projected past today (default {DEFAULT_HORIZON_YEARS})",
+    )
+
+    p = sub.add_parser(
+        "compositions",
+        parents=[common, landing],
+        help="the members of the S&P 500 and the Nasdaq-100, dated, from Wikipedia",
+    )
+    p.add_argument(
+        "--index",
+        nargs="+",
+        choices=sorted(INDEX_PAGES),
+        default=list(INDEX_PAGES),
+        help=f"index codes (default: {' '.join(INDEX_PAGES)})",
+    )
+    p.add_argument(
+        "--since",
+        type=date.fromisoformat,
+        metavar="DATE",
+        help="first date of the first build (default $MOF_COMPOSITIONS_SINCE, else 2015-01-01)",
+    )
+    p.add_argument(
+        "--from-archive", action="store_true", help="use the archived pages, ask Wikipedia nothing"
+    )
+    p.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="walk back from today's list again, from --since; what differs is restated today",
     )
 
     p = sub.add_parser(

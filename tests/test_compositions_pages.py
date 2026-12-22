@@ -285,6 +285,37 @@ def test_archive_damaged_answer_is_an_error(tmp_path):
         archive.pages(TITLE)
 
 
+def test_the_newest_pages_without_the_older_ones(tmp_path):
+    """A night reads the last pages of an archive of years, not all of it."""
+    archive = PageArchive(tmp_path)
+    paths = []
+    for hour in range(4):
+        body = json.dumps(answer(revision=hour + 1)).encode()
+        paths.append(archive.put(TITLE, 200, body, NOW + timedelta(hours=hour)))
+    archive.put(TITLE, 429, b"slow down", NOW + timedelta(hours=9))
+    paths[0].write_bytes(b"damaged")  # read only when it is reached
+    newest = archive.read(TITLE, newest_first=True)
+    assert [next(newest).revision, next(newest).revision, next(newest).revision] == [4, 3, 2]
+    with pytest.raises(ValueError, match="corrupted"):
+        next(newest)
+    assert list(archive.read("another page", newest_first=True)) == []
+
+
+def test_the_time_of_the_last_answer(tmp_path):
+    archive = PageArchive(tmp_path)
+    assert archive.last_answer(TITLE) is None
+    archive.put(TITLE, 200, json.dumps(answer()).encode(), NOW)
+    assert archive.last_answer(TITLE) == NOW
+    refused = NOW + timedelta(days=1, microseconds=7)
+    archive.put(TITLE, 503, b"", refused)
+    assert archive.last_answer(TITLE) == refused
+    # a run killed before the sidecar: an answer came all the same
+    later = archive.put(TITLE, 200, b"{}", refused + timedelta(days=1))
+    later.with_suffix(".json").unlink()
+    assert archive.last_answer(TITLE) == refused + timedelta(days=1)
+    assert archive.last_answer("another page") is None
+
+
 def test_archive_needs_a_time_zone(tmp_path):
     with pytest.raises(ValueError, match="time zone"):
         PageArchive(tmp_path).put(TITLE, 200, b"{}", datetime(2026, 12, 22))

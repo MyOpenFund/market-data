@@ -1,6 +1,7 @@
 import json
 import shutil
-from datetime import UTC, date, datetime
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pyarrow as pa
@@ -16,11 +17,13 @@ from open_data_store.publisher import approve_contract, publish_pending
 from open_data_store.reader import Store
 from open_data_store.sources import SourceInfo, infos_from_table, published_sources
 from open_data_store.writer.batch import write_batch
+from wikipedia_pages import Wikipedia, changes_html, members_html
 
 from market_data import api, cli, pipeline
 from market_data.adapters._quota import STATE_DIR_ENV
 from market_data.archive import RawArchive
-from market_data.cli import EXIT_DEGRADED, EXIT_ERROR, EXIT_OK, main
+from market_data.cli import EXIT_DEGRADED, EXIT_ERROR, EXIT_OK, main, make_wikipedia
+from market_data.compositions.pages import INDEX_PAGES, Change
 from market_data.reports import RunSummary
 
 HISTORY = Path(__file__).parent / "fixtures" / "history_file"
@@ -1869,3 +1872,136 @@ def test_declare_refuses_two_declarations_of_one_code(tmp_path):
         pipeline.declare([a, b], **kw)
     assert not (tmp_path / "landing").exists()
     assert pipeline.declare([a, a], **kw).counts == {"sources": 1}
+
+
+# --- compositions -------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def wiki(env, monkeypatch) -> Wikipedia:
+    """A fake Wikipedia behind the command: two small indices, one entry two weeks ago. The first
+    date is recent: the reviewed corrections before it are not about these indices."""
+    for code in INDEX_PAGES:
+        monkeypatch.setitem(INDEX_PAGES, code, replace(INDEX_PAGES[code], low=1, high=20))
+    fake, entry = Wikipedia(), ago(14)
+    for rule in INDEX_PAGES.values():
+        fake.pages[rule.members_title] = members_html("AAA BBB", cik=rule.has_cik)
+        fake.pages[rule.changes_title] = changes_html([Change(entry, "add", "BBB")])
+    monkeypatch.setattr(
+        cli, "make_wikipedia", lambda archive: fake.client(archive, lambda: datetime.now(UTC))
+    )
+    for var in ("SINCE", "LAG_SESSIONS", "REFRESH_DAYS", "CORRECTIONS"):
+        monkeypatch.delenv(f"MOF_COMPOSITIONS_{var}", raising=False)
+    monkeypatch.setenv("MOF_COMPOSITIONS_SINCE", ago(60).isoformat())
+    return fake
+
+
+TODAY = datetime.now(UTC).date()
+
+
+def ago(days: int) -> date:
+    return TODAY - timedelta(days=days)
+
+
+def published(env) -> dict:
+    with Store.open(env["cfg"]) as store:
+        rows = store.read_asof("index_snapshots", datetime.now(UTC)).to_pylist()
+    out: dict = {}
+    for r in rows:
+        out.setdefault((r["index_code"], r["valid_date"]), set()).add(r["source_symbol"])
+    return out
+
+
+def test_compositions_dry_run_names_the_pages_it_would_ask(env, run, wiki, capsys):
+    before = tree(env["root"])
+    assert run("compositions") == EXIT_OK
+    out = capsys.readouterr().out
+    assert out.count("would ask") == 4 and "List of NASDAQ-100 companies" in out
+    assert "nothing to compute on" in out
+    assert tree(env["root"]) == before and wiki.requests == []
+
+
+def test_compositions_written_published_and_run_again(env, run, wiki, capsys):
+    assert run("compositions", "--write") == EXIT_OK
+    line = capsys.readouterr().out.strip()
+    assert line.startswith("compositions: ok source=wikipedia requests=4 ")
+    assert "SPX=good NDX=good" in line and "AAA" not in line and "BBB" not in line
+    assert len(wiki.requests) == 4
+    # nothing is worked out twice while its rows wait
+    assert run("compositions", "--write") == EXIT_ERROR
+    assert "is waiting in the landing" in capsys.readouterr().err and len(wiki.requests) == 4
+    assert publish_pending(env["cfg"]).exit_code == 0
+    held = published(env)
+    assert held["SPX", ago(60)] == {"AAA"} and {"AAA", "BBB"} in held.values()
+    assert run("compositions", "--write") == EXIT_OK
+    assert " snapshots=0 changes=0 links=0 " in capsys.readouterr().out
+    assert not list((env["store"] / "landing").glob("*_v1/*"))
+    # a dry run then computes on the archived pages
+    before = tree(env["root"])
+    assert run("compositions") == EXIT_OK
+    out = capsys.readouterr().out
+    assert out.count("(archived: revision ") == 4 and "compositions: ok (dry run)" in out
+    assert tree(env["root"]) == before and len(wiki.requests) == 8
+    record = json.loads(max(env["reports"].glob("runs/*-compositions/summary.json")).read_text())
+    assert record["parameters"] == {"SPX": "good", "NDX": "good"}
+    assert run("report", "--allow-degraded") == EXIT_OK  # the piece is one the report can read
+
+
+def test_compositions_exit_codes(env, run, wiki, capsys):
+    assert run("compositions", "--write", "--index", "NDX") == EXIT_OK
+    assert len(wiki.requests) == 2
+    assert publish_pending(env["cfg"]).exit_code == 0
+    rule = INDEX_PAGES["NDX"]
+    wiki.refuse = {rule.members_title: 404}
+    assert run("compositions", "--write", "--index", "NDX") == EXIT_DEGRADED
+    said = capsys.readouterr()
+    assert "NDX=unavailable reasons=wikipedia_unavailable" in said.out
+    assert f"NDX: Wikipedia page '{rule.members_title}': HTTP 404" in said.err
+    assert run("compositions", "--write", "--index", "NDX", "--allow-degraded") == EXIT_OK
+    assert run("compositions", "--write", "--index", "NDX", "--from-archive") == EXIT_OK
+    assert len(wiki.requests) == 4 + 2
+    wiki.refuse = {}
+    wiki.pages[rule.members_title] = members_html("AAA BBB CCC", cik=False)
+    assert run("compositions", "--write", "--index", "NDX") == EXIT_DEGRADED
+    assert "NDX=conflict reasons=composition_conflict" in capsys.readouterr().out
+    assert not list((env["store"] / "landing").glob("*_v1/*"))
+    assert run("compositions", "--index", "NDX") == EXIT_DEGRADED  # a dry run says it too
+
+
+def test_compositions_refused_before_any_request(env, run, wiki, monkeypatch, capsys, tmp_path):
+    def refused(*argv: str) -> str:
+        assert run("compositions", *argv) == EXIT_ERROR
+        return capsys.readouterr().err
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cli, "make_wikipedia", make_wikipedia)
+        patch.delenv("MOF_WIKIPEDIA_USER_AGENT", raising=False)
+        assert "MOF_WIKIPEDIA_USER_AGENT is not set" in refused("--write")
+    with monkeypatch.context() as patch:
+        patch.delenv("OPEN_DATA_STORE_CATALOG")
+        assert "--write needs the store" in refused("--write")
+    with monkeypatch.context() as patch:
+        patch.setenv("MOF_COMPOSITIONS_SINCE", "last year")
+        said = refused("--write")
+        assert "MOF_COMPOSITIONS_SINCE: must be a date" in said and "last year" not in said
+    fixes = tmp_path / "fixes.csv"
+    monkeypatch.setenv("MOF_COMPOSITIONS_CORRECTIONS", str(fixes))
+    assert "MOF_COMPOSITIONS_CORRECTIONS: not read (FileNotFoundError)" in refused("--write")
+    fixes.write_text("index_code,effective,action,symbol,new_symbol,reference\nSPX,x,add,A,,y\n")
+    assert "bad effective" in refused("--write")
+    assert wiki.requests == [] and not (env["store"] / "landing").exists()
+    assert not env["archive"].exists()
+
+
+def test_compositions_first_date_and_correction(env, run, wiki, monkeypatch, tmp_path):
+    fixes = tmp_path / "fixes.csv"
+    fixes.write_text(
+        "index_code,effective,action,symbol,new_symbol,reference\n"
+        f"SPX,{ago(30)},remove,LEFT,,https://example.com/notice\n"
+    )
+    monkeypatch.setenv("MOF_COMPOSITIONS_CORRECTIONS", str(fixes))
+    assert run("compositions", "--write", "--since", str(ago(45))) == EXIT_OK
+    assert publish_pending(env["cfg"]).exit_code == 0
+    held = published(env)
+    assert min(day for _, day in held) == ago(45)
+    assert held["SPX", ago(45)] == {"AAA", "LEFT"} and held["NDX", ago(45)] == {"AAA"}
