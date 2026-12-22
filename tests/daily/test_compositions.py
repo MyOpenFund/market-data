@@ -27,6 +27,7 @@ from wikipedia_pages import UA, Clock, Wikipedia, changes_html, members_html
 from market_data import cli, pipeline
 from market_data.compositions.pages import INDEX_PAGES, USER_AGENT_ENV, Change, PageArchive
 from market_data.compositions.rows import published_compositions
+from market_data.daily import compositions
 from market_data.daily import run as run_module
 from market_data.daily.config import ConfigError, DailyConfig
 from market_data.daily.publish import PublishError
@@ -229,6 +230,101 @@ def test_an_unusable_page_on_the_first_night(spx):
     assert {"wikipedia_unavailable", "wikipedia_page_unusable"} <= set(report["notes"])
     assert report["reasons"] == ["composition_stale", "no_members"]
     assert report["sessions_done"] == [spx.world.cal.due[-1].isoformat()]
+
+
+def test_an_unusable_page_is_said_on_an_ok_night(spx):
+    """Its layout changed, or someone emptied it: worth a look, unlike a page refused."""
+    due = spx.world.cal.due
+    priced(spx, 3)
+    assert spx.night(due[-2]).exit_code == 0
+    spx.wiki.pages[INDEX_PAGES["SPX"].changes_title] = "<p>I was here</p>"
+    result = spx.night(due[-1])
+    assert (result.outcome, spx.report()["composition_status"]) == ("ok", {"SPX": "unavailable"})
+    assert "wikipedia_page_unusable" in spx.report()["notes"]
+    message = {"title": "market-data: ok", "priority": "min", "body": "ok\nSPX page unusable"}
+    assert spx.world.ntfy.sent[-1] == message
+
+
+# --- a failure nobody expected --------------------------------------------------------------------
+
+
+def _bug(*args, **kwargs):
+    raise KeyError("synthetic /private/path detail")
+
+
+def _degraded_by_the_step(index: Index, result, day: date, *others: str) -> dict:
+    """The night fetched, published and judged its prices, and says that the step failed."""
+    report = index.report()
+    assert (result.outcome, result.exit_code) == ("degraded", 3), report
+    assert (report["error"], report["reasons"]) == (None, ["composition_error", *others])
+    assert "composition_error" in report["notes"]
+    said = "compositions: degraded source=wikipedia error=KeyError reasons=composition_error"
+    assert report["steps"].count(said) == 1
+    assert "/private/path" not in str(report) + result.line
+    assert report["sessions_done"] == [day.isoformat()]
+    prices = index.world.read("prices")
+    assert prices.filter(pc.equal(prices["valid_date"], day)).num_rows == 4
+    assert not index.world.landed()
+    sent = index.world.ntfy.sent[-1]
+    assert sent["priority"] == "high" and "reasons: composition_error" in sent["body"]
+    assert report["counts_by_session"][day.isoformat()]["ok"] == 3  # AAA, BBB, CCC
+    return report
+
+
+@pytest.mark.parametrize("where", ["read", "work out", "after landing", "client"])
+def test_a_bug_in_the_step_does_not_stop_the_night(spx, monkeypatch, where):
+    """Wherever it fails, the members are those published so far, and the prices are there."""
+    from market_data.compositions import step
+
+    due = spx.world.cal.due
+    priced(spx, 3)
+    assert spx.night(due[-2]).exit_code == 0
+    spx.page("AAA BBB CCC", (due[-1], "+DDD"))
+    deps = {"wikipedia": _bug} if where == "client" else {}
+    with monkeypatch.context() as patch:
+        if where == "read":
+            patch.setattr(compositions, "published_sources", _bug)
+        elif where == "work out":
+            patch.setattr(step, "change_rows", _bug)
+        elif where == "after landing":
+            patch.setattr(pipeline, "CompositionReport", _bug)
+        result = spx.night(due[-1], deps=deps)
+    # what it had landed is published by the night: DDD is a member, and not linked yet
+    others = ["members_unresolved"] if where == "after landing" else []
+    report = _degraded_by_the_step(spx, result, due[-1], *others)
+    assert report["composition_status"] == {}
+    # the next run: nothing to repair by hand
+    again = Clock(spx.world.cal.close_utc[due[-1]] + NIGHTS + timedelta(hours=1))
+    assert spx.night(due[-1], clock=again).exit_code == 0
+    assert spx.held()[due[-1]] == "AAA BBB CCC DDD"
+
+
+@pytest.mark.parametrize("where", ["links", "comparison"])
+def test_a_bug_after_the_step_does_not_stop_the_night(spx, monkeypatch, where):
+    day = spx.world.cal.due[-1]
+    priced(spx)
+    if where == "links":
+        monkeypatch.setattr(compositions.CompositionStep, "link_again", _bug)
+    else:
+        monkeypatch.setattr(compositions, "differences", _bug)
+    report = _degraded_by_the_step(spx, spx.night(), day)
+    assert report["composition_status"] == {"SPX": "good"}
+
+
+def test_a_damaged_archive_does_not_stop_the_night(spx):
+    """One archived answer cut by ten bytes: the page before it, and the prices."""
+    due = spx.world.cal.due
+    priced(spx, 4)
+    assert spx.night(due[-3]).exit_code == 0
+    assert spx.night(due[-2]).exit_code == 0
+    folder = spx.world.paths["archive"] / "wikipedia"
+    for title in {path.parent for path in folder.glob("*/*.bin")}:
+        newest = max(title.glob("*.bin"))
+        newest.write_bytes(newest.read_bytes()[:-10])
+    spx.wiki.down()
+    result = spx.night(due[-1])
+    assert (result.outcome, spx.report()["composition_status"]) == ("ok", {"SPX": "unavailable"})
+    assert spx.report()["sessions_done"] == [due[-1].isoformat()]
 
 
 # --- the container killed -------------------------------------------------------------------------

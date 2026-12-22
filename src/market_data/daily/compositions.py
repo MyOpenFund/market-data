@@ -6,9 +6,11 @@ itself (compositions and identifiers, no price), refuses the preconditions the n
 publishes what an interrupted run left before it works anything out. After the night's map has
 published, the links are worked out again: a member mapped tonight counts tonight.
 
-Wikipedia is never a reason to fail the night: a page refused, late or wrong is a note, and the
-last good composition stays. Only a conflict that lasts degrades it. A publication that fails, a
-wrong setting or a bug is the error it is in every other step.
+The step never stops the night. A page refused, late or wrong is a note, and the last good
+composition stays; a conflict that lasts degrades it. Any failure nobody expected, here or when the
+links are worked out again, is caught by the run (``daily.run``): the night goes on with what is
+published, and is degraded (``composition_error``). Only a setting that makes no sense, a store
+that could not take the rows and a publication that fails end the run, as in every other step.
 """
 
 from __future__ import annotations
@@ -120,6 +122,7 @@ class CompositionStep:
                 reports=self.deps.reports,
                 lag_sessions=self.config.compositions_lag_sessions,
                 refresh_days=self.config.compositions_refresh_days,
+                max_batch_rows=self.config.max_batch_rows,
             )
         finally:
             client.close()
@@ -202,7 +205,8 @@ class CompositionStep:
 
     def lines(self) -> list[str]:
         """The notification's: ``SPX +LNG +ROIV -ARE -MOS``. Public tickers; with
-        ``MOF_DAILY_NTFY_MAX_NAMES=0`` their number only."""
+        ``MOF_DAILY_NTFY_MAX_NAMES=0`` their number only. Then the pages that cannot be used: a
+        page whose layout changed is for the operator to look at, one refused comes back alone."""
         if self.report is None:
             return []
         out = []
@@ -212,7 +216,7 @@ class CompositionStep:
                     out.append(f"{code} {what}{' '.join(names)}")
                 else:
                     out.append(f"{code} {what}{len(names)} change(s)")
-        return out
+        return out + [f"{code} page unusable" for code in self.report.unusable]
 
 
 def differences(

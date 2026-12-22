@@ -10,6 +10,7 @@ import pytest
 from open_data_store.config import StoreConfig
 from open_data_store.contracts.standard.market import INSTRUMENT_IDENTIFIERS, MARKET_CONTRACTS
 from open_data_store.contracts.standard.sources import SOURCES
+from open_data_store.lake import connect
 from open_data_store.market.asof import sessions
 from open_data_store.market.returns import resolve_actions, resolve_prices, total_return
 from open_data_store.market.store import load_market_inputs
@@ -1991,6 +1992,24 @@ def test_compositions_refused_before_any_request(env, run, wiki, monkeypatch, ca
     assert "bad effective" in refused("--write")
     assert wiki.requests == [] and not (env["store"] / "landing").exists()
     assert not env["archive"].exists()
+
+
+def test_compositions_refused_by_a_store_that_would_not_take_them(env, run, wiki, capsys):
+    con = connect(env["cfg"], read_only=False)
+    con.execute("DELETE FROM lake.ref.contracts WHERE name = 'index_changes'")
+    con.close()
+    assert run("compositions", "--write") == EXIT_ERROR
+    assert "the store has not approved index_changes_v1" in capsys.readouterr().err
+    assert wiki.requests == [] and not (env["store"] / "landing").exists()
+    assert run("compositions") == EXIT_OK  # a dry run lands nothing
+
+
+def test_compositions_dry_run_over_a_damaged_archive(env, run, wiki, capsys):
+    assert run("compositions", "--write", "--index", "NDX") == EXIT_OK
+    for path in (env["archive"] / "wikipedia").rglob("*.bin"):
+        path.write_bytes(path.read_bytes()[:-10])
+    assert run("compositions", "--index", "NDX") == EXIT_OK
+    assert capsys.readouterr().out.count("(archived: none)") == 2
 
 
 def test_compositions_first_date_and_correction(env, run, wiki, monkeypatch, tmp_path):

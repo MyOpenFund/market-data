@@ -114,12 +114,34 @@ def test_request_shape(tmp_path):
     assert dict(request.url.params) == {
         "action": "parse",
         "page": TITLE,
+        "redirects": "1",
         "prop": "text|revid",
         "format": "json",
         "formatversion": "2",
     }
     assert request.headers["User-Agent"] == UA
     assert page == Page(title=TITLE, revision=1391748949, fetched_at=NOW, html=HTML)
+
+
+def test_a_moved_page_is_followed(tmp_path):
+    """The answer of the API with ``redirects``: the page kept under the title asked for, the
+    sidecar says which one it is now."""
+    target = "S&P 500 component changes"
+    body = answer(title=target)
+    body["parse"]["redirects"] = [{"from": TITLE, "to": target}]
+    page = client(tmp_path, Wiki(httpx.Response(200, json=body))).fetch(TITLE)
+    assert (page.title, page.revision) == (TITLE, 1391748949)
+    archive = PageArchive(tmp_path)
+    assert archive.pages(TITLE) == [page] and archive.pages(target) == []
+    (sidecar,) = tmp_path.rglob("*.json")
+    meta = json.loads(sidecar.read_text())
+    assert (meta["title"], meta["final_title"]) == (TITLE, target)
+
+
+@pytest.mark.parametrize("body", [b"", b"[]", b'{"parse": 3}', b'{"parse": {"title": 7}}'])
+def test_an_answer_without_a_title_is_archived_as_well(tmp_path, body):
+    path = PageArchive(tmp_path).put(TITLE, 200, body, NOW)
+    assert json.loads(path.with_suffix(".json").read_text())["final_title"] is None
 
 
 def test_retry_after_is_obeyed(tmp_path):
@@ -299,6 +321,33 @@ def test_the_newest_pages_without_the_older_ones(tmp_path):
     with pytest.raises(ValueError, match="corrupted"):
         next(newest)
     assert list(archive.read("another page", newest_first=True)) == []
+
+
+@pytest.mark.parametrize("damage", ["cut", "no answer", "sidecar cut", "sidecar without a time"])
+def test_a_damaged_answer_can_be_left_out(tmp_path, damage):
+    archive, good = PageArchive(tmp_path), json.dumps(answer(revision=1)).encode()
+    archive.put(TITLE, 200, good, NOW)
+    path = archive.put(TITLE, 200, json.dumps(answer(revision=2)).encode(), NOW + timedelta(days=1))
+    sidecar = path.with_suffix(".json")
+    if damage == "cut":
+        path.write_bytes(path.read_bytes()[:-10])
+    elif damage == "no answer":
+        path.unlink()
+    elif damage == "sidecar cut":
+        sidecar.write_bytes(sidecar.read_bytes()[:-10])
+    else:
+        sidecar.write_text(json.dumps({"title": TITLE, "status": 200, "sha256": "0"}))
+    # what a Mac leaves on a share: not ours
+    (path.parent / f"._{path.name}").write_bytes(b"\x00\x05\x16\x07")
+    (path.parent / f"._{sidecar.name}").write_bytes(b"\x00\x05\x16\x07")
+    said = []
+    left = archive.read(TITLE, newest_first=True, damaged=said.append)
+    assert [page.revision for page in left] == [1]
+    assert len(said) == 1 and "corrupted" in said[0] and str(tmp_path) not in said[0]
+    with pytest.raises(ValueError, match="corrupted"):
+        archive.pages(TITLE)
+    if damage != "no answer":
+        assert archive.last_answer(TITLE) == NOW + timedelta(days=1)
 
 
 def test_the_time_of_the_last_answer(tmp_path):

@@ -100,7 +100,8 @@ INDEX_PAGES: dict[str, IndexPages] = {
 
 @dataclass(frozen=True)
 class Page:
-    """One rendered page: the title asked for, its revision id and when it was read."""
+    """One rendered page: the title asked for (moved since or not), its revision id and when it was
+    read."""
 
     title: str
     revision: int
@@ -153,10 +154,28 @@ def _page(title: str, body: bytes, fetched_at: datetime) -> Page:
     return Page(title=title, revision=revision, fetched_at=fetched_at, html=html)
 
 
+def _final_title(body: bytes) -> str | None:
+    """The title of the page an answer holds: not the one asked for when that one was moved."""
+    try:
+        title = json.loads(body)["parse"]["title"]
+    except (ValueError, LookupError, TypeError):
+        return None
+    return title if isinstance(title, str) else None
+
+
+def _time_of(name: str) -> datetime | None:
+    """The time an archived file's name starts with; None for a file that is not ours."""
+    try:
+        return datetime.strptime(name.partition("-")[0], _STAMP).replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
 class PageArchive:
-    """Wikipedia's answers as received: ``<root>/wikipedia/<title, percent-encoded>/<UTC
-    time>-<sha256 prefix>.bin`` plus a ``.json`` sidecar (title, status, sha256, fetched_at).
-    Files are never rewritten."""
+    """Wikipedia's answers as received: ``<root>/wikipedia/<title asked, percent-encoded>/<UTC
+    time>-<sha256 prefix>.bin`` plus a ``.json`` sidecar (title, final_title, status, sha256,
+    fetched_at). ``final_title`` is the title of the page answered: another one once the page asked
+    for was moved. Files are never rewritten."""
 
     def __init__(self, root: Path) -> None:
         self.root = Path(root)
@@ -172,8 +191,8 @@ class PageArchive:
         directory = self._dir(title)
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / f"{fetched_at.strftime(_STAMP)}-{digest[:16]}.bin"
-        meta = {"title": title, "status": status, "sha256": digest,
-                "fetched_at": fetched_at.isoformat()}  # fmt: skip
+        meta = {"title": title, "final_title": _final_title(body), "status": status,
+                "sha256": digest, "fetched_at": fetched_at.isoformat()}  # fmt: skip
         _publish(path, body)
         # the sidecar last: an answer without one is a write that did not finish
         _publish(path.with_suffix(".json"), json.dumps(meta, sort_keys=True).encode())
@@ -184,31 +203,53 @@ class PageArchive:
         an answer that is no longer what was archived raises ``ValueError``."""
         return list(self.read(title))
 
-    def read(self, title: str, *, newest_first: bool = False) -> Iterator[Page]:
+    def read(
+        self,
+        title: str,
+        *,
+        newest_first: bool = False,
+        damaged: Callable[[str], object] | None = None,
+    ) -> Iterator[Page]:
         """``pages``, each read from the disk when it is asked for: a night needs the last few of
-        an archive that grows by one page of 0.3 to 0.65 MB a night."""
-        sidecars = self._dir(title).glob("*.json")
+        an archive that grows by one page of 0.3 to 0.65 MB a night. ``damaged``: told of each
+        answer that cannot be read any more, which is then left out instead of raising."""
+        sidecars = [path for path in self._dir(title).glob("*.json") if _time_of(path.name)]
         for sidecar in sorted(sidecars, reverse=newest_first):  # the name starts with the time
+            try:
+                page = self._archived(title, sidecar)
+            except ValueError as exc:
+                if damaged is None:
+                    raise
+                damaged(str(exc))
+                continue
+            if page is not None:
+                yield page
+
+    def _archived(self, title: str, sidecar: Path) -> Page | None:
+        """One archived answer: None when it holds no page of ``title``, ``ValueError`` when it is
+        no longer what was archived."""
+        wrong = f"archived Wikipedia answer {sidecar.stem} of {title!r} is missing or corrupted"
+        try:
             meta = json.loads(sidecar.read_bytes())
             # another title can share the directory where file names ignore case
             if meta["title"] != title or meta["status"] != 200:
-                continue
-            path = sidecar.with_suffix(".bin")
-            body = path.read_bytes() if path.exists() else b""
-            if hashlib.sha256(body).hexdigest() != meta["sha256"]:
-                raise ValueError(f"archived Wikipedia answer {path} is missing or corrupted")
-            try:
-                yield _page(title, body, datetime.fromisoformat(meta["fetched_at"]))
-            except WikipediaError:
-                continue
+                return None
+            digest, fetched_at = meta["sha256"], datetime.fromisoformat(meta["fetched_at"])
+            body = sidecar.with_suffix(".bin").read_bytes()
+        except (OSError, ValueError, LookupError, TypeError) as exc:
+            raise ValueError(f"{wrong} ({type(exc).__name__})") from None
+        if hashlib.sha256(body).hexdigest() != digest:
+            raise ValueError(wrong)
+        try:
+            return _page(title, body, fetched_at)
+        except WikipediaError:
+            return None
 
     def last_answer(self, title: str) -> datetime | None:
         """The time of the newest answer, whatever its status; None before the first one. An
         answer whose sidecar was never written counts: a run was there."""
-        names = [path.name for path in self._dir(title).glob("*.bin")]
-        if not names:
-            return None
-        return datetime.strptime(max(names).partition("-")[0], _STAMP).replace(tzinfo=UTC)
+        times = (_time_of(path.name) for path in self._dir(title).glob("*.bin"))
+        return max(filter(None, times), default=None)
 
 
 class WikipediaClient:
@@ -254,8 +295,9 @@ class WikipediaClient:
     def fetch(self, title: str) -> Page:
         """The page ``title`` as rendered now; ``WikipediaError`` when it is not available."""
         self._wait_out(title)
-        params = {"action": "parse", "page": title, "prop": "text|revid", "format": "json",
-                  "formatversion": "2"}  # fmt: skip
+        # ``redirects``: a page that was moved is followed to its new title
+        params = {"action": "parse", "page": title, "redirects": "1", "prop": "text|revid",
+                  "format": "json", "formatversion": "2"}  # fmt: skip
         for attempt in range(MAX_TRIES):
             asked = None
             try:

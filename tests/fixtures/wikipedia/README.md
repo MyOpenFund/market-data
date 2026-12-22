@@ -10,7 +10,7 @@ the table rows: the table's id, its cells' text and their spans; links, notes an
 | `ndx_members.html` | [List of NASDAQ-100 companies](https://en.wikipedia.org/w/index.php?oldid=1392578254) | 1392578254 |
 | `ndx_changes.html` | [Historical components of the Nasdaq-100](https://en.wikipedia.org/w/index.php?oldid=1392473608) | 1392473608 |
 
-The tests on a file skip while it is not in the folder.
+`ndx_changes.html` is still to come: the tests on it skip while it is not in the folder.
 
 Text by Wikipedia contributors (each page's history names them), licensed under
 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). These files stay under that

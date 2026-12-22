@@ -48,9 +48,12 @@ With ``MOF_DAILY_COMPOSITIONS=wikipedia`` a step comes before all that (``daily.
 the index members read from Wikipedia, landed and published on their own, before the night takes
 its clock. It checks the same preconditions, publishes the leftovers first, and shares the run's
 dump. After step 5's publish the links of the index symbols are worked out again and published.
-Its settings are refused before any request; Wikipedia itself never fails the run: notes, and the
-reason ``composition_conflict`` once two pages have disagreed for more than
-``MOF_COMPOSITIONS_CONFLICT_SESSIONS`` sessions. Off (the default), nothing of it runs.
+Its settings, and a store that has not approved its contracts, are refused before any request;
+otherwise it never stops the run: Wikipedia's troubles are notes, with the reason
+``composition_conflict`` once two pages have disagreed for more than
+``MOF_COMPOSITIONS_CONFLICT_SESSIONS`` sessions, and a failure nobody expected (``STEP_FATAL``
+apart: a publication that fails stays an error) leaves the published compositions in force and ends
+the run ``degraded`` with ``composition_error``. Off (the default), nothing of it runs.
 
 A dry run (``write=False``) stops before the first network call: it prints the plan (sessions,
 requests, quota) and the verdict on what is stored, and writes nothing (no report file).
@@ -98,6 +101,7 @@ from market_data.daily.config import OFF, ConfigError, DailyConfig
 from market_data.daily.exceptions import ExceptionsFileError, load_exceptions
 from market_data.daily.notify import ntfy_message, send_ntfy
 from market_data.daily.publish import (
+    DumpError,
     PublishError,
     Runner,
     _run_subprocess,
@@ -129,6 +133,14 @@ NOT_PUBLISHED = "session_not_published"  # reason: the daily source refused a se
 # adapter's retries, an unusable answer) degrades the run; a refused key stays an error.
 PROVIDER_ERRORS: tuple[type[Exception], ...] = (MassiveError, TiingoError)
 KEY_ERRORS: tuple[type[Exception], ...] = (MassiveKeyError, TiingoKeyError)
+COMPOSITION_ERROR = "composition_error"  # note and reason: the composition step failed
+# What the composition step may end the run with; any other exception of it degrades the run.
+STEP_FATAL: tuple[type[Exception], ...] = (
+    ConfigError,
+    PreconditionError,
+    DumpError,
+    PublishError,
+)
 _STORE_ENV_PREFIX = "OPEN_DATA_STORE_"  # the store's own variables (``StoreConfig.from_env``)
 
 
@@ -246,6 +258,7 @@ class _Record:
     provider_errors: set[str] = field(default_factory=set)  # <source>_<step> of failed calls
     not_published: set[date] = field(default_factory=set)  # sessions refused as not yet published
     members: compositions.CompositionStep | None = None  # the composition step (None: off)
+    members_error: bool = False  # it failed somewhere: the run is degraded
     started: float = field(default_factory=time.monotonic)
 
     def call(self, key: str, n: int) -> None:
@@ -279,6 +292,16 @@ class _Record:
         self.call(WIKIPEDIA, result.counts["requests"])
         assert self.members is not None
         self.notes |= self.members.notes()
+
+    def members_failed(self, exc: Exception) -> None:
+        """A failure of the composition step nobody expected (the exception type only): the run
+        goes on with the compositions published so far, and ends degraded."""
+        self.members_error = True
+        self.notes.add(COMPOSITION_ERROR)
+        self.steps.append(
+            f"compositions: degraded source={WIKIPEDIA} error={type(exc).__name__} "
+            f"reasons={COMPOSITION_ERROR}"
+        )
 
     def published(self, rep: PublishReport) -> None:
         self.publish["batches"] += len(rep.published)
@@ -571,9 +594,7 @@ class _Night:
             self.map(view, ctx, plan.fetch)
             self.publish()
             view = self.view()
-            if self.rec.members is not None and (line := self.rec.members.link_again(view)):
-                self.rec.steps.append(line)
-                self.publish()
+            if self.link_again(view):
                 view = self.view()
             # a mapping that changed (a symbol mapped late) reaches back over the checked window:
             # its archived sessions are built too (identical re-landed rows are skipped at publish)
@@ -692,10 +713,31 @@ class _Night:
                 line = f"map: degraded {OPENFIGI}_jobs={capped.asked}"
                 self.rec.provider_error(OPENFIGI, "map", capped.failed, line)
 
+    def link_again(self, view: StoreView) -> bool:
+        """The links of the index symbols after a map, published; False when none changes."""
+        if self.rec.members is None:
+            return False
+        try:
+            line = self.rec.members.link_again(view)
+        except Exception as exc:  # noqa: BLE001 - the step never stops the run
+            self.rec.members_failed(exc)
+            return False
+        if line is None:
+            return False
+        self.rec.steps.append(line)
+        self.publish()
+        return True
+
     def compare_compositions(self) -> None:
         """Notes how many members differ between the newest file composition and Wikipedia's."""
-        order = self.rec.precedence["snapshots"]
-        found = compositions.differences(self.view(), self.config, self.now, order)
+        if self.rec.members is None:
+            return
+        order, view = self.rec.precedence["snapshots"], self.view()
+        try:
+            found = compositions.differences(view, self.config, self.now, order)
+        except Exception as exc:  # noqa: BLE001 - the step never stops the run
+            self.rec.members_failed(exc)
+            return
         self.rec.notes |= {f"composition_differs_{index}_{n}" for index, n in found.items()}
 
     def dry(self) -> tuple[_steps.Evaluation, str]:
@@ -783,7 +825,12 @@ def run_daily(config: DailyConfig, deps: DailyDeps, *, write: bool) -> DailyResu
             rec.members = compositions.CompositionStep(config, deps, run_id)  # refuses bad settings
             if write:
                 started = now
-                rec.members_done(rec.members.run(lambda: publisher.publish(started)))
+                try:
+                    rec.members_done(rec.members.run(lambda: publisher.publish(started)))
+                except STEP_FATAL:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - the step never stops the run
+                    rec.members_failed(exc)
                 now = deps.now()  # after what the step landed: the night sees it
         night = _Night(config, deps, now, run_id, rec, publisher)
         if not write:
@@ -795,9 +842,9 @@ def run_daily(config: DailyConfig, deps: DailyDeps, *, write: bool) -> DailyResu
             )
             dry = DailyResult(outcome, EXIT[outcome], (), line)
         else:
-            ev = _with_provider_errors(night.write(), rec)
-            if rec.members is not None:
-                night.compare_compositions()
+            ev = night.write()
+            night.compare_compositions()
+            ev = _with_provider_errors(ev, rec)
             if publisher.dump is not None:
                 prune_dumps(deps.backups, config.dump_retention_days, now)
     except Exception as exc:  # noqa: BLE001 - doctrine: every failure ends in an error report
@@ -820,13 +867,16 @@ def run_daily(config: DailyConfig, deps: DailyDeps, *, write: bool) -> DailyResu
 
 def _with_provider_errors(ev: _steps.Evaluation, rec: _Record) -> _steps.Evaluation:
     """The final evaluation degraded by ``provider_error`` when a provider call failed, by
-    ``session_not_published`` when the daily source refused a session as not yet published, and by
-    ``composition_conflict`` when an index has been in conflict for too long."""
+    ``session_not_published`` when the daily source refused a session as not yet published, by
+    ``composition_conflict`` when an index has been in conflict for too long, and by
+    ``composition_error`` when the composition step failed."""
     added = {PROVIDER_ERROR} if rec.provider_errors else set()
     if rec.not_published:
         added.add(NOT_PUBLISHED)
     if rec.members is not None and rec.members.lasting_conflict:
         added.add(pipeline.COMPOSITION_CONFLICT)
+    if rec.members_error:
+        added.add(COMPOSITION_ERROR)
     if not added:
         return ev
     reasons = tuple(sorted({*ev.verdict.reasons, *added}))

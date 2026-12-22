@@ -416,8 +416,9 @@ nightly job does the same by itself with `MOF_DAILY_COMPOSITIONS=wikipedia`. It 
 `index_snapshots`, `index_changes` and `wikipedia:<symbol>` rows of `instrument_identifiers`, all
 under the source `wikipedia`; the store must have approved `index_snapshots:1` and
 `index_changes:1`. `--write` is refused while a batch of these tables waits in the landing. Every
-page read is kept in the raw archive (`wikipedia/`, some 1.4 MB a night for the two indices), with
-the times of the runs; the dates of knowledge depend on them: do not prune it.
+page read is kept in the raw archive (`wikipedia/`, some 1.4 MB a night for the two indices, about
+0.5 GB a year), with the times of the runs; the dates of knowledge depend on them: do not prune it.
+A page that was moved is followed to its new title.
 
 **How it decides.** An index has two pages: its dated changes say when, its list of today's
 members checks the result. The first run walks back from the list to `MOF_COMPOSITIONS_SINCE`; the
@@ -432,15 +433,18 @@ next ones only move forward. Two pages that disagree are never settled in silenc
 | `conflict`, `refused` | The pages disagree (`refused`: on many symbols, or a page is cut short). | nothing for this index |
 | `error` | No usable page at all yet. | nothing for this index |
 
-The command exits 3 on the last three. In the nightly job they are notes of the report
+The command exits 3 on the last three, and refuses to write (exit 1, before any request) when the
+store has not approved the two contracts. In the nightly job they are notes of the report
 (`wikipedia_unavailable`, `wikipedia_page_unusable`, `composition_conflict`) and the last good
 composition stays; the night degrades only when a conflict lasts more than
 `MOF_COMPOSITIONS_CONFLICT_SESSIONS` sessions, or by the usual guard when the newest composition,
-of any source, is more than `MOF_DAILY_MAX_SNAPSHOT_AGE_DAYS` days old. The notification names the
-changes of the day, on `ok` nights too: `SPX +LNG +ROIV -ARE -MOS` (all of them;
-`MOF_DAILY_NTFY_MAX_NAMES=0` leaves their number only). An entry or exit that a night moves to
-another date or takes back is said as well (`SPX withdrawn +XYZ 2026-12-18`, note
-`composition_withdrawn_SPX_1`).
+of any source, is more than `MOF_DAILY_MAX_SNAPSHOT_AGE_DAYS` days old. A failure of the step that
+nobody expected never stops the night either: prices are fetched and judged on the compositions
+published so far, and the night is `degraded` with the reason `composition_error`. The notification
+says when a page cannot be used (`SPX page unusable`), and names the changes of the day, on `ok`
+nights too: `SPX +LNG +ROIV -ARE -MOS` (all of them; `MOF_DAILY_NTFY_MAX_NAMES=0` leaves their
+number only). An entry or exit that a night moves to another date or takes back is said as well
+(`SPX withdrawn +XYZ 2026-12-18`, note `composition_withdrawn_SPX_1`).
 
 **A conflict that stays.** The run's `compositions.json`, in its directory under
 `MOF_MARKET_REPORTS/runs/`, names what differs. Wikipedia usually corrects itself in a day or two.
@@ -452,6 +456,10 @@ Otherwise:
 - a change dated just before the first build, which the page did not have yet that day (it shows
   as `set_aside`): `market-data compositions --rebuild --write` walks back again. What differs is
   restated with today's date of knowledge.
+
+`--rebuild` with the same `--since` changes nothing that is right already. With an earlier
+`--since`, the dates it adds are history, known at their own opening: a read as of a past night then
+finds compositions that it did not find that night.
 
 **Your own compositions come first.** File sources precede `wikipedia` in the derived precedence,
 date by date: your composition holds on its own date and until Wikipedia's next one. Set
@@ -470,8 +478,8 @@ between the newest file composition and Wikipedia's (`composition_differs_SPX_3`
   already published.
 - *Survivors.* A member that left before your first prices has no instrument: it stays listed and
   is counted (`unresolved_members` on the line), but a backtest on the resolved members alone sees
-  the survivors only. On the real S&P 500 pages, with a made-up mapping of the tickers priced
-  since 2024, a third of the members of mid-2016 have no instrument (174 of 508).
+  the survivors only. Of the 508 symbols of the S&P 500 in June 2016, 126 were no longer in the
+  index at the start of 2024: in a store whose prices begin there, they name no instrument.
 - *Weights*: none (`weight` is null). Other indices: none.
 - A row missing from the page of changes. The S&P 500 list dates its members' entries, which shows
   most of them; the Nasdaq-100 list has no dates. A ticker that was renamed stays under its new

@@ -6,9 +6,10 @@ holds none of its compositions (or ``rebuild``), else a step forward from what i
 (``timeline``); then the rows (``rows``), then the links of every index together (``links``).
 
 Which page is read
-- The newest archived answer that can be read. A page refused, or one that cannot be read tonight
-  (an emptied table), leaves its place to the one before it: a change announced there applies on
-  its day. The index is then ``unavailable``, and its compositions are not refreshed.
+- The newest archived answer that can be read. A page refused, or one that cannot be used (an
+  emptied table, a file damaged since), leaves its place to the one before it: a change announced
+  there applies on its day. The index is then ``unavailable``, and its compositions are not
+  refreshed.
 - An index without any usable page is an ``error``: nothing is said of it.
 
 A conflict
@@ -68,6 +69,7 @@ from market_data.compositions.pages import (
     PageError,
     WikipediaClient,
     WikipediaError,
+    _time_of,
     parse_changes,
     parse_members,
 )
@@ -155,10 +157,8 @@ class Traces:
         _publish(path, json.dumps({"what": what, "clock": at.isoformat()}).encode())
 
     def newest(self, what: str) -> datetime | None:
-        names = [path.name for path in self._dir.glob(f"*-{what}.json")]
-        if not names:
-            return None
-        return datetime.strptime(max(names).partition("-")[0], _STAMP).replace(tzinfo=UTC)
+        times = (_time_of(path.name) for path in self._dir.glob(f"*-{what}.json"))
+        return max(filter(None, times), default=None)
 
     @staticmethod
     def first_build(index_code: str) -> str:
@@ -184,13 +184,16 @@ class _Reads:
         self._have: list[_Read] = []
         self._rest = self._usable(archive, parse, rule)
 
+    def _left_out(self, reason: str) -> None:
+        if not self._have and self.unusable is None:
+            self.unusable = reason
+
     def _usable(self, archive: PageArchive, parse: Callable, rule: IndexPages) -> Iterator[_Read]:
-        for page in archive.read(self.title, newest_first=True):
+        for page in archive.read(self.title, newest_first=True, damaged=self._left_out):
             try:
                 rows = parse(page, rule)
             except PageError as exc:
-                if not self._have and self.unusable is None:
-                    self.unusable = str(exc)
+                self._left_out(str(exc))
                 continue
             self._have.append(_Read(page.fetched_at, page.revision, rows))
             yield self._have[-1]
@@ -481,7 +484,8 @@ class _Index:
         opening of the first published date and no page: the first build is not older."""
         archive, page = self.shared.archive, None
         built = Traces(archive).newest(Traces.first_build(self.rule.index_code))
-        for answer in archive.read(self.rule.changes_title) if built else ():
+        answers = archive.read(self.rule.changes_title, damaged=lambda reason: None)
+        for answer in answers if built else ():
             if answer.fetched_at > built:
                 break
             try:

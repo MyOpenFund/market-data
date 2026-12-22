@@ -521,7 +521,10 @@ def _index_reference(
 
 
 def _compositions(args: argparse.Namespace, run_id: str, started: datetime) -> pipeline.StepResult:
+    from open_data_store.config import StoreConfig
+
     from market_data.adapters.massive import MassiveAdapter
+    from market_data.daily.compositions import unapproved
     from market_data.daily.config import composition_settings
 
     try:
@@ -540,6 +543,11 @@ def _compositions(args: argparse.Namespace, run_id: str, started: datetime) -> p
         landing, reports = _write_needs(args)
         if not _store_configured():
             raise UsageError("--write needs the store: what it holds already must not land twice")
+        if missing := unapproved(StoreConfig.from_env()):
+            raise UsageError(
+                f"the store has not approved {', '.join(missing)}: approve them with its own "
+                "tooling first, it would refuse the rows"
+            )
         for contract in (INDEX_SNAPSHOTS, INDEX_CHANGES, INSTRUMENT_IDENTIFIERS):
             if _waiting(landing, contract):
                 raise UsageError(
@@ -589,7 +597,8 @@ def _compositions_plan(args: argparse.Namespace) -> bool:
     archive, archived = PageArchive(_archive(args).root), False
     for rule in (INDEX_PAGES[code] for code in dict.fromkeys(args.index)):
         for title in (rule.members_title, rule.changes_title):
-            newest = next(archive.read(title, newest_first=True), None)
+            pages = archive.read(title, newest_first=True, damaged=lambda reason: None)
+            newest = next(pages, None)
             have = "none"
             if newest is not None:
                 archived = True

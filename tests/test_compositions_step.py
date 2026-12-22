@@ -441,6 +441,56 @@ def test_an_emptied_table_leaves_the_page_before_it(nights):
     assert nights.run(6).status == {"SPX": "list_late"}
 
 
+def damage(nights: Nights, title: str, newest: int = 0) -> None:
+    """Cuts an archived answer by 10 bytes: the last one, or the one ``newest`` places before."""
+    folder = nights.archive.put(title, 0, b"", at(1)).parent
+    paths = [p for p in sorted(folder.glob("*.bin"), reverse=True) if p.stat().st_size]
+    paths[newest].write_bytes(paths[newest].read_bytes()[:-10])
+
+
+@pytest.mark.parametrize("title", [SMALL.members_title, SMALL.changes_title])
+def test_a_damaged_answer_leaves_the_one_before_it(nights, title):
+    nights.page("A B", "5 +C")
+    nights.run(3)
+    nights.run(4)
+    damage(nights, title)
+    nights.wiki.down()
+    report = nights.run(5)
+    assert (report.status, report.changes) == ({"SPX": "unavailable"}, {"SPX": ("+C",)})
+    assert (report.unusable, nights.said()) == (("SPX",), {3: "A B", 5: "A B C"})
+    assert any("corrupted" in problem for problem in report.problems)
+    # an older one is of no importance once a good one is there
+    nights.wiki.down(None)
+    report = nights.run(6)
+    assert (report.status, report.unusable) == ({"SPX": "list_late"}, ())
+
+
+def test_a_damaged_page_of_the_first_build(nights):
+    """Built again without the page that proves the history: only what precedes the first published
+    date is history, as when it is lost."""
+    nights.options["since"] = aug(10)
+    nights.page("A B C D", "5 +C", "11 +D")
+    nights.run(11)
+    damage(nights, SMALL.changes_title)
+    nights.run(12, rebuild=True, since=aug(3))
+    assert nights.known(aug(5)) == {(OPENING, opening(5))}
+    assert nights.said() == {3: "A B", 5: "A B C", 10: "A B C", 11: "A B C D"}
+
+
+def test_a_moved_page(nights):
+    nights.page("A B", "4 +C")
+    nights.run(3)
+    nights.wiki.moved = {SMALL.changes_title: "S&P 500 component changes"}
+    assert nights.run(4).status == {"SPX": "list_late"}
+    assert nights.said() == {3: "A B", 4: "A B C"}
+    # the redirect itself, not followed, holds no table
+    nights.wiki.pages[SMALL.changes_title] = (
+        '<div class="mw-parser-output"><div class="redirectMsg"><p>Redirect to:</p></div></div>'
+    )
+    report = nights.run(5)
+    assert (report.status, report.unusable) == ({"SPX": "unavailable"}, ("SPX",))
+
+
 def test_nothing_to_compute_on(nights):
     nights.page("A B")
     nights.wiki.down()
@@ -747,7 +797,91 @@ def test_killed_while_landing(nights, monkeypatch, after, leftovers):
     assert nights.landed == {}
 
 
+# --- several batches ------------------------------------------------------------------------------
+
+
+def batches(landing: Path) -> list[pa.Table]:
+    """The compositions that wait, in the order they were landed."""
+    waiting = landing.glob("index_snapshots_v1/*")
+    order = sorted(waiting, key=lambda p: json.loads((p / "batch.json").read_text())["written_at"])
+    return [pq.read_table(batch / "data.parquet") for batch in order]
+
+
+def test_a_history_in_several_batches(tmp_path):
+    """The publisher takes the batches of one run and table; no composition is cut, whatever the
+    limit, and the store holds what one batch gives."""
+    stores = {}
+    for limit in (None, 1200, 100):
+        root = tmp_path / str(limit)
+        root.mkdir()
+        nights = Nights(root, Real(root), (SPX, SMALL_NDX), date(2026, 11, 2))
+        nights.options["corrections"] = load_corrections()
+        nights.wiki.pages[SPX.members_title] = real_page("spx_members.html")
+        nights.wiki.pages[SPX.changes_title] = real_page("spx_changes.html")
+        nights.page("AAPL MSFT NVDA", rule=SMALL_NDX)
+        nights.compute(REPLAY, max_batch_rows=limit)
+        waiting = batches(nights.landing)
+        days = [set(zip(*(b[c].to_pylist() for c in ("index_code", "valid_date")), strict=True))
+                for b in waiting]  # fmt: skip
+        assert sum(map(len, days)) == len(set().union(*days)), "a composition is cut"
+        assert (len(waiting) > 1) == bool(limit)
+        if limit:
+            assert all(
+                b.num_rows <= limit or len(d) == 1 for b, d in zip(waiting, days, strict=True)
+            )
+            newest = [max(day for _, day in group) for group in days]
+            assert newest == sorted(newest, reverse=True)
+        nights.landed = nights.store.publish(nights.landing, nights.clock())
+        order = [(name, "ascending") for name in INDEX_SNAPSHOTS.natural_key]
+        stores[limit] = nights.store.read(INDEX_SNAPSHOTS).drop_columns("known_at").sort_by(order)
+        nights.run(REPLAY + timedelta(minutes=10), max_batch_rows=limit)
+        assert nights.landed == {}
+    assert stores[None].equals(stores[1200]) and stores[None].equals(stores[100])
+
+
+@pytest.mark.parametrize("after", [1, 2])
+def test_killed_between_two_batches(nights, monkeypatch, after):
+    """A first build killed after its newest batch: the store goes on from there, and a history
+    built again completes it at its own dates of knowledge."""
+    nights.page("A B C D E", "5 +C", "6 +D", "7 +E")
+    real, done = pipeline.write_batch, []
+
+    def write(contract, *args, **kwargs):
+        if contract is INDEX_SNAPSHOTS:
+            if len(done) == after:
+                raise KeyboardInterrupt
+            done.append(contract)
+        return real(contract, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pipeline, "write_batch", write)
+        with pytest.raises(KeyboardInterrupt):
+            nights.compute(at(7), max_batch_rows=5)
+    nights.store.publish(nights.landing, nights.clock())
+    assert nights.said() == dict([(6, "A B C D"), (7, "A B C D E")][-after:])
+    assert nights.run(10).status == {"SPX": "good"}
+    nights.run(11, rebuild=True)
+    assert nights.said() == {3: "A B", 5: "A B C", 6: "A B C D", 7: "A B C D E"}
+    for day in (3, 5, 6, 7):
+        assert nights.known(aug(day)) == {(OPENING, opening(day))}, day
+
+
 # --- links ----------------------------------------------------------------------------------------
+
+
+def test_the_members_of_2016_that_left_before_2024(tmp_path):
+    """The README's figure for the survivors: symbols of June 2016 that were no longer in the
+    index at the start of 2024, hence without a price in a store that begins there."""
+    nights = Nights(tmp_path, rules=(SPX,), since=date(2015, 1, 1))
+    nights.options["corrections"] = load_corrections()
+    nights.wiki.pages[SPX.members_title] = real_page("spx_members.html")
+    nights.wiki.pages[SPX.changes_title] = real_page("spx_changes.html")
+    nights.run(REPLAY)
+    then, later = (
+        nights.held()[max(day for day in nights.held() if day <= limit)]
+        for limit in (date(2016, 6, 30), date(2024, 1, 2))
+    )
+    assert (len(then), len(then - later)) == (508, 126)
 
 
 def test_links_follow_every_index_and_keep_names_private(tmp_path):

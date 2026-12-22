@@ -44,11 +44,13 @@ def changes_html(changes: Iterable[Change]) -> str:
 
 class Wikipedia:
     """Answers the pages of ``pages`` (title -> HTML). ``refuse``: title -> the HTTP status, or the
-    exception, that answers instead. ``requests``: the titles asked, tries included."""
+    exception, that answers instead. ``moved``: title -> the title it now redirects to.
+    ``requests``: the titles asked, tries included."""
 
     def __init__(self) -> None:
         self.pages: dict[str, str] = {}
         self.refuse: dict[str, int | Exception] = {}
+        self.moved: dict[str, str] = {}
         self.requests: list[str] = []
         self.agents: set[str] = set()
 
@@ -61,8 +63,10 @@ class Wikipedia:
             raise refusal
         if refusal is not None:
             return httpx.Response(refusal)
-        html = self.pages[title]
-        answer = {"title": title, "revid": 1000 + len(self.requests), "text": html}
+        final = self.moved.get(title, title)
+        answer = {"title": final, "revid": 1000 + len(self.requests), "text": self.pages[title]}
+        if final != title:
+            answer["redirects"] = [{"from": title, "to": final}]
         return httpx.Response(200, json={"parse": answer})
 
     def down(self, how: int | Exception | None = 503) -> None:

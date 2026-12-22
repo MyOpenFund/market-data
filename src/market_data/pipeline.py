@@ -1121,6 +1121,7 @@ class CompositionReport:
     unresolved: int  # memberships without instrument, past ones included
     # published entries and exits moved to another date or taken back, with their dates
     withdrawn: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    unusable: tuple[str, ...] = ()  # the indices whose newest page was read, and cannot be used
     reasons: tuple[str, ...] = ()  # the step-level ones
     problems: tuple[str, ...] = field(default=(), repr=False)  # why a page was not used
     unresolved_today: tuple[str, ...] = field(default=(), repr=False)  # private: current members
@@ -1166,6 +1167,30 @@ def _composition_detail(worked: _compositions.Worked) -> dict[str, Any]:
     }
 
 
+def _composition_batches(snapshots: pa.Table, max_rows: int | None) -> list[pa.Table]:
+    """``snapshots`` in batches of at most ``max_rows`` rows, the newest dates first. A composition
+    is never cut (a longer one is a batch of its own): each batch is published by itself, and a
+    reader between two would see half of the members. The newest first, because a run killed on the
+    way then leaves a store that goes on from today: ``--rebuild`` completes the past at its own
+    dates of knowledge, while a store left in the past would know every later date only now."""
+    if max_rows is None or snapshots.num_rows <= max_rows:
+        return [snapshots]
+    if max_rows < 1:
+        raise ValueError("max_batch_rows must be >= 1")
+    order = [("valid_date", "descending"), ("index_code", "ascending")]
+    rows = snapshots.sort_by([*order, ("source_symbol", "ascending")])
+    sizes = rows.group_by(["valid_date", "index_code"], use_threads=False).aggregate(
+        [("source_symbol", "count")]
+    )
+    batches, start, stop = [], 0, 0
+    for size in sizes["source_symbol_count"].to_pylist():  # in the order of the rows
+        if stop > start and stop + size - start > max_rows:
+            batches.append(rows.slice(start, stop - start))
+            start = stop
+        stop += size
+    return [*batches, rows.slice(start, stop - start)]
+
+
 def compositions(
     rules: Sequence[IndexPages],
     *,
@@ -1186,6 +1211,7 @@ def compositions(
     lag_sessions: int = 5,
     refresh_days: int = 7,
     rebuild: bool = False,
+    max_batch_rows: int | None = None,
 ) -> tuple[StepResult, CompositionReport]:
     """The compositions of ``rules``' indices (see the module docstring and
     ``compositions.step``). ``client``: None computes on the archived pages only, as a dry run
@@ -1193,7 +1219,8 @@ def compositions(
     source; no batch of these three tables may wait in the landing, its rows would be worked out a
     second time with another date of knowledge. ``corrections``: all of them. ``daily_code``: the
     source whose mapping says which instrument a ticker is. ``since``: the first date of a first
-    build. ``now``: the clock, read again once the pages are there.
+    build. ``now``: the clock, read again once the pages are there. ``max_batch_rows``: above it
+    the compositions land in several batches (``_composition_batches``).
 
     A page that is refused, late or wrong degrades the step, never fails it."""
     if write and (landing is None or reports is None):
@@ -1228,7 +1255,10 @@ def compositions(
             # without them
             (
                 (INSTRUMENT_IDENTIFIERS, worked.links.rows),
-                (INDEX_SNAPSHOTS, worked.snapshots),
+                *(
+                    (INDEX_SNAPSHOTS, batch)
+                    for batch in _composition_batches(worked.snapshots, max_batch_rows)
+                ),
                 (INDEX_CHANGES, worked.changes),
             ),
             landing=landing,
@@ -1251,6 +1281,7 @@ def compositions(
         conflict_sessions={code: i.conflict_sessions for code, i in indices.items()},
         unresolved=len(worked.links.unresolved),
         withdrawn={code: i.withdrawn for code, i in indices.items() if i.withdrawn},
+        unusable=tuple(code for code, i in indices.items() if i.unusable),
         reasons=tuple(reason for reason, holds in reasons.items() if holds),
         problems=tuple(f"{code}: {p}" for code, i in indices.items() for p in i.problems),
         unresolved_today=_compositions.unresolved_today(worked.links, worked.clock),

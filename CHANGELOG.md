@@ -48,7 +48,8 @@
   landing (a history load's included); a `MOF_DAILY_SNAPSHOT_PRECEDENCE` that is set must include
   `wikipedia`, last, or the job refuses to start; a conflict between the two pages of an index that
   lasts more than `MOF_COMPOSITIONS_CONFLICT_SESSIONS` sessions degrades the night
-  (`composition_conflict`). Other settings: `MOF_COMPOSITIONS_SINCE`, `_LAG_SESSIONS`,
+  (`composition_conflict`), and so does a failure of the step (`composition_error`), which never
+  stops the night. Other settings: `MOF_COMPOSITIONS_SINCE`, `_LAG_SESSIONS`,
   `_REFRESH_DAYS`, `_CORRECTIONS`.
 
 ## Earlier unreleased changes
