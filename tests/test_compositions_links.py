@@ -1,8 +1,9 @@
 """From index symbol to instrument (chantier 7, task 5).
 
 Lower-case names are instruments, upper-case ones tickers. ``Nights`` lands what ``link_rows``
-gives in a store, checked by the publisher's rules, and reads each composition back through
-``open_data_store.market._mapping``, which raises when two rows name two instruments on a date."""
+gives in a store, checked by the publisher's rules, and reads the compositions back through
+``open_data_store.market._mapping``, which raises when two rows name two instruments on a date. As
+the readers of the store do, it resolves a symbol on the date of the composition in force."""
 
 import random
 import tracemalloc
@@ -24,9 +25,9 @@ from open_data_store.sources import discover_sources, sources_table
 from test_compositions_rows import Lake, Memory, utc
 from test_compositions_timeline import SPX, real
 
-from market_data.compositions.links import Links, link_rows, spells
+from market_data.compositions.links import Links, cut_days, link_rows, spells
 from market_data.compositions.pages import Change
-from market_data.compositions.rows import change_rows, known_for, snapshot_rows
+from market_data.compositions.rows import Known, change_rows, known_for, snapshot_rows
 from market_data.compositions.timeline import Correction, first_build, load_corrections
 from market_data.resolve.mapping import MANUAL_SCHEMA, SPAN_SCHEMA, build_mapping
 
@@ -91,7 +92,22 @@ def missing(links: Links) -> list[str]:
     return [f"{symbol} {text(start, end)}" for symbol, start, end in links.unresolved]
 
 
+def session(at: datetime) -> date:
+    """The last session opened at ``at``, weekends apart."""
+    return (at - timedelta(hours=14, minutes=30)).date()
+
+
+def in_force(history, day: date) -> date:
+    return max(d for d in history if d <= day)
+
+
+def link(found, table: pa.Table, code: str = "massive", at: datetime = NIGHT) -> Links:
+    return link_rows(found, (), table, code, opened=session(at), known_at=at)
+
+
 class Nights:
+    """``held``: the compositions of the last night, with those that the cut days ask for."""
+
     def __init__(self, store=None) -> None:
         self.store = store or Memory()
         if store is None:
@@ -102,11 +118,13 @@ class Nights:
 
     def link(self, compositions, at: datetime = NIGHT, renames=(), changes=None) -> Links:
         """One night, its rows landed; the same night again has nothing to say."""
+        given = compositions, dict.fromkeys(compositions, ()) | (changes or {}), renames
+        opened = session(at)
 
         def run(at: datetime) -> Links:
             have = self.store.read(INSTRUMENT_IDENTIFIERS)
-            found = spells(compositions, changes, renames)
-            return link_rows(found, renames, have, "massive", known_at=at)
+            found = spells(*given, opened=opened)
+            return link_rows(found, renames, have, "massive", opened=opened, known_at=at)
 
         links = run(at)
         assert links.rows.schema == INSTRUMENT_IDENTIFIERS.schema
@@ -115,28 +133,49 @@ class Nights:
             assert landed == links.rows.num_rows
         again = run(at + timedelta(minutes=1))
         assert (again.rows.num_rows, again.unresolved) == (0, links.unresolved)
-        unknown = {
-            (day, symbol)
-            for day, symbol, instrument in self.read_back(compositions)
-            if instrument is None
+
+        cuts = cut_days(*given, opened=opened)
+        assert (
+            cuts.keys() == compositions.keys()
+            and max(set().union(*cuts.values(), {opened})) == opened
+        )
+        self.held = {
+            code: history | {day: history[in_force(history, day)] for day in cuts[code]}
+            for code, history in compositions.items()
         }
-        assert unknown == {
-            (day, symbol)
-            for history in compositions.values()
-            for day, members in history.items()
-            for symbol, start, end in links.unresolved
-            if symbol in members and start <= day and (end is None or day < end)
-        }
+        self.check(links, opened)
         return links
 
-    def read_back(self, compositions) -> list[tuple[date, str, str | None]]:
-        """Each member of each composition, as the readers of the store resolve it."""
+    def check(self, links: Links, opened: date) -> None:
+        """Around every date of a composition or of a link, what a reader says is what the links
+        say of that very day, and the unresolved are the members without instrument."""
+        mappings = symbol_mappings(self.store.read(INSTRUMENT_IDENTIFIERS))
+        dates = {day for history in self.held.values() for day in history}
+        dates |= {day for rows in mappings.values() for row in rows for day in row[:2] if day}
+        near = sorted({day + timedelta(days=n) for day in dates for n in (-1, 0, 1)})
+        for code, history in self.held.items():
+            days = [day for day in near if min(history) <= day <= opened]
+            for day, symbol, who in self.read_back({code: history}, days):
+                on_the_day = resolve(mappings, f"wikipedia:{symbol}", day)
+                assert who == on_the_day, (code, day, symbol)
+                missed = [
+                    part
+                    for part in links.unresolved
+                    if part[0] == symbol and part[1] <= day and (part[2] is None or day < part[2])
+                ]
+                assert len(missed) == (who is None), (code, day, symbol)
+
+    def read_back(self, compositions, days=None) -> list[tuple[date, str, str | None]]:
+        """The members on each of ``days`` (each date of a composition when not given), as the
+        readers of the store resolve them."""
         mappings = symbol_mappings(self.store.read(INSTRUMENT_IDENTIFIERS))
         return [
-            (day, symbol, resolve(mappings, f"wikipedia:{symbol}", day))
+            (day, symbol, resolve(mappings, f"wikipedia:{symbol}", when))
             for history in compositions.values()
-            for day, members in history.items()
-            for symbol in sorted(members)
+            for day in (days or history)
+            if day >= min(history)
+            for when in [in_force(history, day)]
+            for symbol in sorted(history[when])
         ]
 
 
@@ -152,6 +191,13 @@ def linked(compositions, *daily: str, renames=(), changes=None, manual=()):
 
 
 # --- spells ---------------------------------------------------------------------------------------
+
+EMPTY = {"SPX": (), "NDX": ()}
+
+
+def alone(compositions):
+    """The memberships when the pages have no row about them."""
+    return spells(compositions, EMPTY, opened=session(NIGHT))
 
 
 @pytest.mark.parametrize(
@@ -193,13 +239,23 @@ def linked(compositions, *daily: str, renames=(), changes=None, manual=()):
     ],
 )
 def test_spells(spx, ndx, expected):
-    found = spells({"SPX": index(spx), "NDX": index(ndx)})
+    found = spells({"SPX": index(spx), "NDX": index(ndx)}, EMPTY, opened=session(NIGHT))
     expected = expected or ["2015-01-02 2019-06-03", "2022-03-01"]
     assert [text(*window) for window in found["X"]] == expected
 
 
 def test_spells_of_nothing():
-    assert spells({}) == spells({"SPX": {}}) == {}
+    assert spells({}, {}, opened=session(NIGHT)) == {}
+    assert spells({"SPX": {}}, EMPTY, opened=session(NIGHT)) == {}
+    assert cut_days({"SPX": {}}, EMPTY, opened=session(NIGHT)) == {"SPX": frozenset()}
+
+
+def test_the_rows_of_every_page_are_needed():
+    """Without them, GAS is AGL Resources since 2010 and nothing says it."""
+    compositions = {"SPX": index({"2016-01-04": "X"}), "NDX": index({"2016-01-04": "X"})}
+    for give in (spells, cut_days):
+        with pytest.raises(ValueError, match="NDX"):
+            give(compositions, {"SPX": ()}, opened=session(NIGHT))
 
 
 # --- the rule -------------------------------------------------------------------------------------
@@ -277,9 +333,9 @@ def test_other_rows_of_the_store_say_nothing():
     other += [r | {"id_scheme": "ticker"} for r in mapped("X t 2020-01-02").to_pylist()]
     other += mapped("XY t 2020-01-02").to_pylist()
     table = pa.Table.from_pylist(other, schema=INSTRUMENT_IDENTIFIERS.schema)
-    links = link_rows(spells(compositions), (), table, "massive", known_at=NIGHT)
+    links = link(alone(compositions), table)
     assert (links.rows.num_rows, missing(links)) == (0, ["X 2016-01-04"])
-    links = link_rows(spells(compositions), (), table, "tiingo", known_at=NIGHT)
+    links = link(alone(compositions), table, "tiingo")
     assert said(links.rows) == {"X t 2016-01-04"}
 
 
@@ -341,6 +397,71 @@ def test_a_ticker_that_goes_to_another_company_the_same_day(how):
     )
 
 
+def test_a_cut_that_the_page_loses_is_kept_by_the_corrections():
+    compositions = {"SPX": index({"2010-01-04": "GAS", "2016-07-01": "A"})}
+    nights, day = Nights(), "2011-12-12"
+    nights.daily("GAS agl 2013-01-02 2016-07-01", "A a 2013-01-02")
+    page = {"SPX": (Change(on(day), "remove", "GAS"),)}
+    review = fix(day, "remove", "GAS"), fix(day, "add", "GAS")
+    first = nights.link(compositions, renames=review, changes=page)
+    assert missing(first) == ["GAS 2010-01-04 2011-12-12"]
+    assert nights.link(compositions, later(24), renames=review).rows.num_rows == 0
+
+
+def members_by_day(compositions, identifiers: pa.Table, code: str, days) -> dict[str, set[str]]:
+    """The instruments in the index on each of ``days``, by ``membership_intervals``."""
+
+    def known(day: date) -> Known:
+        at = datetime(day.year, day.month, day.day, 14, 30, tzinfo=UTC)
+        return Known(at, "published", "effective_date")
+
+    table = snapshot_rows(code, compositions[code], None, known=known, fetched_at=NIGHT)
+    spans = membership_intervals(table, identifiers, index_code=code, as_of=NIGHT).to_pylist()
+    return {
+        str(day): {
+            r["instrument_id"]
+            for r in spans
+            if r["valid_from"] <= day and (r["valid_to"] is None or day < r["valid_to"])
+        }
+        for day in days
+    }
+
+
+@pytest.mark.parametrize("how", ["page", "other page", "exchange"])
+def test_the_readers_change_company_on_the_day_itself(how):
+    """GAS is Nicor until Friday 2011-12-09 and AGL Resources from Monday the 12th; the index has
+    a composition on the 1st and on the 30th only. Read on every day of the month."""
+    held = index({"2011-12-01": "GAS A", "2011-12-30": "GAS A B"})
+    compositions = {"SPX": held, "NDX": index({"2011-12-01": "GAS", "2011-12-30": "GAS B"})}
+    day = on("2011-12-12")
+    page = Change(day, "add", "GAS"), Change(day, "remove", "GAS")
+    given = {
+        "page": {"changes": {"SPX": page, "NDX": page}},
+        "other page": {"changes": {"SPX": page}},
+        "exchange": {"renames": (rename(str(day), "GAS", "A"), rename(str(day), "A", "GAS"))},
+    }[how]
+    before, after = ("nicor", "agl") if how != "exchange" else ("nicor", "a")
+    nights = Nights()
+    if how == "exchange":
+        daily = "GAS nicor 2010-01-04 2011-12-12", "GAS a 2011-12-12"
+        nights.daily(*daily, "A a 2010-01-04 2011-12-12", "A nicor 2011-12-12", "B b 2010-01-04")
+    else:
+        nights.daily("GAS nicor 2010-01-04 2011-12-12", "GAS agl 2011-12-12")
+        nights.daily("A a 2010-01-04", "B b 2010-01-04", at=later(-1))
+    nights.link(compositions, **given)
+    assert {code: sorted(set(nights.held[code]) - set(held)) for code in nights.held} == {
+        "SPX": [day],
+        "NDX": [day],
+    }
+    days = [on("2011-12-01") + timedelta(days=n) for n in range(29)]
+    table = nights.store.read(INSTRUMENT_IDENTIFIERS)
+    got = members_by_day(nights.held, table, "NDX", days)
+    assert got == {str(d): {before if d < day else after} for d in days}
+    both = {"nicor", "a"} if how == "exchange" else None
+    got = members_by_day(nights.held, table, "SPX", days)
+    assert got == {str(d): both or {"a", before if d < day else after} for d in days}
+
+
 def rows(day: str, *kinds: str) -> tuple[Change, ...]:
     return tuple(Change(on(day), kind, "X") for kind in kinds)
 
@@ -371,18 +492,29 @@ def test_rows_that_do_not_stop_a_membership(changes, review):
     assert links == {"X x 2016-01-04"} and unresolved == ["A 2016-01-04", "B 2026-12-21"]
 
 
-def test_an_exit_announced_for_next_week():
-    """Out of the Nasdaq-100 on 12-28, still in the S&P 500: the link ends there until then."""
-    nights = Nights()
-    nights.daily("X x 2024-01-02 2026-12-22")
+def test_what_is_announced_says_nothing_yet():
+    """Out of the Nasdaq-100 on 12-28, still in the S&P 500; and GAS taken over next week."""
     compositions = {"SPX": index({"2016-01-04": "X"}), "NDX": index({"2016-01-04": "X"})}
-    changes = {"NDX": rows("2026-12-28", "remove")}
-    links = nights.link(compositions, changes=changes)
-    assert (said(links.rows), missing(links)) == ({"X x 2016-01-04 2026-12-28"}, [])
-    nights.daily("X x 2024-01-02 2026-12-29", at=utc("2026-12-29T02:00"))
-    compositions["NDX"] |= index({"2026-12-28": "A"})
-    links = nights.link(compositions, utc("2026-12-29T03:30"), changes=changes)
-    assert (said(links.rows), missing(links)) == ({"X x 2016-01-04"}, ["A 2026-12-28"])
+    changes = {"NDX": rows("2026-12-28", "remove"), "SPX": rows("2026-12-28", "add", "remove")}
+    assert linked(compositions, "X x 2024-01-02", changes=changes) == ({"X x 2016-01-04"}, [])
+    days = cut_days(compositions, changes, opened=on("2026-12-24"))
+    assert days == {"SPX": frozenset(), "NDX": frozenset()}
+    days = cut_days(compositions, changes, opened=on("2026-12-28"))
+    assert days == dict.fromkeys(compositions, frozenset({on("2026-12-28")}))
+    # an exchange of two tickers, where the index holds them only
+    review = rename("2026-12-21", "X", "Y"), rename("2026-12-21", "Y", "X")
+    compositions = {"SPX": index({"2016-01-04": "X Y"}), "NDX": index({"2016-01-04": "A"})}
+    days = cut_days(compositions, EMPTY, review, opened=on("2026-12-21"))
+    assert days == {"SPX": frozenset({on("2026-12-21")}), "NDX": frozenset()}
+    # a membership after the last session opened
+    links = link({"X": [(on("2026-12-22"), None)]}, mapped("X x 2024-01-02"))
+    assert (links.rows.num_rows, links.unresolved) == (0, ())
+    # a daily window that a reviewed row opens ahead of its day
+    compositions = {"SPX": index({"2016-01-04": "X"})}
+    assert linked(compositions, "X x 2024-01-02 2026-12-28", manual=["X y 2026-12-28"]) == (
+        {"X x 2016-01-04"},
+        [],
+    )
 
 
 def test_a_row_is_wrong_for_its_own_index_only():
@@ -425,11 +557,55 @@ def test_a_reviewed_rename_is_one_membership():
 
 
 def test_a_rename_that_the_daily_source_contradicts():
-    """Two instruments in one membership, whatever its tickers: which one is right is not known."""
+    """Two instruments in one membership: the current symbol has what is said of itself, which of
+    the two the earlier one was is not known."""
     daily = "OLD other 2024-01-02", "NEW x 2024-03-25"
     review = [rename("2024-03-25", "OLD", "NEW")]
-    unresolved = ["A 2016-01-04", "NEW 2024-03-25", "OLD 2016-01-04 2024-03-25"]
-    assert linked(RENAMED, *daily, renames=review) == (set(), unresolved)
+    unresolved = ["A 2016-01-04", "OLD 2016-01-04 2024-03-25"]
+    assert linked(RENAMED, *daily, renames=review) == ({"NEW x 2024-03-25"}, unresolved)
+    # nothing or two for the current one alone: it is not known either
+    for daily in (
+        ("ONE x 2018-01-02 2020-01-06", "TWO y 2023-01-03"),
+        ("ONE x 2018-01-02 2020-01-06", "THREE x 2024-04-01 2024-05-01", "THREE y 2024-05-01"),
+    ):
+        review = rename("2024-03-25", "TWO", "THREE"), rename("2020-01-06", "ONE", "TWO")
+        rows, unresolved = linked(CHAIN, *daily, renames=review)
+        assert not rows and len(unresolved) == 3
+
+
+def test_a_rename_reviewed_before_its_day():
+    """NEW entered today and will be X on 12-28; until then X is another member."""
+    compositions = {"SPX": index({"2026-11-03": "X A", "2026-12-21": "X A NEW"})}
+    review = rename("2026-12-28", "NEW", "X"), rename("2026-12-28", "X", "XOLD")
+    for given in (review, review[:1]):
+        nights = Nights()
+        nights.daily("X other 2026-11-02", "A a 2026-11-02")
+        links = nights.link(compositions, renames=given)
+        assert (said(links.rows), missing(links)) == (
+            {"X other 2026-11-03", "A a 2026-11-03"},
+            ["NEW 2026-12-21"],
+        )
+    # its day: the ticker goes from one to the other, whose own is known at last
+    nights.daily("X other 2026-11-02 2026-12-28", "X n 2026-12-28", at=utc("2026-12-29T02:00"))
+    nights.daily("XOLD other 2026-12-28", at=utc("2026-12-29T02:00"), source="manual")
+    compositions["SPX"] |= index({"2026-12-28": "XOLD A X"})
+    links = nights.link(compositions, utc("2026-12-29T03:30"), renames=review)
+    assert said(links.rows) == {
+        "NEW n 2026-12-21 2026-12-28",
+        "X n 2026-12-28",
+        "X other 2026-11-03 2026-12-28",
+        "XOLD other 2026-12-28",
+    }
+
+
+def test_a_class_change_reviewed_before_its_day():
+    compositions = {"SPX": index({"2026-11-03": "UA UA.C"})}
+    review = rename("2026-12-28", "UA", "UAA"), rename("2026-12-28", "UA.C", "UA")
+    daily = "UA a 2026-11-02", "UA.C c 2026-11-02"
+    assert linked(compositions, *daily, renames=review) == (
+        {"UA a 2026-11-03", "UA.C c 2026-11-03"},
+        [],
+    )
 
 
 def test_renames_in_a_row():
@@ -612,14 +788,24 @@ def test_a_reviewed_row_for_the_index_symbol_wins():
         {"X new 2025-03-24 2025-03-24"},
         ["X 2025-03-24"],
     )
+    # one that covers a part of a membership leaves the rest, but for what is still to come
+    weekly = compositions["SPX"] | index({"2025-06-02": "A X", "2026-01-02": "A X"})
+    nights.daily("wikipedia:X new 2025-06-02 2026-01-02", at=later(3), source="manual")
+    assert missing(nights.link({"SPX": weekly}, later(4))) == [
+        "X 2025-03-24 2025-06-02",
+        "X 2026-01-02",
+    ]
+    nights.daily("wikipedia:X new 2025-06-02 2027-01-04", at=later(5), source="manual")
+    assert missing(nights.link({"SPX": weekly}, later(6))) == ["X 2025-03-24 2025-06-02"]
+    nights.daily("wikipedia:X new 2025-06-02 2025-06-02", at=later(7), source="manual")
     # the review goes: the rule is back
-    nights.daily("wikipedia:X old 2015-01-02 2015-01-02", at=later(3), source="manual")
-    assert said(nights.link(compositions, later(4)).rows) == {"X new 2025-03-24"}
+    nights.daily("wikipedia:X old 2015-01-02 2015-01-02", at=later(8), source="manual")
+    assert said(nights.link(compositions, later(9)).rows) == {"X new 2025-03-24"}
 
 
 def test_the_date_of_knowledge():
     compositions, have = {"SPX": index({"2016-01-04": "X"})}, mapped("X x 2024-01-02")
-    links = link_rows(spells(compositions), (), have, "massive", known_at=NIGHT)
+    links = link(alone(compositions), have)
     assert links.rows.to_pylist() == [
         {
             "instrument_id": "x",
@@ -636,14 +822,14 @@ def test_the_date_of_knowledge():
         }
     ]
     have = pa.concat_tables([have, links.rows])
-    ended = spells({"SPX": index({"2016-01-04": "X", "2026-12-21": "A"})})
+    ended = alone({"SPX": index({"2016-01-04": "X", "2026-12-21": "A"})})
     for at in (NIGHT, NIGHT - timedelta(days=1)):
         # the publisher would refuse the row, or the readers keep the old one
         with pytest.raises(ValueError, match="known_at"):
-            link_rows(ended, (), have, "massive", known_at=at)
-        assert link_rows(spells(compositions), (), have, "massive", known_at=at).rows.num_rows == 0
+            link(ended, have, at=at)
+        assert link(alone(compositions), have, at=at).rows.num_rows == 0
     with pytest.raises(ValueError, match="timezone"):
-        link_rows(ended, (), have, "massive", known_at=datetime(2026, 12, 22, 3, 30))
+        link(ended, have, at=datetime(2026, 12, 22, 3, 30))
 
 
 # --- a real store ---------------------------------------------------------------------------------
@@ -813,10 +999,10 @@ def test_a_store_of_57_000_rows():
     }
     have = pa.table({f.name: pa.array(columns[f.name], f.type) for f in schema}, schema=schema)
     assert have.num_rows == 57_000
-    found = spells({"SPX": index({"2016-01-04": " ".join(tickers[:600])})})
+    found = alone({"SPX": index({"2016-01-04": " ".join(tickers[:600])})})
     tracemalloc.start()
     try:
-        links = link_rows(found, (), have, "massive", known_at=NIGHT)
+        links = link(found, have)
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
@@ -918,11 +1104,11 @@ class Source:
         pairs = sorted({pair for held in world.holder for pair in held.items()})
         self.unmapped = [pair for pair in pairs if dice.random() < 0.3]
         self.name = {company: f"c{company}" for _, company in pairs}
-        self.published: set[tuple[str, str, date, date]] = set()
+        self.published: set[tuple[str, str, date, date | None]] = set()
 
     def night(self, now: int) -> list[str]:
-        """The rows that the mapper lands: windows that grow, a ticker mapped, an instrument that
-        becomes another one."""
+        """The rows that the mapper lands: windows that grow or stay open, a ticker mapped, an
+        instrument that becomes another one."""
         dice, holder, wanted = self.world.dice, self.world.holder, set()
         self.unmapped = [pair for pair in self.unmapped if dice.random() > 0.05]
         if dice.random() < 0.2:
@@ -935,13 +1121,14 @@ class Source:
                 while end <= now and holder[end].get(ticker) == company:
                     end += 1
                 if company is not None and (ticker, company) not in self.unmapped:
-                    stop = STEPS[end] if end <= now else STEPS[now] + timedelta(days=1)
+                    grows = None if company % 2 else STEPS[now] + timedelta(days=1)
+                    stop = STEPS[end] if end <= now else grows
                     wanted.add((ticker, self.name[company], STEPS[start], stop))
                 start = end
         rows = wanted - self.published
         rows |= {(*key, key[2]) for *key, _ in self.published} - {(*k, k[2]) for *k, _ in wanted}
         self.published = wanted
-        return [" ".join(map(str, row)) for row in sorted(rows)]
+        return sorted(f"{ticker} {name} {text(*window)}" for ticker, name, *window in rows)
 
 
 @pytest.mark.parametrize("seed", range(40))
@@ -954,6 +1141,16 @@ def test_no_link_names_another_company(seed):
     world, nights = World(dice), Nights()
     source = Source(world, dice.randint(10, 40))
     late = {(n, code) for n in range(1, 50) for code in world.changes if dice.random() < 0.05}
+    held = {
+        code: [
+            n
+            for n in range(len(STEPS))
+            if not n
+            or world.composition(code, n) != world.composition(code, n - 1)
+            or dice.random() < 0.1
+        ]
+        for code in world.changes
+    }
     resolved = 0
     page = world.changes
     for now in range(source.first, len(STEPS)):
@@ -965,15 +1162,17 @@ def test_no_link_names_another_company(seed):
         compositions = {
             code: {
                 STEPS[n]: world.composition(code, n - 1 if (n, code) in late else n)
-                for n in range(now + 1)
+                for n in dates
+                if n <= now
             }
-            for code in world.changes
+            for code, dates in held.items()
         }
         read = {code: [c for c in rows if c.effective <= coming] for code, rows in page.items()}
         nights.link(compositions, at + timedelta(hours=1), world.renames, read)
         if any(n <= now for n, _ in late):
             continue
-        who = {(day, symbol): who for day, symbol, who in nights.read_back(compositions)}
+        days = STEPS[: now + 1]
+        who = {(day, symbol): who for day, symbol, who in nights.read_back(nights.held, days)}
         for (day, symbol), instrument in who.items():
             owner = source.name[world.holder[STEPS.index(day)][symbol]]
             assert instrument in (None, owner), (STEPS[now], day, symbol)
@@ -981,6 +1180,6 @@ def test_no_link_names_another_company(seed):
         for symbol, instrument, start, end in source.published:
             for code in compositions:
                 for run in world.runs(code, symbol, now):
-                    if any(start <= day < end for day in run):
+                    if any(start <= day and (end is None or day < end) for day in run):
                         assert {who[day, symbol] for day in run} == {instrument}, (code, run)
     assert resolved
