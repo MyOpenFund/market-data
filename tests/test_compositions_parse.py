@@ -334,21 +334,15 @@ def test_a_change_listed_twice_is_returned_twice():
 # --- the real Nasdaq-100 tables -------------------------------------------------------------------
 
 
-def ndx_real(name: str) -> str:
-    if not (FIXTURES / f"{name}.html").exists():
-        pytest.skip(f"tests/fixtures/wikipedia/{name}.html is not in the repository yet")
-    return real(name)
-
-
 def test_ndx_members():
-    members = parse_members(page(ndx_real("ndx_members"), NDX.members_title, 1392578254), NDX)
+    members = parse_members(page(real("ndx_members"), NDX.members_title, 1392578254), NDX)
     assert len(members) == len({m.symbol for m in members}) == 101
     assert {m.cik for m in members} == {m.added for m in members} == {None}
     assert {"AAPL", "MSFT", "NVDA"} <= {m.symbol for m in members}
 
 
 def test_ndx_changes():
-    changes = parse_changes(page(ndx_real("ndx_changes"), NDX.changes_title, 1392473608), NDX)
+    changes = parse_changes(page(real("ndx_changes"), NDX.changes_title, 1392473608), NDX)
     assert len(changes) == 431
     assert changes == tuple(sorted(changes))
 

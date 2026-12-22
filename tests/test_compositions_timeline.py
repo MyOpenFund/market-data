@@ -36,8 +36,6 @@ SPX, NDX = INDEX_PAGES["SPX"], INDEX_PAGES["NDX"]
 
 def real(rule, name: str, title: str):
     path = FIXTURES / f"{rule.index_code.lower()}_{name}.html"
-    if not path.exists():
-        pytest.skip(f"{path.name} is not in tests/fixtures/wikipedia yet")
     now = datetime(2026, 12, 21, 21, 16, tzinfo=UTC)
     page = Page(title=title, revision=7, fetched_at=now, html=path.read_text(encoding="utf-8"))
     return (parse_members if name == "members" else parse_changes)(page, rule)
@@ -151,7 +149,8 @@ def test_a_first_build_from_a_list_without_dates(spx):
     changes = spx[1]
 
     def status(left, **options) -> str:
-        return first_build(rule, listing, left, (), **SINCE_2015 | options).status
+        limit = {"max_contradictions": 0.03}  # that of the S&P 500, whose pages these are
+        return first_build(rule, listing, left, (), **SINCE_2015 | limit | options).status
 
     assert status(changes) == "list_late"
     since_2015 = [c for c in changes if c.effective.year >= 2015]
@@ -164,6 +163,20 @@ def test_a_first_build_from_a_list_without_dates(spx):
     assert status(changes[::2]) == "refused"
     assert status(changes[::2], max_contradictions=0.5) == "list_late"
     assert status(changes, max_contradictions=0.01) == "refused"
+
+
+def test_a_first_build_from_the_real_nasdaq_page_without_one_year_is_refused():
+    """No contradiction in the whole page; two at least once the rows of a year are missing. The
+    first year is the exception: nothing older contradicts its absence."""
+    listing = real(NDX, "members", NDX.members_title)
+    changes = real(NDX, "changes", NDX.changes_title)
+    whole = first_build(NDX, listing, changes, (), **SINCE_2015)
+    assert (whole.status, whole.contradictions) == ("good", {})
+    assert {len(c) for c in whole.compositions.values()} <= set(range(100, 108))
+    for year in range(2016, 2027):
+        left = [c for c in changes if c.effective.year != year]
+        outcome = first_build(NDX, listing, left, (), **SINCE_2015)
+        assert (outcome.status, outcome.compositions) == ("refused", {}), year
 
 
 def test_the_shipped_correction_settles_2026(spx):

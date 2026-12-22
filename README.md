@@ -493,7 +493,7 @@ with the measure behind it (S&P 500 pages of 2026-12-21, changes since 2015):
 |---|---|---|
 | `timeline.TRUST_SESSIONS` | 11 sessions | How far from now a page row is believed without a review, before and after: the longest usual notice (S&P 500 quarterly changes, announced on a Friday evening for the Monday two weeks later). A wrong year looks the same beyond. |
 | `timeline.MAX_UNDATED` | 5 % | First build refused when the page lacks more of the entries that the list dates: 3.7 % measured, 2.1 % once four renames are corrected; at least 6.8 % with any one year of rows removed. |
-| `timeline.MAX_CONTRADICTIONS` | 3 % | First build refused when the list contradicts more of the changes: 1.3 % measured (0.6 % corrected); Nasdaq-100: 0 of 257. |
+| `timeline.MAX_CONTRADICTIONS` | 3 % (`SPX`), 0.5 % (`NDX`) | First build refused when the list contradicts more of the changes: 1.3 % measured (0.6 % corrected) for the S&P 500, 0 of 257 for the Nasdaq-100, whose list has no dates: with the rows of any one year since 2016 removed, 0.8 % at least. A page that lacks the rows of its first year only is not seen. |
 | `timeline.advance(max_unexplained=)` | 3 symbols | More symbols unexplained than this: `refused` instead of `conflict`. |
 | `step.FILL_DAYS` | 30 days | The same members are dated again between two changes further apart: readers close a composition after 45 days, and 28 gaps are longer (91 days at most). |
 | `step.REPLAY_DAYS` | 45 days | How far back a conflict is followed in the archive: the readers' own limit. |

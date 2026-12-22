@@ -86,9 +86,11 @@ TRUST_SESSIONS = 11
 # S&P 500 pages of 2026-12-21, since 2015: 3.7 %, or 2.1 % once the renames RE, FLT, CDAY and SATS
 # are corrected; with the rows of any one year removed at least 8.4 %, or 6.8 %.
 MAX_UNDATED = 0.05
-# First build: the share of the changes since the first date that the list may contradict. Same
-# pages: 1.3 %, or 0.6 %.
-MAX_CONTRADICTIONS = 0.03
+# First build: the share of the changes since the first date that the list may contradict, by index.
+# Same pages for the S&P 500: 1.3 %, or 0.6 %. None out of 257 for the Nasdaq-100 (2026-12-22),
+# whose list dates nothing: this limit alone sees a page cut short, so it is lower. With the rows of
+# any one year after the first removed, 0.8 % at least.
+MAX_CONTRADICTIONS = {"SPX": 0.03, "NDX": 0.005}
 _OPPOSITE = {"add": "remove", "remove": "add"}
 _IGNORE = ("ignore_add", "ignore_remove")
 ACTIONS = (*_OPPOSITE, "rename", *_IGNORE)
@@ -573,18 +575,20 @@ def first_build(
     list_read: date | None = None,
     trust_sessions: int = TRUST_SESSIONS,
     max_undated: float = MAX_UNDATED,
-    max_contradictions: float = MAX_CONTRADICTIONS,
+    max_contradictions: float | None = None,
 ) -> Outcome:
     """The compositions at ``since`` and at every later date with a change, walking back from
     today's list. ``opened`` is the last session whose opening is not after the run's clock;
     ``list_read`` the same for the time the list was read, when it is an archived one: it cannot
-    be late on what happened since.
+    be late on what happened since. ``max_contradictions``: that of the index by default.
 
     A change that does not fit is counted and changes nothing, the list being right about today.
     When the change is recent (``trust_sessions`` before the newest date), reviewed, or shown by
     the list while dated far ahead, which of the two is right is not known: a conflict."""
     if since > opened:
         raise ValueError(f"the first date, {since}, is after the last session opened, {opened}")
+    if max_contradictions is None:
+        max_contradictions = MAX_CONTRADICTIONS[rule.index_code]
     limits = lag_sessions, trust_sessions
     sessions = _Sessions(rule.index_code, since, opened, list_read, *limits)
     book = _Book(rule, changes, corrections, listed, sessions, since, opened)
