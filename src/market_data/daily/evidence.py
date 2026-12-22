@@ -4,8 +4,9 @@ Two archived proofs, both reused night after night (a proved delisted member is 
 
 - ``massive_delistings``: the daily source's inactive tickers list (the newest archived fetch of
   that list only, told apart by the adapter's ``symbols_list`` tag), ticker -> delisting date.
-- ``massive_active_figis``: the composite FIGIs of the newest archived active tickers list: an
-  instrument still listed under another ticker (a rename) is alive, never explained as delisted.
+- ``massive_active_tickers``: the tickers of the newest archived active tickers list with their
+  composite FIGIs: an instrument still listed under another ticker (a rename) is alive, never
+  explained as delisted, and the fallback source is never asked for its old ticker.
 - ``tiingo_absent``: per symbol of the fallback source, the latest session for which an archived
   per-symbol prices answer was ``not_found`` or ``empty``.
 
@@ -71,17 +72,23 @@ def massive_delistings(archive: RawArchive, adapter: MassiveAdapter) -> dict[str
     return out
 
 
-def massive_active_figis(archive: RawArchive, adapter: MassiveAdapter) -> set[str] | None:
-    """Composite FIGIs of the newest archived non-empty (status ``ok``) active tickers list.
+def massive_active_tickers(
+    archive: RawArchive, adapter: MassiveAdapter
+) -> dict[str, set[str]] | None:
+    """Ticker -> composite FIGIs (an empty set when the list gives none) of the newest archived
+    non-empty (status ``ok``) active tickers list.
 
     None when there is no such list: aliveness is then unproved, and the verdict never explains
-    a member with a FIGI as delisted (an empty set would make that check vacuous)."""
+    a member with a FIGI as delisted (an empty mapping would make that check vacuous)."""
     newest = _newest_list(archive, adapter, ACTIVE_LIST, ("ok",))
     if newest is None:
         return None
-    table = adapter.parse(newest)
-    figis = table.filter(pc.equal(table["id_scheme"], "composite_figi"))["id_value"]
-    return set(figis.to_pylist())
+    out: dict[str, set[str]] = {}
+    for r in adapter.parse(newest).to_pylist():
+        figis = out.setdefault(r["source_symbol"], set())
+        if r["id_scheme"] == "composite_figi":
+            figis.add(r["id_value"])
+    return out
 
 
 def tiingo_absent(archive: RawArchive, tiingo_code: str) -> dict[str, date]:

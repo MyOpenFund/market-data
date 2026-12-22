@@ -21,6 +21,22 @@
 - `acceptance.compare_distributions`: two sources' distributions and splits per ex-date
   (0.5 % default tolerance).
 - Requires `myopenfund-open-data-store>=0.5.0,<0.6`; the image builds against 0.5.0 (`OPEN_DATA_STORE_VERSION`), so the NAS store stack moves to 0.5.0 with it.
+- **Fix: `map --write` is refused (exit 1) while an `instrument_identifiers` batch waits in the
+  landing.** The second of two writing maps did not see the first's new ids and minted others for
+  the same companies; once published, every later map was refused. Publish between the two.
+- **Fix: `load-history` reads the published index snapshots itself** when the store is configured:
+  a corrected past composition is dated at its load and the removed member leaves it (was: dated
+  back to the snapshot, the removed member kept, unless `--previous-snapshots` was given). An
+  identical reload lands no snapshot row.
+- **Fix: `daily` no longer asks Tiingo for a ticker the member has lost.** When Massive's newest
+  active list gives the member's composite FIGI to other tickers only, the request is dropped
+  (counted in `skipped_conflict`) and the gap stays (was: the prices of the company that took the
+  ticker were stored as the member's, outcome `ok`). Still open: a delisted member, in no active
+  list any more, whose ticker another company takes.
+- **Fix: a renamed catalogue ETF no longer leaves the nightly verdict silently.** An ETF whose
+  ticker is in Massive's inactive list keeps its place while the newest active list still carries
+  it (its composite FIGI under any ticker, or its ticker without one), and when there is no active
+  list: its missing sessions degrade the night (`unmapped` or `missing`).
 
 ## Earlier unreleased changes
 

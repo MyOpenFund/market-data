@@ -123,8 +123,11 @@ member has a price that day the store's coverage counts the session `session_not
 never a delisting; fetch it again later (`report --index` without `--as-of` leaves out a
 session not closed yet).
 
-Load a history file (format below); `--previous-snapshots` restates snapshots already published,
-`--max-non-session-share` sets the tripwire for dates that are not exchange-local:
+Load a history file (format below). A published composition that the export corrects is restated
+at the load time, never backdated: the published snapshots are read from the store when it is
+configured (`OPEN_DATA_STORE_DATA_ROOT` and `OPEN_DATA_STORE_CATALOG` both set; a dry run reads
+them too), or from `--previous-snapshots PARQUET` when given. Publish a load before loading its
+correction. `--max-non-session-share` sets the tripwire for dates that are not exchange-local:
 
 ```
 market-data load-history --dir /private/exports/2026-11 --write
@@ -143,11 +146,15 @@ published; `--no-existing` is required for a first mapping and refused once the 
 identifiers, unless `--allow-remint`, which is dangerous: every instrument gets a new id;
 `--openfigi` asks OpenFIGI;
 `--listings` asks OpenFIGI the exchange of each instrument without one, by its composite FIGI, and
-adds its exchange-qualified ticker: once per instrument, a re-run asks nothing more):
+adds its exchange-qualified ticker: once per instrument, a re-run asks nothing more). Publish
+between two writing maps: `map --write` is refused while an `instrument_identifiers` batch waits in
+the landing, since the new ids in it cannot be read yet and would be minted a second time:
 
 ```
 market-data map --openfigi --write
+open-data-store publish
 market-data map --listings --write
+open-data-store publish
 ```
 
 A history file's labels (ticker, ISIN, name...) of a delisted listing are dated to its life (first
@@ -272,9 +279,12 @@ lock.
 read window; for each checked index, only the sessions from its first snapshot on (a newly added
 index is younger, not empty). Of those retried sessions, only the ones holding a
 `session_not_published` cell (no daily-source price at all for that session) are asked again from
-Massive; every other gap goes to Tiingo, within its budget. When a run's map changes the published
-Massive mapping (a symbol mapped late), the Massive build covers the whole checked window, so the
-symbol's archived sessions are built too; rows already published are skipped by the publisher.
+Massive; every other gap goes to Tiingo, within its budget, unless Massive's newest active list
+shows that the ticker is no longer the instrument's (its composite FIGI is listed under other
+tickers only). That request is dropped (`skipped_conflict` in the report), the gap stays and the
+night degrades. When a run's map changes the published Massive mapping (a symbol mapped late), the
+Massive build covers the whole checked window, so the symbol's archived sessions are built too;
+rows already published are skipped by the publisher.
 
 **OpenFIGI.** The map asks at most `MOF_DAILY_OPENFIGI_MAX_JOBS` jobs a run. Every current
 member's ticker (mapped or not) takes a member share of at least one and at most half the cap

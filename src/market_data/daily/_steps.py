@@ -40,7 +40,7 @@ from market_data.daily.config import DailyConfig
 from market_data.daily.evidence import (
     ACTIVE_LIST,
     INACTIVE_LIST,
-    massive_active_figis,
+    massive_active_tickers,
     massive_delistings,
     tiingo_absent,
 )
@@ -370,11 +370,23 @@ def catalog_sizes(config: DailyConfig) -> dict[str, int]:
 
 
 def catalog_exits(
-    identifiers: pa.Table, delistings: Mapping[str, date], daily_code: str
+    identifiers: pa.Table,
+    delistings: Mapping[str, date],
+    daily_code: str,
+    active: Mapping[str, set[str]] | None,
 ) -> dict[str, date]:
     """Instrument → exclusive end date (delisting day + 1) from the daily source's delisting
     evidence (ticker → last day). A ticker maps through the daily source's ``source_symbol``
-    windows valid on its delisting day, never through a ticker label: tickers are reused."""
+    windows valid on its delisting day, never through a ticker label: tickers are reused.
+
+    No exit while the newest active list (``active``: ticker → composite FIGIs) still carries
+    the instrument: its composite FIGI under any ticker (a rename the mapper may not follow), or
+    the delisted ticker without a composite FIGI (nothing says it is another security). No exit
+    at all without an active list. The instrument then stays a member and its gaps are seen."""
+    if active is None:
+        return {}
+    listed = set().union(*active.values())
+    figis = composite_figis(identifiers)
     rows = (
         mapping_rows(identifiers, daily_code)
         .select(["instrument_id", "id_value", "valid_date", "valid_to"])
@@ -385,6 +397,8 @@ def catalog_exits(
         ticker = r["id_value"].split(":", 1)[1]
         day = delistings.get(ticker)
         if day is None or r["valid_date"] > day or (r["valid_to"] and day >= r["valid_to"]):
+            continue
+        if figis.get(r["instrument_id"], set()) & listed or active.get(ticker) == set():
             continue
         # a rename, not an exit: another daily-source window of the instrument runs past the day
         alive = any(
@@ -491,6 +505,16 @@ def label_rows(identifiers: pa.Table, scheme: str, column: str) -> pa.Table:
     )
 
 
+def composite_figis(identifiers: pa.Table) -> dict[str, set[str]]:
+    """Instrument -> its composite FIGIs, ended labels included (a delisting ends them, the FIGI
+    stays the instrument's); a label closed on its own first day was a correction: left out."""
+    out: dict[str, set[str]] = {}
+    for r in label_rows(identifiers, "composite_figi", "figi").to_pylist():
+        if r["valid_to"] is None or r["valid_to"] > r["valid_date"]:
+            out.setdefault(r["instrument_id"], set()).add(r["figi"])
+    return out
+
+
 def member_tickers(view: StoreView, member_table: pa.Table, today: date) -> set[str]:
     """The plain tickers valid ``today`` of the instruments that are members ``today``."""
     current = {
@@ -530,14 +554,19 @@ class Context:
 class Evidence:
     """The archived provider proofs (read once, refreshed only after a fetch that adds some)."""
 
-    active_figis: set[str] | None
+    active: dict[str, set[str]] | None  # the active list: ticker -> composite FIGIs
     delistings: dict[str, date]
     absent: dict[str, date]
+
+    @property
+    def active_figis(self) -> set[str] | None:
+        """Every composite FIGI of the active list (None: no such list)."""
+        return None if self.active is None else set().union(*self.active.values())
 
 
 def read_evidence(ctx: Context) -> Evidence:
     return Evidence(
-        massive_active_figis(ctx.archive, ctx.daily),
+        massive_active_tickers(ctx.archive, ctx.daily),
         massive_delistings(ctx.archive, ctx.daily),
         tiingo_absent(ctx.archive, ctx.fallback_code),
     )
@@ -547,7 +576,7 @@ def refresh_absent(ctx: Context, evidence: Evidence) -> Evidence:
     """``evidence`` with the fallback source's absence proofs read again (after its fetches);
     the daily source's lists are unchanged by them and are not parsed again."""
     return Evidence(
-        evidence.active_figis, evidence.delistings, tiingo_absent(ctx.archive, ctx.fallback_code)
+        evidence.active, evidence.delistings, tiingo_absent(ctx.archive, ctx.fallback_code)
     )
 
 

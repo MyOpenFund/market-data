@@ -25,7 +25,8 @@
    are built; identical rows are skipped by the publisher) (``max_batch_rows`` split); publish.
 7. Verdict, first pass; the fallback source for the unexplained gaps (``plan_tiingo``, a
    request dropped when its symbol is already published for another instrument over
-   overlapping dates); its mapping rows (answered requests only) landed and published; build
+   overlapping dates, or when the newest active tickers list shows that the ticker is no longer
+   the instrument's); its mapping rows (answered requests only) landed and published; build
    it over the requested sessions; publish.
 8. Verdict, final pass (the fallback's absence proofs read again, the daily source's lists not);
    old dumps pruned (only after this run's dump); ntfy; the report.
@@ -59,7 +60,7 @@ import os
 import resource
 import sys
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Set
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
@@ -101,6 +102,7 @@ from market_data.daily.tiingo_gaps import (
     plan_tiingo,
     symbols_left_this_month,
     tiingo_identifier_rows,
+    tiingo_symbol,
 )
 from market_data.reports import REPORTS_ENV
 from market_data.resolve.mapping import MANUAL_MAPPING_ENV, load_manual_mapping
@@ -393,8 +395,9 @@ class _Night:
     def members(self, view: StoreView, ctx: Context):
         exits = None
         if "catalog" in self.config.verdict_universe:
+            proofs = self.evidence(ctx)
             exits = _steps.catalog_exits(
-                view.identifiers, self.evidence(ctx).delistings, self.daily.source_code
+                view.identifiers, proofs.delistings, self.daily.source_code, proofs.active
             )
         return _steps.members(
             view,
@@ -462,7 +465,14 @@ class _Night:
             reserve=self.config.tiingo_monthly_reserve,
             max_symbols=self.config.tiingo_max_symbols_per_run,
         )
-        requests = [r for r in plan.requests if not _published_elsewhere(view, code, r)]
+        active = self.evidence(ctx).active
+        figis = _steps.composite_figis(view.identifiers) if plan.requests else {}
+        requests = [
+            r
+            for r in plan.requests
+            if not _published_elsewhere(view, code, r)
+            and not _ticker_lost(r.symbol, figis.get(r.instrument_id, set()), active)
+        ]
         conflicts = plan.skipped_conflict + len(plan.requests) - len(requests)
         if plan.skipped_budget:
             self.rec.notes.add("tiingo_budget")
@@ -665,6 +675,19 @@ def _published_elsewhere(view: StoreView, code: str, r: TiingoRequest) -> bool:
         and (row["valid_to"] is None or r.start < row["valid_to"])
         for row in rows
     )
+
+
+def _ticker_lost(symbol: str, figis: Set[str], active: Mapping[str, Set[str]] | None) -> bool:
+    """The newest active list (``active``: ticker -> composite FIGIs) shows that ``symbol`` is no
+    longer the ticker of the instrument whose composite FIGIs are ``figis``: it gives them to
+    other tickers only (a rename). The fallback source would answer with another company's prices,
+    or nothing. When the list does not carry ``figis`` at all, nothing is proved, even if it gives
+    the symbol to another composite FIGI: the stored one can differ from Massive's for the same
+    share (KVUE, 2026), and a reused ticker looks the same."""
+    if not active or not figis:
+        return False
+    held = {tiingo_symbol(t) for t, listed in active.items() if listed & figis}
+    return bool(held) and symbol not in held
 
 
 def _message(exc: BaseException) -> str:

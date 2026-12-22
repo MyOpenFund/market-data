@@ -93,10 +93,21 @@ def test_catalog_member_without_window_prices_is_a_member():
                                     valid_from=date(2004, 11, 18), valid_to=None)]  # fmt: skip
 
 
+F_A, F_B, F_X = "BBG000SYNA01", "BBG000SYNB01", "BBG000SYNX01"  # A's, B's, a stranger's
+
+
+def _figi(instrument, figi, start=date(2000, 1, 3), end=None):
+    """A composite FIGI label of the daily source."""
+    return _rows(INSTRUMENT_IDENTIFIERS.schema,
+                 [dict(instrument_id=instrument, id_value=figi, valid_date=start, valid_to=end)],
+                 id_scheme="composite_figi", source_code=LIVE, link_reason=None,
+                 **_STAMP)  # fmt: skip
+
+
 def test_catalog_exit_from_delisting_evidence():
-    ids = _ids((A, f"{LIVE}:OLD", date(2000, 1, 3), None))
+    ids = pa.concat_tables([_ids((A, f"{LIVE}:OLD", date(2000, 1, 3), None)), _figi(A, F_A)])
     view = _view(_members_tbl(A), _profiles_tbl(**{A: date(2004, 11, 18)}), ids)
-    exits = _steps.catalog_exits(ids, {"OLD": date(2026, 12, 15)}, LIVE)
+    exits = _steps.catalog_exits(ids, {"OLD": date(2026, 12, 15)}, LIVE, {"XYZ": {F_X}})
     assert exits == {A: date(2026, 12, 16)}
     got = _steps.members(view, _config(), as_of=AS_OF, snapshot_precedence=(), daily_code=LIVE,
                          exits=exits)  # fmt: skip
@@ -107,7 +118,47 @@ def test_exit_reused_ticker():
     # XYZ delisted 2019 belonged to another instrument; the catalogue ETF took XYZ in 2021
     ids = _ids((B, f"{LIVE}:XYZ", date(2010, 1, 4), date(2019, 6, 1)),
                (A, f"{LIVE}:XYZ", date(2021, 1, 4), None))  # fmt: skip
-    assert _steps.catalog_exits(ids, {"XYZ": date(2019, 5, 31)}, LIVE) == {B: date(2019, 6, 1)}
+    ids = pa.concat_tables([ids, _figi(B, F_B), _figi(A, F_A)])
+    got = _steps.catalog_exits(ids, {"XYZ": date(2019, 5, 31)}, LIVE, {"XYZ": {F_A}})
+    assert got == {B: date(2019, 6, 1)}
+
+
+@pytest.mark.parametrize(
+    "active",
+    [
+        {"NEW": {F_A}, "XYZ": {F_X}},  # renamed, the new ticker mapped to nothing
+        {"NEW": {F_A}, "OLD": {F_X}},  # ... and the old one taken by another security
+        {"OLD": {F_A}},  # listed again under its own ticker
+        {"OLD": set(), "XYZ": {F_X}},  # its own ticker, without a composite FIGI
+        None,  # no active list: aliveness unproved
+    ],
+)
+@pytest.mark.parametrize("end", [None, date(2026, 12, 16)], ids=["open", "ended_with_the_ticker"])
+def test_no_exit_while_the_active_list_carries_the_etf(active, end):
+    ids = pa.concat_tables(
+        [_ids((A, f"{LIVE}:OLD", date(2000, 1, 3), end)), _figi(A, F_A, end=end)]
+    )
+    assert _steps.catalog_exits(ids, {"OLD": date(2026, 12, 15)}, LIVE, active) == {}
+
+
+def test_no_exit_from_an_earlier_holder_of_the_ticker():
+    # the inactive list still names a dead listing of the ETF's ticker, inside its window (the
+    # window starts at the first price seen, not at the ETF's launch)
+    ids = pa.concat_tables([_ids((A, f"{LIVE}:XYZ", date(2015, 1, 2), None)), _figi(A, F_A)])
+    delisted = {"XYZ": date(2019, 5, 31)}
+    assert _steps.catalog_exits(ids, delisted, LIVE, {"XYZ": {F_A}}) == {}
+
+
+@pytest.mark.parametrize(
+    "corrected", [[], [_figi(A, F_X, end=date(2000, 1, 3))]], ids=["plain", "corrected_label"]
+)
+def test_exit_stands_when_another_security_took_the_ticker(corrected):
+    # a label closed on its own first day was a mistake: the stranger's FIGI is not the ETF's
+    ids = pa.concat_tables(
+        [_ids((A, f"{LIVE}:OLD", date(2000, 1, 3), None)), _figi(A, F_A), *corrected]
+    )
+    got = _steps.catalog_exits(ids, {"OLD": date(2026, 12, 15)}, LIVE, {"OLD": {F_X}})
+    assert got == {A: date(2026, 12, 16)}
 
 
 def test_members_union():

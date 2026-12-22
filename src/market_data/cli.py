@@ -12,7 +12,9 @@ adapters allowed). Published identifiers are read from the store (``OPEN_DATA_ST
 
 Commands:
 
-- ``load-history --dir PATH [--previous-snapshots PARQUET]``: a history-file export.
+- ``load-history --dir PATH [--previous-snapshots PARQUET]``: a history-file export. A snapshot
+  already published that the export changes is restated at the load time; the published ones are
+  read from the store when it is configured, unless ``--previous-snapshots`` gives them.
 - ``declare (--from-manifest DIR | --installed CODE [CODE ...])``: only a ``sources`` batch: a
   history manifest's declaration, or installed ones (``pipeline.declarations``), for rows
   already published (no reload). Without ``--write`` it lists what it would land.
@@ -25,7 +27,8 @@ Commands:
   archived symbols and prices of every allowed adapter; ``--no-existing`` is required for a
   first mapping (no published identifiers), so ids are never re-minted by accident; on a store
   that already holds identifiers it is refused unless ``--allow-remint`` (dangerous: every
-  instrument gets a new id).
+  instrument gets a new id). ``--write`` is refused while an ``instrument_identifiers`` batch
+  waits in the landing (its ids are not published yet: they would be minted a second time).
 - ``build --source massive|tiingo [--identifiers PARQUET] [--all-symbols]``: limited to the
   source's mapped universe (``--all-symbols``: every archived symbol, an explicit choice).
 - ``index-reference --export DIR --public-changes FILE [FILE ...] [--horizon-years N]``: the
@@ -86,6 +89,7 @@ from open_data_store.contracts.standard.market import (
     CATALOG_MEMBERS,
     INDEX_CALENDAR,
     INDEX_CHANGES,
+    INDEX_SNAPSHOTS,
     INSTRUMENT_IDENTIFIERS,
     INSTRUMENT_PROFILES,
     PRICES,
@@ -222,7 +226,12 @@ def _load_history(args: argparse.Namespace, run_id: str, started: datetime) -> p
     landing = reports = None
     if args.write:
         landing, reports = _write_needs(args)
-    previous = pq.read_table(args.previous_snapshots) if args.previous_snapshots else None
+    # a snapshot already published is restated at the load time, never backdated: the store's
+    # rows whenever it is configured (a dry run says what a write does), unless a file is given
+    if args.previous_snapshots:
+        previous = pq.read_table(args.previous_snapshots)
+    else:
+        previous = _store_latest(INDEX_SNAPSHOTS) if _store_configured() else None
     options = {}
     if args.max_non_session_share is not None:
         options["max_non_session_share"] = args.max_non_session_share
@@ -345,6 +354,15 @@ def _map(args: argparse.Namespace, run_id: str, started: datetime) -> pipeline.S
     reports = _reports(args)
     if args.write:
         landing, reports = _write_needs(args)
+        waiting = landing / INSTRUMENT_IDENTIFIERS.table_name
+        # the publisher's rule: a ``.tmp-`` directory is an unfinished batch, never published
+        if waiting.is_dir() and any(
+            p.is_dir() and not p.name.startswith(".tmp-") for p in waiting.iterdir()
+        ):
+            raise UsageError(
+                "an instrument_identifiers batch is waiting in the landing: publish it first; "
+                "this map would not see its new ids and would mint others for the same companies"
+            )
     from_store = args.existing is None and not args.no_existing
     if args.existing is not None:
         existing = _identifiers(args.existing)

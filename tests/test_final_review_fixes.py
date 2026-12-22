@@ -111,7 +111,8 @@ def _ids(*rows):
 def test_rename_is_not_an_exit():
     ids = _ids((A, f"{LIVE}:OLD", date(2000, 1, 3), date(2026, 12, 15)),
                (A, f"{LIVE}:NEW", date(2026, 12, 15), None))  # fmt: skip
-    assert _steps.catalog_exits(ids, {"OLD": date(2026, 12, 14)}, LIVE) == {}
+    active = {"OTHER": {"BBG000SYNX01"}}  # a list that says nothing of the instrument
+    assert _steps.catalog_exits(ids, {"OLD": date(2026, 12, 14)}, LIVE, active) == {}
 
 
 # --- I3: removal from the catalogue -----------------------------------------------------------
