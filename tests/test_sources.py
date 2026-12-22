@@ -16,6 +16,7 @@ def test_shipped_declarations():
         "index_rules",
         "index_public",
         "mof_catalog",
+        "wikipedia",
     }
     for code in ("massive", "tiingo"):
         s = declared[code]
@@ -42,3 +43,11 @@ def test_index_reference_declarations():
     assert public.licence == "CC BY-SA 4.0, Wikipedia contributors; index provider notices"
     assert "Wikipedia contributors" in public.attribution
     assert rules.origin == public.origin == "operator"
+
+
+def test_wikipedia_declared():
+    s = _by_code()["wikipedia"]
+    assert (s.licence, s.attribution) == ("CC BY-SA 4.0", "Wikipedia contributors")
+    assert s.terms_url == "https://creativecommons.org/licenses/by-sa/4.0/"
+    assert s.origin == "operator"
+    assert (s.redistribution, s.public_display, s.ml_training) == (True, True, None)
