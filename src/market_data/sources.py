@@ -81,4 +81,14 @@ def sources() -> list[SourceInfo]:
             attribution="Wikipedia contributors; index provider notices",
             origin="operator",
         ),
+        # ``compositions``: index members and dated changes read from Wikipedia (chantier 7)
+        SourceInfo(
+            code="wikipedia",
+            licence="CC BY-SA 4.0",
+            terms_url="https://creativecommons.org/licenses/by-sa/4.0/",
+            attribution="Wikipedia contributors",
+            redistribution=True,
+            public_display=True,
+            origin="operator",
+        ),
     ]

@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import math
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, fields
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
 from open_data_store.market.membership import DEFAULT_STALENESS_DAYS
+
+from market_data.compositions.pages import INDEX_PAGES, SOURCE, IndexPages, user_agent_from_env
+from market_data.compositions.step import FILL_DAYS
+
+OFF = "off"  # ``MOF_DAILY_COMPOSITIONS``: the night reads no composition itself
 
 
 class ConfigError(ValueError):
@@ -74,6 +79,13 @@ def _path(raw: str) -> Path:
     if not raw.strip():
         raise ValueError
     return Path(raw.strip())
+
+
+def _date(raw: str) -> date:
+    day = date.fromisoformat(raw.strip())
+    if day.isoformat() != raw.strip():  # "20150101", "2015-W01-4"
+        raise ValueError
+    return day
 
 
 def _text(raw: str) -> str:
@@ -158,6 +170,28 @@ _SPEC: dict[str, tuple[str, str | None, Callable[[str], Any], str]] = {
     ),
     "dump_retention_days": ("MOF_DAILY_DUMP_RETENTION_DAYS", "30", _int(1), "integer >= 1"),
     "ntfy_max_names": ("MOF_DAILY_NTFY_MAX_NAMES", "5", _int(0), "integer >= 0"),
+    "compositions": (
+        "MOF_DAILY_COMPOSITIONS",
+        OFF,
+        _choice(OFF, SOURCE),
+        f"{OFF} or {SOURCE}",
+    ),
+    "compositions_conflict_sessions": (
+        "MOF_COMPOSITIONS_CONFLICT_SESSIONS",
+        "5",
+        _int(0),
+        "integer >= 0",
+    ),
+    # read by ``market-data compositions`` too (``composition_settings``)
+    "compositions_since": ("MOF_COMPOSITIONS_SINCE", "2015-01-01", _date, "a date, YYYY-MM-DD"),
+    "compositions_lag_sessions": ("MOF_COMPOSITIONS_LAG_SESSIONS", "5", _int(0), "integer >= 0"),
+    "compositions_refresh_days": (
+        "MOF_COMPOSITIONS_REFRESH_DAYS",
+        "7",
+        _int(1, FILL_DAYS),
+        f"integer in 1..{FILL_DAYS}",
+    ),
+    "compositions_corrections": ("MOF_COMPOSITIONS_CORRECTIONS", None, _path, "non-empty path"),
     "exceptions_path": ("MOF_MARKET_EXCEPTIONS", None, _path, "non-empty path"),
     "ntfy_url": ("NTFY_URL", None, _text, "non-empty text"),
 }
@@ -192,6 +226,12 @@ class DailyConfig:
     publish_lock_wait_s: float
     dump_retention_days: int
     ntfy_max_names: int
+    compositions: str  # OFF, or the source the night reads the index members from
+    compositions_conflict_sessions: int
+    compositions_since: date  # first date of a first build
+    compositions_lag_sessions: int
+    compositions_refresh_days: int
+    compositions_corrections: Path | None
     exceptions_path: Path | None
     ntfy_url: str | None = field(repr=False)
 
@@ -208,19 +248,68 @@ class DailyConfig:
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> DailyConfig:
         source = os.environ if env is None else env
-        values: dict[str, Any] = {}
-        errors: list[str] = []
-        for name, (var, default, parse, rule) in _SPEC.items():
-            raw = source.get(var)
-            if raw is None or (default is None and not raw.strip()):
-                raw = default
-            if raw is None:
-                values[name] = None
-                continue
-            try:
-                values[name] = parse(raw)
-            except (ValueError, OverflowError):
-                errors.append(f"{var}: must be {rule}")
+        values, errors = _read(source, _SPEC)
         if errors:
             raise ConfigError("invalid daily-job configuration: " + "; ".join(errors))
-        return cls(**values)
+        config = cls(**values)
+        errors = config.composition_errors()
+        if config.compositions != OFF:
+            try:
+                user_agent_from_env(source)
+            except ValueError as exc:  # names the variable, never its value
+                errors.append(str(exc))
+        if errors:
+            raise ConfigError("invalid daily-job configuration: " + "; ".join(errors))
+        return config
+
+    def composition_rules(self) -> list[IndexPages]:
+        """The checked indices whose members Wikipedia gives."""
+        return [INDEX_PAGES[code] for code in self.verdict_indices if code in INDEX_PAGES]
+
+    def composition_errors(self) -> list[str]:
+        """Settings that make no sense together: the compositions would be read, and used by
+        nothing. Empty while they are not read."""
+        if self.compositions == OFF:
+            return []
+        errors = []
+        if self.snapshot_precedence and SOURCE not in self.snapshot_precedence:
+            errors.append(
+                f"MOF_DAILY_SNAPSHOT_PRECEDENCE: must include {SOURCE} (last) while "
+                f"MOF_DAILY_COMPOSITIONS is {SOURCE}, else its compositions are ignored"
+            )
+        if not self.composition_rules():
+            errors.append(
+                f"MOF_DAILY_COMPOSITIONS: {SOURCE} gives {' and '.join(INDEX_PAGES)}, and "
+                "MOF_DAILY_VERDICT_INDICES has neither"
+            )
+        return errors
+
+
+def _read(source: Mapping[str, str], names: Iterable[str]) -> tuple[dict[str, Any], list[str]]:
+    """The settings ``names`` of ``_SPEC`` from ``source``, and what is wrong with the others."""
+    values: dict[str, Any] = {}
+    errors: list[str] = []
+    for name in names:
+        var, default, parse, rule = _SPEC[name]
+        raw = source.get(var)
+        if raw is None or (default is None and not raw.strip()):
+            raw = default
+        if raw is None:
+            values[name] = None
+            continue
+        try:
+            values[name] = parse(raw)
+        except (ValueError, OverflowError):
+            errors.append(f"{var}: must be {rule}")
+    return values, errors
+
+
+def composition_settings(env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """The settings the command ``compositions`` shares with the night, without the prefix of their
+    names here: ``since``, ``lag_sessions``, ``refresh_days`` and ``corrections`` (a path)."""
+    names = ("since", "lag_sessions", "refresh_days", "corrections")
+    source = os.environ if env is None else env
+    values, errors = _read(source, [f"compositions_{name}" for name in names])
+    if errors:
+        raise ConfigError("invalid compositions configuration: " + "; ".join(errors))
+    return {name.removeprefix("compositions_"): value for name, value in values.items()}

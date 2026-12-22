@@ -17,6 +17,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from market_data.compositions.pages import _SYMBOL
 from market_data.daily.tokenguard import contains_token
 
 __all__ = ["validate_daily_report", "write_daily_report"]
@@ -29,6 +30,8 @@ _GAP_KEYS = ("instrument_id", "session", "cls", "ticker")
 _ISSUE_KEYS = ("instrument_id", "session", "issue", "ticker")
 _RUN_KEYS = ("seconds", "peak_rss_mib")
 _PRECEDENCE_KEYS = ("prices", "snapshots")
+# An entry or exit of an index, with its date when it is not the last session's: a public ticker
+_INDEX_CHANGE = re.compile(rf"[+-]{_SYMBOL.pattern}( \d{{4}}-\d{{2}}-\d{{2}})?")
 
 
 def _is_int(v: Any) -> bool:
@@ -87,6 +90,13 @@ def _counts_by_session(v: Any) -> bool:
     return isinstance(v, dict) and all(_iso(k) and _int_map(c) for k, c in v.items())
 
 
+def _index_changes(v: Any) -> bool:
+    return isinstance(v, dict) and all(
+        isinstance(k, str) and _str_list(x) and all(_INDEX_CHANGE.fullmatch(c) for c in x)
+        for k, x in v.items()
+    )
+
+
 def _count(v: Any) -> bool:
     return _is_int(v) and v >= 0
 
@@ -127,7 +137,16 @@ _CHECKS: dict[str, Any] = {
     "counts_by_session": _counts_by_session,  # ISO session -> class -> cells
     "members_unresolved": _count,  # (unresolved member symbol, checked session) pairs
     "run": _run,  # wall-clock seconds and the process's peak RSS
+    # index -> what its two Wikipedia pages gave, and its entries and exits (empty: step off)
+    "composition_status": lambda v: (
+        isinstance(v, dict)
+        and all(
+            isinstance(k, str) and isinstance(s, str) and s.isidentifier() for k, s in v.items()
+        )
+    ),
+    "composition_changes": _index_changes,
 }
+_OPTIONAL = ("composition_status", "composition_changes")  # not in the older reports
 
 
 def _has_token(v: Any) -> bool:
@@ -148,6 +167,8 @@ def _validate(data: Mapping[str, Any]) -> None:
             raise ValueError(f"report: unknown key {key!r}")
     for key, check in _CHECKS.items():
         if key not in data:
+            if key in _OPTIONAL:
+                continue
             raise ValueError(f"report: missing key {key!r}")
         if not check(data[key]):
             raise ValueError(f"report: invalid value for key {key!r}")
@@ -182,6 +203,10 @@ def _markdown(run_id: str, d: Mapping[str, Any]) -> str:
     lines.append(f"- Members unresolved: {d['members_unresolved']}")
     lines.append(f"- Run: {d['run']['seconds']} s, peak RSS {d['run']['peak_rss_mib']} MiB")
     lines.append(f"- Price precedence: {' '.join(d['precedence']['prices']) or 'none'}")
+    if d.get("composition_status"):
+        changes = d.get("composition_changes", {})
+        said = [" ".join([i, s, *changes.get(i, ())]) for i, s in d["composition_status"].items()]
+        lines.append(f"- Compositions: {'; '.join(said)}")
     if d["notes"]:
         lines.append(f"- Notes: {', '.join(d['notes'])}")
     if d["error"]:

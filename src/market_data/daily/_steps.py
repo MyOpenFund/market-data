@@ -745,10 +745,10 @@ def symbols_due(archive: RawArchive, daily: Any, now: datetime, max_age: timedel
 # --- landing and OpenFIGI -----------------------------------------------------------------------
 
 
-def market_pending(landing: Path) -> int:
+def market_pending(landing: Path, tables: Sequence[str] = MARKET_TABLES) -> int:
     """Market batches waiting in ``landing`` (as the publisher counts them)."""
     count = 0
-    for table in MARKET_TABLES:
+    for table in tables:
         directory = landing / table
         if directory.is_dir():
             count += sum(

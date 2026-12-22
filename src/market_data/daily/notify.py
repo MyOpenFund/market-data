@@ -7,6 +7,8 @@ private topic) is never logged, returned or put in an exception.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import httpx
 
 from market_data.daily.tokenguard import contains_token
@@ -19,9 +21,22 @@ NAMED_FIRST = ("missing", "unmapped")  # cell classes whose tickers an alert nam
 
 
 def ntfy_message(
-    outcome: str, verdict: Verdict | None, error_type: str | None, max_names: int
+    outcome: str,
+    verdict: Verdict | None,
+    error_type: str | None,
+    max_names: int,
+    lines: Sequence[str] = (),
 ) -> tuple[str, str, str]:
     """``(title, body, priority)``: ok -> min heartbeat, degraded -> high, error -> urgent.
+    ``lines``: the index changes of the night, below the body whatever the outcome."""
+    title, body, priority = _message(outcome, verdict, error_type, max_names)
+    return title, "\n".join([body, *(line for line in lines if not contains_token(line))]), priority
+
+
+def _message(
+    outcome: str, verdict: Verdict | None, error_type: str | None, max_names: int
+) -> tuple[str, str, str]:
+    """The message of a night, its index changes apart.
 
     A degraded body: the non-ok counts (and the unresolved members), the sessions, up to
     ``max_names`` tickers (those of ``missing`` and ``unmapped`` cells only when there are any,

@@ -44,6 +44,17 @@ daily source refuses as not published yet (``MassiveNotPublishedError``: a 403 "
 Massive's current trade date) ends the run ``degraded`` with ``session_not_published``; it has no
 price, so the next run asks it again.
 
+With ``MOF_DAILY_COMPOSITIONS=wikipedia`` a step comes before all that (``daily.compositions``):
+the index members read from Wikipedia, landed and published on their own, before the night takes
+its clock. It checks the same preconditions, publishes the leftovers first, and shares the run's
+dump. After step 5's publish the links of the index symbols are worked out again and published.
+Its settings, and a store that has not approved its contracts, are refused before any request;
+otherwise it never stops the run: Wikipedia's troubles are notes, with the reason
+``composition_conflict`` once two pages have disagreed for more than
+``MOF_COMPOSITIONS_CONFLICT_SESSIONS`` sessions, and a failure nobody expected (``STEP_FATAL``
+apart: a publication that fails stays an error) leaves the published compositions in force and ends
+the run ``degraded`` with ``composition_error``. Off (the default), nothing of it runs.
+
 A dry run (``write=False``) stops before the first network call: it prints the plan (sessions,
 requests, quota) and the verdict on what is stored, and writes nothing (no report file).
 Any exception (the clock and closing the adapters included) ends the run as ``error``: a report
@@ -81,13 +92,16 @@ from market_data.adapters.base import allowed_adapters
 from market_data.adapters.massive import MassiveError, MassiveKeyError, MassiveNotPublishedError
 from market_data.adapters.tiingo import TiingoError, TiingoKeyError
 from market_data.archive import ARCHIVE_ENV, RawArchive
-from market_data.daily import _steps
+from market_data.compositions.pages import SOURCE as WIKIPEDIA
+from market_data.compositions.pages import PageArchive, WikipediaClient, user_agent_from_env
+from market_data.daily import _steps, compositions
 from market_data.daily._check import check
 from market_data.daily._steps import Context, PreconditionError, StoreView
-from market_data.daily.config import ConfigError, DailyConfig
+from market_data.daily.config import OFF, ConfigError, DailyConfig
 from market_data.daily.exceptions import ExceptionsFileError, load_exceptions
 from market_data.daily.notify import ntfy_message, send_ntfy
 from market_data.daily.publish import (
+    DumpError,
     PublishError,
     Runner,
     _run_subprocess,
@@ -119,6 +133,14 @@ NOT_PUBLISHED = "session_not_published"  # reason: the daily source refused a se
 # adapter's retries, an unusable answer) degrades the run; a refused key stays an error.
 PROVIDER_ERRORS: tuple[type[Exception], ...] = (MassiveError, TiingoError)
 KEY_ERRORS: tuple[type[Exception], ...] = (MassiveKeyError, TiingoKeyError)
+COMPOSITION_ERROR = "composition_error"  # note and reason: the composition step failed
+# What the composition step may end the run with; any other exception of it degrades the run.
+STEP_FATAL: tuple[type[Exception], ...] = (
+    ConfigError,
+    PreconditionError,
+    DumpError,
+    PublishError,
+)
 _STORE_ENV_PREFIX = "OPEN_DATA_STORE_"  # the store's own variables (``StoreConfig.from_env``)
 
 
@@ -139,6 +161,8 @@ class DailyDeps:
     sleep: Callable[[float], None] = time.sleep
     http: httpx.Client | None = None  # the ntfy client (None: one per send)
     manual_mapping: Path | None = None  # the reviewed manual mapping (None: the map runs without)
+    # the Wikipedia client of the composition step (read only when the step is on)
+    wikipedia: Callable[[], WikipediaClient] | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> DailyDeps:
@@ -167,6 +191,9 @@ class DailyDeps:
             backups=store.data_root / "backups",
             state_dir=state_dir,
             manual_mapping=Path(manual) if manual else None,
+            wikipedia=lambda: WikipediaClient(
+                user_agent_from_env(source), archive=PageArchive(paths[ARCHIVE_ENV])
+            ),
         )
 
 
@@ -230,6 +257,8 @@ class _Record:
     )
     provider_errors: set[str] = field(default_factory=set)  # <source>_<step> of failed calls
     not_published: set[date] = field(default_factory=set)  # sessions refused as not yet published
+    members: compositions.CompositionStep | None = None  # the composition step (None: off)
+    members_error: bool = False  # it failed somewhere: the run is degraded
     started: float = field(default_factory=time.monotonic)
 
     def call(self, key: str, n: int) -> None:
@@ -257,6 +286,23 @@ class _Record:
             raise StepError(f"{result.step} step failed ({result.summary.error})")
         return result
 
+    def members_done(self, result: pipeline.StepResult) -> None:
+        """The composition step's line, calls and notes: degraded, it does not degrade the run."""
+        self.step(result)
+        self.call(WIKIPEDIA, result.counts["requests"])
+        assert self.members is not None
+        self.notes |= self.members.notes()
+
+    def members_failed(self, exc: Exception) -> None:
+        """A failure of the composition step nobody expected (the exception type only): the run
+        goes on with the compositions published so far, and ends degraded."""
+        self.members_error = True
+        self.notes.add(COMPOSITION_ERROR)
+        self.steps.append(
+            f"compositions: degraded source={WIKIPEDIA} error={type(exc).__name__} "
+            f"reasons={COMPOSITION_ERROR}"
+        )
+
     def published(self, rep: PublishReport) -> None:
         self.publish["batches"] += len(rep.published)
         self.publish["rows"] += sum(int(p.get("rows", 0)) for p in rep.published)
@@ -266,6 +312,40 @@ class _Record:
             if items:
                 self.publish[key] = self.publish.get(key, 0) + len(items)
         self.foreign_pending = sum(rep.left_pending.values())
+
+
+class _Publisher:
+    """The run's publications: one dump, before the first."""
+
+    def __init__(self, config: DailyConfig, deps: DailyDeps, rec: _Record) -> None:
+        self.config, self.deps, self.rec = config, deps, rec
+        self.tables = compositions.tables(config)
+        self.dump: Path | None = None
+
+    def pending(self) -> bool:
+        return bool(_steps.market_pending(self.deps.store_config.landing, self.tables))
+
+    def publish(self, now: datetime) -> bool:
+        """Publish what waits; False: nothing did, nothing done."""
+        cfg = self.deps.store_config
+        if not self.pending():
+            return False
+        if self.dump is None:
+            self.dump = dump_catalog(cfg, self.deps.backups, now, run=self.deps.run_cmd)
+        try:
+            rep = publish_market(
+                cfg,
+                retries=self.config.publish_lock_retries,
+                wait_s=self.config.publish_lock_wait_s,
+                sleep=self.deps.sleep,
+                tables=self.tables,
+            )
+        except PublishError as exc:
+            if exc.report is not None:
+                self.rec.published(exc.report)  # counts only, never the report itself
+            raise
+        self.rec.published(rep)
+        return True
 
 
 @dataclass
@@ -278,14 +358,20 @@ class _Plan:
 
 
 class _Night:
-    """One run's state: the clock, the adapters, the record, the dump."""
+    """One run's state: the clock, the adapters, the record, the publications."""
 
     def __init__(
-        self, config: DailyConfig, deps: DailyDeps, now: datetime, run_id: str, rec: _Record
+        self,
+        config: DailyConfig,
+        deps: DailyDeps,
+        now: datetime,
+        run_id: str,
+        rec: _Record,
+        publisher: _Publisher,
     ) -> None:
         self.config, self.deps, self.now, self.run_id, self.rec = config, deps, now, run_id, rec
         self.cfg = deps.store_config
-        self.dump: Path | None = None
+        self.publisher = publisher
         self.daily: Any = None
         self.fallback: Any = None
         self.window = _steps.read_window(config, now)
@@ -312,24 +398,12 @@ class _Night:
 
     def publish(self) -> None:
         """Dump once a run, then publish the market tables; nothing pending: nothing done."""
-        if not _steps.market_pending(self.cfg.landing):
+        if not self.publisher.pending():
             return
-        if self.dump is None:
-            self.dump = dump_catalog(self.cfg, self.deps.backups, self.now, run=self.deps.run_cmd)
         try:
-            rep = publish_market(
-                self.cfg,
-                retries=self.config.publish_lock_retries,
-                wait_s=self.config.publish_lock_wait_s,
-                sleep=self.deps.sleep,
-            )
-        except PublishError as exc:
-            if exc.report is not None:
-                self.rec.published(exc.report)  # counts only, never the report itself
-            raise
+            self.publisher.publish(self.now)
         finally:
             self._view = None  # whatever happened, the store may have changed
-        self.rec.published(rep)
 
     def fetch(self, adapter: Any, kind: str, symbols: list[str], start, end) -> dict[str, int]:
         """One fetch step; a provider failure (``PROVIDER_ERRORS``, never a refused key) is
@@ -374,7 +448,11 @@ class _Night:
         exceptions = load_exceptions(self.config.exceptions_path)
         adapters = [*allowed_adapters(), self.daily.source_code, self.fallback.source_code]
         prices = _steps.derive_precedence(self.config.price_precedence, view.published, adapters)
-        snaps = _steps.derive_precedence(self.config.snapshot_precedence, view.published, adapters)
+        # Wikipedia last: an operator's own compositions win on their dates
+        more = [] if self.rec.members is None else [WIKIPEDIA]
+        snaps = _steps.derive_precedence(
+            self.config.snapshot_precedence, view.published, [*adapters, *more]
+        )
         self.rec.precedence = {"prices": list(prices), "snapshots": list(snaps)}
         files = set(_steps.file_codes(view.published))
         if view.fingerprints.differs:
@@ -490,7 +568,7 @@ class _Night:
         config, deps = self.config, self.deps
         view, ctx = self.setup()
         code = self.daily.source_code
-        if _steps.market_pending(self.cfg.landing):  # an interrupted run's batches first
+        if self.publisher.pending():  # an interrupted run's batches first
             self.publish()
             view = self.view()
         plan = self.plan(view, ctx)
@@ -516,6 +594,8 @@ class _Night:
             self.map(view, ctx, plan.fetch)
             self.publish()
             view = self.view()
+            if self.link_again(view):
+                view = self.view()
             # a mapping that changed (a symbol mapped late) reaches back over the checked window:
             # its archived sessions are built too (identical re-landed rows are skipped at publish)
             remapped = _mapping_keys(view, code) != before
@@ -593,10 +673,13 @@ class _Night:
                 for v in _steps.mapping_rows(view.identifiers, code)["id_value"].to_pylist()
             }
             today = self.now.astimezone(UTC).date()
+            members = _steps.member_tickers(view, self.members(view, ctx), today)
+            if self.rec.members is not None:  # members too, and nothing says yet which instruments
+                members |= self.rec.members.unresolved
             capped = _steps.CappedFigi(
                 client,
                 self.config.openfigi_max_jobs,
-                members=_steps.member_tickers(view, self.members(view, ctx), today),
+                members=members,
                 mapped=mapped,
                 priced=_steps.priced_in(spans, code, fetched),
                 night=_steps.session_index(max(fetched) if fetched else today),
@@ -629,6 +712,33 @@ class _Night:
             if capped.failed is not None:
                 line = f"map: degraded {OPENFIGI}_jobs={capped.asked}"
                 self.rec.provider_error(OPENFIGI, "map", capped.failed, line)
+
+    def link_again(self, view: StoreView) -> bool:
+        """The links of the index symbols after a map, published; False when none changes."""
+        if self.rec.members is None:
+            return False
+        try:
+            line = self.rec.members.link_again(view)
+        except Exception as exc:  # noqa: BLE001 - the step never stops the run
+            self.rec.members_failed(exc)
+            return False
+        if line is None:
+            return False
+        self.rec.steps.append(line)
+        self.publish()
+        return True
+
+    def compare_compositions(self) -> None:
+        """Notes how many members differ between the newest file composition and Wikipedia's."""
+        if self.rec.members is None:
+            return
+        order, view = self.rec.precedence["snapshots"], self.view()
+        try:
+            found = compositions.differences(view, self.config, self.now, order)
+        except Exception as exc:  # noqa: BLE001 - the step never stops the run
+            self.rec.members_failed(exc)
+            return
+        self.rec.notes |= {f"composition_differs_{index}_{n}" for index, n in found.items()}
 
     def dry(self) -> tuple[_steps.Evaluation, str]:
         view, ctx = self.setup()
@@ -710,7 +820,19 @@ def run_daily(config: DailyConfig, deps: DailyDeps, *, write: bool) -> DailyResu
         if now.tzinfo is None or now.utcoffset() is None:
             raise ValueError("now must be timezone-aware")
         run_id = pipeline.new_run_id("daily", now)
-        night = _Night(config, deps, now, run_id, rec)
+        publisher = _Publisher(config, deps, rec)
+        if config.compositions != OFF:
+            rec.members = compositions.CompositionStep(config, deps, run_id)  # refuses bad settings
+            if write:
+                started = now
+                try:
+                    rec.members_done(rec.members.run(lambda: publisher.publish(started)))
+                except STEP_FATAL:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - the step never stops the run
+                    rec.members_failed(exc)
+                now = deps.now()  # after what the step landed: the night sees it
+        night = _Night(config, deps, now, run_id, rec, publisher)
         if not write:
             ev, plan_line = night.dry()
             outcome = ev.verdict.outcome
@@ -720,8 +842,10 @@ def run_daily(config: DailyConfig, deps: DailyDeps, *, write: bool) -> DailyResu
             )
             dry = DailyResult(outcome, EXIT[outcome], (), line)
         else:
-            ev = _with_provider_errors(night.write(), rec)
-            if night.dump is not None:
+            ev = night.write()
+            night.compare_compositions()
+            ev = _with_provider_errors(ev, rec)
+            if publisher.dump is not None:
                 prune_dumps(deps.backups, config.dump_retention_days, now)
     except Exception as exc:  # noqa: BLE001 - doctrine: every failure ends in an error report
         error = exc
@@ -742,11 +866,17 @@ def run_daily(config: DailyConfig, deps: DailyDeps, *, write: bool) -> DailyResu
 
 
 def _with_provider_errors(ev: _steps.Evaluation, rec: _Record) -> _steps.Evaluation:
-    """The final evaluation degraded by ``provider_error`` when a provider call failed, and by
-    ``session_not_published`` when the daily source refused a session as not yet published."""
+    """The final evaluation degraded by ``provider_error`` when a provider call failed, by
+    ``session_not_published`` when the daily source refused a session as not yet published, by
+    ``composition_conflict`` when an index has been in conflict for too long, and by
+    ``composition_error`` when the composition step failed."""
     added = {PROVIDER_ERROR} if rec.provider_errors else set()
     if rec.not_published:
         added.add(NOT_PUBLISHED)
+    if rec.members is not None and rec.members.lasting_conflict:
+        added.add(pipeline.COMPOSITION_CONFLICT)
+    if rec.members_error:
+        added.add(COMPOSITION_ERROR)
     if not added:
         return ev
     reasons = tuple(sorted({*ev.verdict.reasons, *added}))
@@ -773,6 +903,7 @@ def _report_data(
     verdict = None if ev is None else ev.verdict
     gaps = [] if verdict is None else verdict.gaps.to_pylist()
     issues = [] if verdict is None else verdict.issues.to_pylist()
+    members = None if rec.members is None else rec.members.report
     return {
         "outcome": outcome,
         "reasons": [] if verdict is None else list(verdict.reasons),
@@ -794,6 +925,10 @@ def _report_data(
         "counts_by_session": {} if verdict is None else verdict.counts_by_session,
         "members_unresolved": 0 if verdict is None else verdict.unresolved,
         "run": _run_stats(rec),
+        "composition_status": {} if members is None else dict(members.status),
+        "composition_changes": (
+            {} if members is None else {i: list(c) for i, c in members.changes.items()}
+        ),
     }
 
 
@@ -841,7 +976,8 @@ def _finish(
         error, outcome, ev, verdict = exc, "error", None, None
         data = _bare_report(rec, type(exc).__name__)
     error_type = None if error is None else type(error).__name__
-    title, body, priority = ntfy_message(outcome, verdict, error_type, config.ntfy_max_names)
+    lines = [] if rec.members is None else rec.members.lines()
+    title, body, priority = ntfy_message(outcome, verdict, error_type, config.ntfy_max_names, lines)
     data["ntfy"] = send_ntfy(config.ntfy_url, title, body, priority, client=deps.http)
     code = EXIT[outcome]
     parts = [f"daily: {outcome}", f"sessions_done={len(data['sessions_done'])}"]

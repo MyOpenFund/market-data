@@ -39,6 +39,22 @@ first) may make the first dry run show `session_not_published` cells, and the fi
 ask the daily source for a few earlier sessions (within `MOF_DAILY_GAP_RETRY_SESSIONS`). This
 resolves itself once those sessions are priced; it is not a failure of the setup.
 
+## Index members from Wikipedia (optional)
+
+Off by default. To stop depending on a monthly export, set these four in `.env`, together:
+
+| Variable | Value |
+|---|---|
+| `MOF_DAILY_COMPOSITIONS` | `wikipedia` |
+| `MOF_WIKIPEDIA_USER_AGENT` | a tool name and a contact, e.g. `my-market-store/1.0 (jane@example.org)` |
+| `MOF_COMPOSITIONS_SINCE` | the first session after the newest composition you loaded, e.g. `2026-11-02` |
+| `MOF_DAILY_SNAPSHOT_PRECEDENCE` | `private_history wikipedia`: yours first; without `wikipedia` the job refuses to start |
+
+The store must have approved `index_snapshots:1` and `index_changes:1`. In the `daily` container's
+terminal, `market-data daily --check` says what is missing, and `market-data compositions` (a dry
+run) which pages the first night will ask. What the report and the notification then show, and what
+to do when a conflict stays: main README, "Index compositions from Wikipedia".
+
 ## Settings
 
 Precedence is set in `.env` (`MOF_DAILY_PRICE_PRECEDENCE`, `MOF_DAILY_SNAPSHOT_PRECEDENCE`).
