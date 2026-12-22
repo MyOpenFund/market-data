@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import json
 from bisect import bisect_right
+from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -90,7 +91,7 @@ from market_data.compositions.timeline import (
     first_build,
 )
 from market_data.index_calendar import RULES
-from market_data.resolve.mapping import _is_open
+from market_data.resolve.mapping import _is_open, _overlaps
 
 __all__ = [
     "BLOCKED",
@@ -101,6 +102,7 @@ __all__ = [
     "IndexRun",
     "Traces",
     "Worked",
+    "members_by_year",
     "work_out",
 ]
 
@@ -514,6 +516,33 @@ class Worked:
     changes: pa.Table
     links: Links
     link_again: Callable[[pa.Table, datetime], Links] | None
+    # index -> year -> its members, and how many of them have no instrument (``members_by_year``)
+    by_year: dict[str, dict[int, tuple[int, int]]]
+
+
+def members_by_year(
+    held: Mapping[str, _Held], links: Links, opened: date
+) -> dict[str, dict[int, tuple[int, int]]]:
+    """By index and year, up to ``opened``: the symbols that were members, and those of them
+    without an instrument on some of their days there. Each symbol counts once a year."""
+    gaps: dict[str, list[tuple[date, date | None]]] = defaultdict(list)
+    for symbol, start, end in links.unresolved:
+        gaps[symbol].append((start, end))
+    out = {}
+    for code, history in held.items():
+        members: dict[int, set[str]] = defaultdict(set)
+        lacking: dict[int, set[str]] = defaultdict(set)
+        for day, following in pairwise([*sorted(history), opened + _DAY]):
+            for year in range(day.year, (following - _DAY).year + 1):
+                window = max(day, date(year, 1, 1)), min(following, date(year + 1, 1, 1))
+                members[year] |= history[day]
+                lacking[year] |= {
+                    symbol
+                    for symbol in history[day] & gaps.keys()
+                    if any(_overlaps(gap, window) for gap in gaps[symbol])
+                }
+        out[code] = {year: (len(members[year]), len(lacking[year])) for year in sorted(members)}
+    return out
 
 
 def unresolved_today(links: Links, clock: datetime) -> tuple[str, ...]:
@@ -619,4 +648,5 @@ def work_out(
     tables = [index.tables for index in done.values() if index.tables]
     empty = INDEX_SNAPSHOTS.schema.empty_table(), INDEX_CHANGES.schema.empty_table()
     both = [pa.concat_tables(each) for each in zip(empty, *tables, strict=True)]
-    return Worked(clock, 0 if asked is None else len(asked), done, *both, links, link_again)
+    requests, by_year = 0 if asked is None else len(asked), members_by_year(held, links, opened)
+    return Worked(clock, requests, done, *both, links, link_again, by_year)

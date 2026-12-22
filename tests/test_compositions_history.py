@@ -15,6 +15,7 @@ from test_compositions_timeline import NDX, SINCE_2015, SPX, night, real
 
 from market_data.compositions.links import cut_days
 from market_data.compositions.pages import Change
+from market_data.compositions.step import members_by_year
 from market_data.compositions.timeline import Outcome, first_build, load_corrections
 
 SHIPPED = load_corrections()
@@ -251,9 +252,14 @@ def test_the_links_of_a_store_that_starts_in_2024(pages, built):
         }
         return [read[s] for s in symbols.split()]
 
-    # the README's figure for the survivors
-    then = nights.read_back({"SPX": listed["SPX"]}, [date(2016, 6, 30)])
-    assert (len(then), sum(1 for _, _, held in then if held is None)) == (505, 134)
+    # the README's figures for the survivors: the members of the year, those without instrument
+    years = members_by_year({"SPX": built.compositions}, links, SINCE_2015["opened"])["SPX"]
+    assert {year: years[year] for year in (2015, 2019, 2023)} == {
+        2015: (534, 175),
+        2019: (538, 93),
+        2023: (522, 15),
+    }
+    assert [years[year][1] for year in (2024, 2025, 2026)] == [0, 0, 0]
     today = nights.read_back({"SPX": listed["SPX"]}, [SINCE_2015["opened"]])
     assert len(today) == 503 and None not in {held for _, _, held in today}
     assert who("2016-06-30", "FB PCLN HCP BK CBS FISV SYMC UA UA.C") == [

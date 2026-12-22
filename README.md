@@ -493,10 +493,15 @@ between the newest file composition and Wikipedia's (`composition_differs_SPX_3`
   at the time of its run, so that what a past run read never changes. When the archive has lost
   the page of the first build, `--rebuild` treats as history only what is older than the first date
   already published.
-- *Survivors.* A member that left before your first prices has no instrument: it stays listed and
-  is counted (`unresolved_members` on the line), but a backtest on the resolved members alone sees
-  the survivors only. Of the 505 members of the S&P 500 at the end of June 2016, 134 had left or been
-  replaced before 2024: in a store whose prices begin there, they name no instrument.
+- *Survivors.* A member that left the index before your first prices has no instrument: it is listed
+  and counted, but the readers give the members with an instrument only. A backtest on those holds,
+  in the past, the companies that were still members when your prices begin, and none of those that
+  were bought, shrank or went bankrupt: its results are too good, the more so the further back it
+  goes. In a store whose prices begin in January 2024, 175 of the 534 members of the S&P 500 in 2015
+  have no instrument, 93 of 538 in 2019, 15 of 522 in 2023, none since. Each run counts yours by
+  index and year (`members_by_year` in its `compositions.json`, which also names them, and `by_year`
+  in the `summary.json` of the command; the total is `unresolved_members` on the line): begin a
+  backtest in a year where that number is near zero, or load the prices of the members that left.
 - *Weights*: none (`weight` is null). Other indices: none.
 - A row missing from the page of changes. The S&P 500 list dates its members' entries, which shows
   most of them; the Nasdaq-100 list has no dates. A ticker that was renamed stays under its new

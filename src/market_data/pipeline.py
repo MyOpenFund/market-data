@@ -297,6 +297,8 @@ class StepResult:
     # a rebuild under another setting can be told apart (it conflicts with published rows). For
     # ``compositions``: the status of each index
     parameters: Mapping[str, str] = field(default_factory=dict)
+    # counts by index and year: on the record only, too many for the line (``compositions``)
+    by_year: Mapping[str, Mapping[str, Mapping[str, int]]] = field(default_factory=dict)
 
     @property
     def reasons(self) -> tuple[str, ...]:
@@ -363,6 +365,7 @@ def save_piece(reports: Path | str, result: StepResult) -> Path:
         "source": result.source,
         "kind": result.kind,
         "parameters": dict(result.parameters),
+        "by_year": dict(result.by_year),
         "summary": result.summary.to_dict(),
     }
     tmp = path.with_suffix(".tmp")
@@ -1119,6 +1122,8 @@ class CompositionReport:
     changes: Mapping[str, tuple[str, ...]]
     conflict_sessions: Mapping[str, int]  # sessions since the conflict began (0: none, or tonight)
     unresolved: int  # memberships without instrument, past ones included
+    # year -> its members, and how many of them have no instrument (``step.members_by_year``)
+    members_by_year: Mapping[str, Mapping[int, tuple[int, int]]]
     # published entries and exits moved to another date or taken back, with their dates
     withdrawn: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     unusable: tuple[str, ...] = ()  # the indices whose newest page was read, and cannot be used
@@ -1128,6 +1133,16 @@ class CompositionReport:
     # the links again, after a map: from the new identifiers and a clock later than the run's.
     # None: the rows of an index are lost, leave the links alone
     link_again: Callable[[pa.Table, datetime], Links] | None = field(default=None, repr=False)
+
+
+def _by_year(worked: _compositions.Worked) -> dict[str, dict[str, dict[str, int]]]:
+    return {
+        code: {
+            str(year): {"members": members, "unresolved": unresolved}
+            for year, (members, unresolved) in years.items()
+        }
+        for code, years in worked.by_year.items()
+    }
 
 
 def _composition_detail(worked: _compositions.Worked) -> dict[str, Any]:
@@ -1160,6 +1175,7 @@ def _composition_detail(worked: _compositions.Worked) -> dict[str, Any]:
     return {
         "clock": worked.clock.isoformat(),
         "indices": indices,
+        "members_by_year": _by_year(worked),
         "unresolved": [
             [symbol, first.isoformat(), None if end is None else end.isoformat()]
             for symbol, first, end in worked.links.unresolved
@@ -1280,6 +1296,7 @@ def compositions(
         changes={code: i.changes for code, i in indices.items() if i.changes},
         conflict_sessions={code: i.conflict_sessions for code, i in indices.items()},
         unresolved=len(worked.links.unresolved),
+        members_by_year=worked.by_year,
         withdrawn={code: i.withdrawn for code, i in indices.items() if i.withdrawn},
         unusable=tuple(code for code, i in indices.items() if i.unusable),
         reasons=tuple(reason for reason, holds in reasons.items() if holds),
@@ -1306,6 +1323,7 @@ def compositions(
         run,
         extra_reasons=report.reasons,
         parameters=report.status,
+        by_year=_by_year(worked),
     )
     return result, report
 

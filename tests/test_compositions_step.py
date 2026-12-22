@@ -890,6 +890,32 @@ def test_links_follow_every_index_and_keep_names_private(tmp_path):
     assert nights.landed == {"instrument_identifiers": 1}
 
 
+def test_the_members_without_an_instrument_by_year(tmp_path):
+    """A store priced since 2026: LEFT was replaced by B before, M has no price at all. A member
+    counts once a year and index, however short its stay."""
+    nights = Nights(tmp_path, Real(tmp_path), (SMALL, SMALL_NDX), since=date(2024, 11, 4))
+    nights.daily("A a 2026-01-02", "B b 2026-01-02")
+    turn = date(2025, 3, 3)
+    nights.page("A B", Change(turn, "add", "B", "B Inc."), Change(turn, "remove", "LEFT", "Left"))
+    nights.page("A M", rule=SMALL_NDX)
+    report = nights.compute(at(6))
+    assert report.members_by_year == {
+        "SPX": {2024: (2, 1), 2025: (3, 1), 2026: (2, 0)},
+        "NDX": {2024: (2, 1), 2025: (2, 1), 2026: (2, 1)},
+    }
+    said = {"2024": {"members": 2, "unresolved": 1}, "2025": {"members": 3, "unresolved": 1},
+            "2026": {"members": 2, "unresolved": 0}}  # fmt: skip
+    assert nights.detail()["members_by_year"]["SPX"] == said
+    # the record of the run has the numbers, never a name; the line has the total only
+    record = pipeline.save_piece(nights.root / "reports", nights.result).read_text()
+    assert json.loads(record)["by_year"]["SPX"] == said
+    assert "LEFT" not in record and "unresolved_members=2" in nights.result.line()
+    assert "2025" not in nights.result.line()
+    # one index only: the store's other one is counted too, its links are the same rows
+    nights.landed = nights.store.publish(nights.landing, nights.clock())
+    assert nights.run(7, rules=(SMALL,)).members_by_year == report.members_by_year
+
+
 def test_links_wait_when_the_rows_of_an_index_are_lost(nights):
     """Without the page's rows, a ticker that changed hands inside the index would be taken for one
     company: the links stay as they were."""
