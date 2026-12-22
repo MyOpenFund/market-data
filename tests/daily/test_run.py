@@ -1121,23 +1121,17 @@ def test_fallback_never_asks_a_renamed_member_s_old_ticker(daily_world, holder):
     assert not prices.filter(pc.equal(prices["source_code"], "tiingo")).num_rows
 
 
-def test_fallback_never_asks_a_delisted_member_s_reused_ticker(daily_world):
-    """The member is in no active list any more and its ticker is another company's."""
+def test_fallback_asks_a_member_listed_under_another_composite_figi(daily_world):
+    """The stored composite FIGI and Massive's can differ for the same share (KVUE, 2026): the
+    member is still asked, and its night is not degraded for that."""
     w = daily_world
     last = w.cal.due[-1]
     w.catch_up(w.cal.due[-2])
+    w.massive.absent = {"DDD": last}
     w.massive.active = _listed(DDD=[{"ticker": "DDD", "composite_figi": STRANGER}])
-    w.massive.inactive = [
-        {
-            "ticker": "DDD",
-            "composite_figi": FIGI["DDD"],
-            "delisted_utc": f"{w.cal.due[-2].isoformat()}T00:00:00Z",
-        }
-    ]
     result = w.run(deps=_aged_symbols(w), publication_delay=w.cal.delay_until(last))
-    assert w.tiingo.requests == []
-    assert result.outcome == "degraded"
-    assert [(g["ticker"], g["session"]) for g in _report(w)["gaps"]] == [("DDD", last.isoformat())]
+    assert w.tiingo.requests == ["DDD"]
+    assert (result.outcome, _report(w)["gaps"]) == ("ok", [])
 
 
 def test_fallback_asks_a_member_s_ticker_listed_without_a_figi(daily_world):
@@ -1163,7 +1157,7 @@ def test_fallback_asks_a_member_s_ticker_listed_without_a_figi(daily_world):
         ({"XXN": {"F1"}}, True),
         ({"XXN": {"F1"}, "XX.B": set()}, True),
         ({"XXN": {"F1"}, "XX.B": {"F9"}}, True),
-        ({"XX.B": {"F9"}}, True),
+        ({"XX.B": {"F9"}}, False),  # another FIGI for the ticker, the member's nowhere
     ],
 )
 def test_ticker_lost(active, lost):

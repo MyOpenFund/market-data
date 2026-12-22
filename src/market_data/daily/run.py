@@ -680,15 +680,14 @@ def _published_elsewhere(view: StoreView, code: str, r: TiingoRequest) -> bool:
 def _ticker_lost(symbol: str, figis: Set[str], active: Mapping[str, Set[str]] | None) -> bool:
     """The newest active list (``active``: ticker -> composite FIGIs) shows that ``symbol`` is no
     longer the ticker of the instrument whose composite FIGIs are ``figis``: it gives them to
-    other tickers only (a rename), or gives the symbol to another composite FIGI only (a reused
-    ticker). The fallback source would answer with another company's prices, or nothing. A ticker
-    listed without a composite FIGI, an instrument without one, or no list proves nothing."""
+    other tickers only (a rename). The fallback source would answer with another company's prices,
+    or nothing. When the list does not carry ``figis`` at all, nothing is proved, even if it gives
+    the symbol to another composite FIGI: the stored one can differ from Massive's for the same
+    share (KVUE, 2026), and a reused ticker looks the same."""
     if not active or not figis:
         return False
     held = {tiingo_symbol(t) for t, listed in active.items() if listed & figis}
-    if held:
-        return symbol not in held
-    return any(listed for t, listed in active.items() if tiingo_symbol(t) == symbol)
+    return bool(held) and symbol not in held
 
 
 def _message(exc: BaseException) -> str:

@@ -29,9 +29,10 @@
   back to the snapshot, the removed member kept, unless `--previous-snapshots` was given). An
   identical reload lands no snapshot row.
 - **Fix: `daily` no longer asks Tiingo for a ticker the member has lost.** When Massive's newest
-  active list gives the member's composite FIGI to other tickers only, or the ticker to another
-  composite FIGI, the request is dropped (counted in `skipped_conflict`) and the gap stays (was:
-  the prices of the company that took the ticker were stored as the member's, outcome `ok`).
+  active list gives the member's composite FIGI to other tickers only, the request is dropped
+  (counted in `skipped_conflict`) and the gap stays (was: the prices of the company that took the
+  ticker were stored as the member's, outcome `ok`). Still open: a delisted member, in no active
+  list any more, whose ticker another company takes.
 - **Fix: a renamed catalogue ETF no longer leaves the nightly verdict silently.** An ETF whose
   ticker is in Massive's inactive list keeps its place while the newest active list still carries
   it (its composite FIGI under any ticker, or its ticker without one), and when there is no active
