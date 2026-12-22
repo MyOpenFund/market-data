@@ -67,6 +67,90 @@ source only. Errors are `ApiError` subclasses (`MissingKeyError`, `UnknownInstru
 `AmbiguousInstrumentError`, `AmbiguousSourceError`, `NoDataError`). See the docstring of
 `market_data.api`.
 
+## Quick start: the members of an index, without any export (`server` profile)
+
+From an empty store to the members of the S&P 500 and the Nasdaq-100 at any date since 2015. It takes
+a [Massive](https://massive.com) key (the free plan is enough: its tickers say which instrument an
+index symbol is) and a contact address, which Wikipedia asks for. `tests/test_end_to_end.py` runs the
+commands of this section as they are, on recorded pages.
+
+Settings, and the tables the store accepts:
+
+```bash
+mkdir -p ~/market-store
+export OPEN_DATA_STORE_DATA_ROOT=~/market-store
+export OPEN_DATA_STORE_CATALOG=~/market-store/catalog.ducklake
+export MOF_MARKET_ARCHIVE=~/market-store/archive
+export MOF_MARKET_REPORTS=~/market-store/reports
+export MOF_MARKET_ADAPTERS=massive
+export MASSIVE_API_KEY=your-key
+export MOF_WIKIPEDIA_USER_AGENT="my-market-store/1.0 (jane@example.org)"
+for table in sources instrument_identifiers index_snapshots index_changes prices corporate_actions fetch_log
+do
+    open-data-store contracts approve $table 1 --by me
+done
+```
+
+The tickers and one session of prices, mapped to instruments. Put the last session that is over: a
+member that entered after it has no instrument yet.
+
+```bash
+market-data fetch --source massive --kind symbols --write
+market-data fetch --source massive --kind prices --date 2026-12-21 --write
+market-data map --no-existing --write
+open-data-store publish
+```
+
+The compositions, four requests to Wikipedia:
+
+```bash
+market-data compositions --write
+open-data-store publish
+```
+
+Who was in the S&P 500 on a day:
+
+```python
+from datetime import UTC, date, datetime
+
+from open_data_store.market.membership import membership_intervals, unresolved_members
+from open_data_store.market.store import load_market_inputs
+from open_data_store.reader import Store
+
+now = datetime.now(UTC)
+with Store.open() as store:
+    market = load_market_inputs(store, as_of=now)
+spx = {"index_code": "SPX", "as_of": now, "precedence": ["wikipedia"]}
+intervals = membership_intervals(market.snapshots, market.identifiers, **spx).to_pylist()
+missing = unresolved_members(market.snapshots, market.identifiers, **spx).to_pylist()
+
+
+def members(day):
+    """The instruments in the index on ``day``."""
+    return {
+        row["instrument_id"]
+        for row in intervals
+        if row["valid_from"] <= day and (row["valid_to"] is None or day < row["valid_to"])
+    }
+
+
+print(len(members(now.date())), "members today")
+print(len(members(date(2016, 6, 30))), "members of June 2016 have an instrument")
+print(len(missing), "symbols had none at some time:", missing[0]["source_symbol"], "...")
+```
+
+With the prices of one session of December 2026, that is the 503 members of the day, and 336 of the 505
+of June 2016: the others were bought, failed or left since. They are listed, without an instrument: a
+backtest on the 336 would see the survivors only. Read "What it does not say" under "Index
+compositions from Wikipedia" before one.
+
+The first fetch takes some minutes on the free plan (five requests a minute). `map` may exit 3
+(`degraded`): some tickers of the whole market have no instrument. It matters for a member only:
+`unresolved_today` on the line of `compositions` counts those of today.
+
+From there, `market-data build --source massive --write` and a publish put the fetched prices in the
+store, and the [daily job](#daily-job) with `MOF_DAILY_COMPOSITIONS=wikipedia` keeps both up to date.
+
 ## Environment variables
 
 | Variable | Used by | Meaning |

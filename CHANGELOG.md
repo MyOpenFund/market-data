@@ -64,6 +64,8 @@
 - **A composition history cut short is said**: when the store's begins after `MOF_COMPOSITIONS_SINCE`
   (a first build killed on its way, or a date moved back), on the command's line and in the notes of
   the night, with what completes it (`--rebuild`). It degrades nothing.
+- **README quick start**: from an empty store to the members of an index on any day since 2015,
+  without an export. A test runs its commands as they are.
 
 ## Earlier unreleased changes
 
