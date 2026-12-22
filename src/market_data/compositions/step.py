@@ -20,7 +20,7 @@ A conflict
   night's rows are those the links follow while the conflict lasts.
 
 Dates without a change
-- ``FILL_DAYS``: readers close a composition after 45 days, and 28 gaps between two changes of the
+- ``FILL_DAYS``: readers close a composition after 45 days, and 21 gaps between two changes of the
   S&P 500 since 2015 are longer. The same members are repeated between two dates further apart.
 - ``links.cut_days``: a ticker passes from one company to another inside the index. The same
   members are repeated on that day: readers look a ticker up on the date of a composition, and
@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import json
 from bisect import bisect_right
+from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -90,7 +91,7 @@ from market_data.compositions.timeline import (
     first_build,
 )
 from market_data.index_calendar import RULES
-from market_data.resolve.mapping import _is_open
+from market_data.resolve.mapping import _is_open, _overlaps
 
 __all__ = [
     "BLOCKED",
@@ -101,6 +102,7 @@ __all__ = [
     "IndexRun",
     "Traces",
     "Worked",
+    "members_by_year",
     "work_out",
 ]
 
@@ -238,6 +240,9 @@ class IndexRun:
     unavailable: bool = False  # a page asked was not read, also when what is left is a conflict
     unusable: bool = False  # the newest page was read, and cannot be used
     first: bool = False  # these rows are the first of the index
+    # the oldest composition of the store, when it is after the first date asked: a first build
+    # killed between two batches (the newest are landed first), or a date moved back since
+    short: date | None = None
     pages: tuple[tuple[str, int, datetime], ...] = ()  # title, revision, when read
     problems: tuple[str, ...] = ()  # page titles and reasons
     outcome: Outcome | None = None
@@ -260,6 +265,7 @@ class _Run:
     lag_sessions: int
     refresh_days: int
     rebuild: bool
+    past: bool
 
     def same_company(self, old: str, new: str) -> bool:
         """The daily source gives both tickers to one instrument: the newest holder of each. Its
@@ -293,7 +299,7 @@ class _Index:
         self.members = _Reads(shared.archive, rule.members_title, parse_members, rule)
         self.changes = _Reads(shared.archive, rule.changes_title, parse_changes, rule)
         self.published = published_compositions(shared.snapshots, rule.index_code)
-        self.build = shared.rebuild or not self.published
+        self.build = shared.rebuild or shared.past or not self.published
         self.opened = last_opened(self.mic, shared.clock)
 
     def pair(self, limit: datetime) -> _Pair | None:
@@ -343,7 +349,12 @@ class _Index:
         answers = {read.title: (asked or {}).get(read.title) for read in reads}
         problems = [said for said in answers.values() if isinstance(said, str)]
         problems += [read.unusable for read in reads if read.unusable]
-        common: dict[str, Any] = {"unusable": any(read.unusable for read in reads)}
+        oldest = min(self.published, default=shared.since)
+        common: dict[str, Any] = {
+            "unusable": any(read.unusable for read in reads),
+            # built again, the history gets its beginning
+            "short": oldest if oldest > shared.since and not shared.rebuild else None,
+        }
         if tonight is None:
             absent = [
                 f"Wikipedia page {read.title!r}: no usable answer in the archive"
@@ -388,6 +399,8 @@ class _Index:
             return self.done
         shared, outcome, code = self.shared, self.outcome, self.rule.index_code
         self.fill(cuts)
+        if shared.past:
+            return IndexRun(status=outcome.status, outcome=outcome, **self.common)
         new, held = self.new, self.held
         moves = {day: _moves(held[last], held[day], day) for last, day in pairwise(held)}
         options: dict[str, Any] = {
@@ -426,6 +439,8 @@ class _Index:
         """The dates to hold, that of a quiet week included, and every composition of the index
         once they are."""
         new, held = dict(outcome.compositions), dict(self.published)
+        if self.shared.past:  # before what is published, which stays what it is
+            new = {day: new[day] for day in new if not held or day < min(held)}
         if self.shared.rebuild:  # a history built again holds on the published dates it skips
             for day in held:
                 if before := [d for d in new if d <= day]:
@@ -514,6 +529,34 @@ class Worked:
     changes: pa.Table
     links: Links
     link_again: Callable[[pa.Table, datetime], Links] | None
+    # index -> year -> its members, and how many of them have no instrument (``members_by_year``)
+    by_year: dict[str, dict[int, tuple[int, int]]]
+    held: dict[str, _Held]  # every composition of each index, those of the run included
+
+
+def members_by_year(
+    held: Mapping[str, _Held], links: Links, opened: date
+) -> dict[str, dict[int, tuple[int, int]]]:
+    """By index and year, up to ``opened``: the symbols that were members, and those of them
+    without an instrument on some of their days there. Each symbol counts once a year."""
+    gaps: dict[str, list[tuple[date, date | None]]] = defaultdict(list)
+    for symbol, start, end in links.unresolved:
+        gaps[symbol].append((start, end))
+    out = {}
+    for code, history in held.items():
+        members: dict[int, set[str]] = defaultdict(set)
+        lacking: dict[int, set[str]] = defaultdict(set)
+        for day, following in pairwise([*sorted(history), opened + _DAY]):
+            for year in range(day.year, (following - _DAY).year + 1):
+                window = max(day, date(year, 1, 1)), min(following, date(year + 1, 1, 1))
+                members[year] |= history[day]
+                lacking[year] |= {
+                    symbol
+                    for symbol in history[day] & gaps.keys()
+                    if any(_overlaps(gap, window) for gap in gaps[symbol])
+                }
+        out[code] = {year: (len(members[year]), len(lacking[year])) for year in sorted(members)}
+    return out
 
 
 def unresolved_today(links: Links, clock: datetime) -> tuple[str, ...]:
@@ -553,10 +596,13 @@ def work_out(
     refresh_days: int,
     rebuild: bool,
     trace: bool,
+    past: bool = False,
 ) -> Worked:
     """The run (module docstring). ``client``: None asks nothing. ``now`` is read once the pages
     are there: that time is the clock of the run. ``trace``: the run may land rows, it leaves its
-    time in the archive (``Traces``)."""
+    time in the archive (``Traces``). ``past``: to look only, nothing to land: the compositions from
+    ``since`` to the first published date, walking back from today's list, then the published ones
+    as they are (``held``), and the links of them all."""
     traces = Traces(archive)
     # Before this run asks anything: its own answers are not a run in between. On any index: a run
     # for the other one read a store without this one's changes too. An answer counts as well as a
@@ -581,6 +627,7 @@ def work_out(
         lag_sessions=lag_sessions,
         refresh_days=refresh_days,
         rebuild=rebuild,
+        past=past,
     )
     indices = {rule.index_code: _Index(shared, rule) for rule in rules}
     for index in indices.values():
@@ -619,4 +666,5 @@ def work_out(
     tables = [index.tables for index in done.values() if index.tables]
     empty = INDEX_SNAPSHOTS.schema.empty_table(), INDEX_CHANGES.schema.empty_table()
     both = [pa.concat_tables(each) for each in zip(empty, *tables, strict=True)]
-    return Worked(clock, 0 if asked is None else len(asked), done, *both, links, link_again)
+    requests, by_year = 0 if asked is None else len(asked), members_by_year(held, links, opened)
+    return Worked(clock, requests, done, *both, links, link_again, by_year, held)

@@ -40,15 +40,19 @@ Commands:
   again. Reasons and references are published null; the confirmed detail and the counts per
   index and year go to the run directory; the line carries totals only. Run it after ``map``,
   before ``report``.
-- ``compositions [--index SPX NDX] [--since D] [--from-archive] [--rebuild]``: the members of the
-  two indices from their Wikipedia pages (``pipeline.compositions``), with the settings
-  ``MOF_COMPOSITIONS_*`` of ``daily.config``. ``--write`` asks the pages (four requests, one at a
-  time, ``MOF_WIKIPEDIA_USER_AGENT``) and lands what the store lacks; ``--from-archive`` uses the
-  archived pages only; ``--since`` is the first date of the first build, of no use later without
-  ``--rebuild``, which walks back from today's list again. A dry run asks nothing: it names the
-  pages a write would ask and computes on the archived ones. ``--write`` is refused while a batch of
-  ``index_snapshots``, ``index_changes`` or ``instrument_identifiers`` waits in the landing. Two
-  pages that disagree, or a page that is not available: exit 3. Run it after ``map``.
+- ``compositions [--index SPX NDX] [--since D] [--from-archive] [--rebuild | --compare]``: the
+  members of the two indices from their Wikipedia pages (``pipeline.compositions``), with the
+  settings ``MOF_COMPOSITIONS_*`` of ``daily.config``. ``--write`` asks the pages (four requests,
+  one at a time, ``MOF_WIKIPEDIA_USER_AGENT``) and lands what the store lacks; ``--from-archive``
+  uses the archived pages only; ``--since`` is the first date of the first build, of no use later
+  without ``--rebuild``, which walks back from today's list again. A dry run asks nothing: it names
+  the pages a write would ask and computes on the archived ones. ``--write`` is refused while a
+  batch of ``index_snapshots``, ``index_changes`` or ``instrument_identifiers`` waits in the
+  landing. Two pages that disagree, or a page that is not available: exit 3. Run it after ``map``.
+  ``--compare`` lands nothing and asks nothing: every composition of the file sources of the store
+  against Wikipedia's of the same date, by instrument (``pipeline.compare_compositions``). The
+  counts by index and year are printed; ``--write`` keeps them on the run's record, and the names in
+  the private run directory. A difference is no failure; nothing to compare is: exit 3.
 - ``daily [--write] [--check] [--allow-degraded]``: the nightly job (``daily.run``): a dry run
   prints the plan and the verdict on what is stored; ``--write`` fetches, publishes the market
   tables, writes ``daily-<run_id>-report.json`` / ``.md`` and sends the ntfy alert, under the job
@@ -89,6 +93,7 @@ import sys
 from collections.abc import Callable, Sequence
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Any
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -115,11 +120,12 @@ from market_data.adapters.base import Adapter, allowed_adapters, load_adapters
 from market_data.archive import ARCHIVE_ENV, RawArchive
 from market_data.compositions.pages import (
     INDEX_PAGES,
+    IndexPages,
     PageArchive,
     WikipediaClient,
     user_agent_from_env,
 )
-from market_data.compositions.timeline import load_corrections
+from market_data.compositions.timeline import Correction, load_corrections
 from market_data.etf_catalog import CATALOG_CODE, load_catalog
 from market_data.index_calendar import DEFAULT_HORIZON_YEARS
 from market_data.index_changes import PUBLIC_CHANGES_COLUMNS
@@ -129,6 +135,7 @@ from market_data.resolve.mapping import load_manual_mapping
 __all__ = ["EXIT_DEGRADED", "EXIT_ERROR", "EXIT_OK", "main", "make_adapter"]
 
 EXIT_OK, EXIT_DEGRADED, EXIT_ERROR = 0, 3, 1  # as open-data-store's publisher
+COMPARE_SINCE = date(2015, 1, 1)  # ``compositions --compare``: the corrections begin there
 _LISTED = 20  # planned requests printed by a fetch dry run
 PROVIDER_SOURCES = ("massive", "tiingo")
 
@@ -536,8 +543,12 @@ def _compositions(args: argparse.Namespace, run_id: str, started: datetime) -> p
         raise UsageError(str(exc)) from None
     if args.since is not None:
         settings["since"] = args.since
+    elif args.compare:  # a first date set next to an export would leave nothing to compare
+        settings["since"] = min(settings["since"], COMPARE_SINCE)
     rules = [INDEX_PAGES[code] for code in dict.fromkeys(args.index)]
     archive = PageArchive(_archive(args).root)
+    if args.compare:
+        return _compare(args, run_id, rules, archive, corrections, settings)
     landing = reports = client = None
     if args.write:
         landing, reports = _write_needs(args)
@@ -584,6 +595,63 @@ def _compositions(args: argparse.Namespace, run_id: str, started: datetime) -> p
             client.close()
     for problem in report.problems:  # page titles and reasons
         print(f"compositions: {problem}", file=sys.stderr)
+    since = settings["since"]
+    for code, first in report.short.items():
+        print(
+            f"compositions: {code}: the history in the store begins on {first}, after {since} (a "
+            "first build cut short, or an earlier first date asked since): compositions --rebuild "
+            f"--write --since {since} completes it",
+            file=sys.stderr,
+        )
+    return result
+
+
+def _compare(
+    args: argparse.Namespace,
+    run_id: str,
+    rules: list[IndexPages],
+    archive: PageArchive,
+    corrections: tuple[Correction, ...],
+    settings: dict[str, Any],
+) -> pipeline.StepResult:
+    """The compositions of the file sources against Wikipedia's: counts by index and year printed,
+    names in the run directory with ``--write``."""
+    from market_data.adapters.massive import MassiveAdapter
+
+    if args.rebuild:
+        raise UsageError("--compare lands nothing: --rebuild has no use with it")
+    if not _store_configured():
+        raise UsageError("--compare needs the store: it holds the compositions to compare")
+    reports = _require(_reports(args), "reports directory", REPORTS_ENV) if args.write else None
+    result = pipeline.compare_compositions(
+        rules,
+        archive=archive,
+        snapshots=_store_latest(INDEX_SNAPSHOTS),
+        changes=_store_latest(INDEX_CHANGES),
+        identifiers=_store_identifiers(),
+        published=_published_sources(),
+        corrections=corrections,
+        daily_code=MassiveAdapter.source_code,
+        since=settings["since"],
+        lag_sessions=settings["lag_sessions"],
+        now=lambda: datetime.now(UTC),
+        run_id=run_id,
+        write=args.write,
+        reports=reports,
+    )
+    for code, years in result.by_year.items():
+        for year, n in years.items():
+            print(
+                f"  {code} {year}: {n['compared']} compared, differing members: median "
+                f"{n['median']}, most {n['most']}"
+                + (f"; {n['by_ticker']} at most paired by ticker" if n["by_ticker"] else "")
+                + (
+                    f"; {n['unnamed']} at most without instrument in the file"
+                    if n["unnamed"]
+                    else ""
+                )
+                + (f"; {n['not_compared']} not compared" if n["not_compared"] else "")
+            )
     return result
 
 
@@ -809,7 +877,7 @@ def _run(step: str, args: argparse.Namespace) -> int:
     try:
         if step == "fetch" and not args.write:
             return _fetch_plan(args)
-        if step == "compositions" and not (args.write or args.from_archive):
+        if step == "compositions" and not (args.write or args.from_archive or args.compare):
             if not _compositions_plan(args):
                 print("compositions: plan (dry run); no page archived yet, nothing to compute on")
                 return EXIT_OK
@@ -821,6 +889,8 @@ def _run(step: str, args: argparse.Namespace) -> int:
         print(f"{step}: {type(exc).__name__}: {exc}", file=sys.stderr)
         summary = pipeline.summarize_safely(run_id, started_at=started, error=exc)
         kind = args.kind if step == "fetch" else None
+        if step == "compositions" and args.compare:
+            kind = "compare"
         result = pipeline.StepResult(step, summary, args.write, _step_source(step, args), kind=kind)
     kept = _record(step, args, result)
     print(result.line())
@@ -952,6 +1022,12 @@ def _parser() -> argparse.ArgumentParser:
         "--rebuild",
         action="store_true",
         help="walk back from today's list again, from --since; what differs is restated today",
+    )
+    p.add_argument(
+        "--compare",
+        action="store_true",
+        help="compare every composition of your file sources since --since (default 2015-01-01 at "
+        "the latest) with Wikipedia's of the same date; asks nothing, lands nothing",
     )
 
     p = sub.add_parser(

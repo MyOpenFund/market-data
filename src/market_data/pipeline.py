@@ -55,6 +55,8 @@ and writes nothing (a dry run):
     written again. An index whose two pages disagree lands nothing and does not stop the other
     one. Statuses and counts are on the line; the names (what differs, what has no instrument)
     go to the run directory (``COMPOSITIONS_FILE``).
+    ``compare_compositions``: every composition of the file sources against Wikipedia's of the same
+    date, nothing landed.
 ``report``
     The newest piece of each step merged into one ``RunSummary`` with the store's coverage of
     one index (``store_coverage``) when the caller computed it, written as
@@ -98,6 +100,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from statistics import median_high
 from typing import Any, Literal
 
 import pyarrow as pa
@@ -159,6 +162,7 @@ from market_data.build import (
     build_fetch_log,
     build_prices,
 )
+from market_data.compositions import compare as _compare
 from market_data.compositions import step as _compositions
 from market_data.compositions.links import Links
 from market_data.compositions.pages import SOURCE as WIKIPEDIA
@@ -206,6 +210,7 @@ __all__ = [
     "archive_spans",
     "build",
     "changed_declarations",
+    "compare_compositions",
     "compositions",
     "corroborating_codes",
     "declarations",
@@ -241,6 +246,7 @@ INDEX_COUNTS_FILE = "index_changes_counts.parquet"  # index-reference's private 
 # index-reference's private confirmed detail (member ids, reasons, references: never published)
 INDEX_CONFIRMED_FILE = "index_changes_confirmed.parquet"
 COMPOSITIONS_FILE = "compositions.json"  # compositions' private detail (names)
+COMPARISON_FILE = "comparison.json"  # the comparison's private detail (names)
 CALENDAR_SOURCE = "index_rules"  # the rule-derived review calendar's source code
 CHANGES_SOURCE = "index_public"  # the confirmed public changes' source code
 STEPS = ("load-history", "declare", "fetch", "map", "build", "index-reference", "report")
@@ -250,6 +256,7 @@ FETCHES_NOT_RECORDED = "fetches_not_recorded"
 COMPOSITION_CONFLICT = "composition_conflict"  # the two pages of an index disagree
 WIKIPEDIA_UNAVAILABLE = "wikipedia_unavailable"  # a page was not read, or never was
 WIKIPEDIA_UNUSABLE = "wikipedia_page_unusable"  # a page was read, and cannot be used
+NOTHING_COMPARED = "nothing_compared"  # no composition of a file source to compare with
 # The reasons a step is judged on (``report``: all of them).
 STEP_SCOPES: Mapping[str, tuple[str, ...]] = {
     "load-history": ("fetch_logs_not_recorded", "failed_fetches", "unusable_cash_actions"),
@@ -290,13 +297,16 @@ class StepResult:
     source: str | None = None
     counts: Mapping[str, int] = field(default_factory=dict)
     run_dir: Path | None = None
-    kind: str | None = None  # a fetch's kind (pieces are keyed by step, source and kind)
+    # a fetch's kind, "compare" for a comparison (pieces are keyed by step, source and kind)
+    kind: str | None = None
     # step-level reasons outside the summary's vocabulary (a fetch that recorded nothing)
     extra_reasons: tuple[str, ...] = ()
     # settings that shape the rows (a build's ``volume_rounding``): on the line and the record, so
     # a rebuild under another setting can be told apart (it conflicts with published rows). For
-    # ``compositions``: the status of each index
+    # ``compositions``: the status of each index, and those whose history is cut short
     parameters: Mapping[str, str] = field(default_factory=dict)
+    # counts by index and year: on the record only, too many for the line (``compositions``)
+    by_year: Mapping[str, Mapping[str, Mapping[str, int]]] = field(default_factory=dict)
 
     @property
     def reasons(self) -> tuple[str, ...]:
@@ -363,6 +373,7 @@ def save_piece(reports: Path | str, result: StepResult) -> Path:
         "source": result.source,
         "kind": result.kind,
         "parameters": dict(result.parameters),
+        "by_year": dict(result.by_year),
         "summary": result.summary.to_dict(),
     }
     tmp = path.with_suffix(".tmp")
@@ -1119,15 +1130,29 @@ class CompositionReport:
     changes: Mapping[str, tuple[str, ...]]
     conflict_sessions: Mapping[str, int]  # sessions since the conflict began (0: none, or tonight)
     unresolved: int  # memberships without instrument, past ones included
+    # year -> its members, and how many of them have no instrument (``step.members_by_year``)
+    members_by_year: Mapping[str, Mapping[int, tuple[int, int]]]
     # published entries and exits moved to another date or taken back, with their dates
     withdrawn: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     unusable: tuple[str, ...] = ()  # the indices whose newest page was read, and cannot be used
+    # the first composition of the store, where it is after the first date asked (``--rebuild``)
+    short: Mapping[str, date] = field(default_factory=dict)
     reasons: tuple[str, ...] = ()  # the step-level ones
     problems: tuple[str, ...] = field(default=(), repr=False)  # why a page was not used
     unresolved_today: tuple[str, ...] = field(default=(), repr=False)  # private: current members
     # the links again, after a map: from the new identifiers and a clock later than the run's.
     # None: the rows of an index are lost, leave the links alone
     link_again: Callable[[pa.Table, datetime], Links] | None = field(default=None, repr=False)
+
+
+def _by_year(worked: _compositions.Worked) -> dict[str, dict[str, dict[str, int]]]:
+    return {
+        code: {
+            str(year): {"members": members, "unresolved": unresolved}
+            for year, (members, unresolved) in years.items()
+        }
+        for code, years in worked.by_year.items()
+    }
 
 
 def _composition_detail(worked: _compositions.Worked) -> dict[str, Any]:
@@ -1160,6 +1185,7 @@ def _composition_detail(worked: _compositions.Worked) -> dict[str, Any]:
     return {
         "clock": worked.clock.isoformat(),
         "indices": indices,
+        "members_by_year": _by_year(worked),
         "unresolved": [
             [symbol, first.isoformat(), None if end is None else end.isoformat()]
             for symbol, first, end in worked.links.unresolved
@@ -1280,8 +1306,10 @@ def compositions(
         changes={code: i.changes for code, i in indices.items() if i.changes},
         conflict_sessions={code: i.conflict_sessions for code, i in indices.items()},
         unresolved=len(worked.links.unresolved),
+        members_by_year=worked.by_year,
         withdrawn={code: i.withdrawn for code, i in indices.items() if i.withdrawn},
         unusable=tuple(code for code, i in indices.items() if i.unusable),
+        short={code: i.short for code, i in indices.items() if i.short},
         reasons=tuple(reason for reason, holds in reasons.items() if holds),
         problems=tuple(f"{code}: {p}" for code, i in indices.items() for p in i.problems),
         unresolved_today=_compositions.unresolved_today(worked.links, worked.clock),
@@ -1297,6 +1325,8 @@ def compositions(
         "unresolved_members": report.unresolved,
         "unresolved_today": len(report.unresolved_today),
     }
+    # a note, not a reason: what is published is right, its past is missing
+    short = {"history_cut_short": f"{','.join(report.short)}(--rebuild)"} if report.short else {}
     result = StepResult(
         "compositions",
         summarize_safely(run_id, started_at=started, written=written),
@@ -1305,9 +1335,142 @@ def compositions(
         counts,
         run,
         extra_reasons=report.reasons,
-        parameters=report.status,
+        parameters=dict(report.status) | short,
+        by_year=_by_year(worked),
     )
     return result, report
+
+
+def compare_compositions(
+    rules: Sequence[IndexPages],
+    *,
+    archive: PageArchive,
+    snapshots: pa.Table,
+    changes: pa.Table,
+    identifiers: pa.Table,
+    published: Mapping[str, SourceInfo],
+    corrections: Sequence[Correction],
+    daily_code: str,
+    since: date,
+    now: Callable[[], datetime],
+    run_id: str,
+    write: bool,
+    reports: Path | None,
+    lag_sessions: int = 5,
+) -> StepResult:
+    """Every composition of the file sources since ``since`` against Wikipedia's of the same date
+    (``compositions.compare``). Asks nothing and lands nothing: before the first composition the
+    store holds, the walk back from the archived pages gives Wikipedia's side; from it on, what is
+    published. The other arguments are those of ``compositions``.
+
+    The counts by index and year are on the result, and on its record; ``write`` keeps the names in
+    the private run directory (``COMPARISON_FILE``). A difference degrades nothing: it is for a
+    person to read. Nothing to compare does."""
+    if write and reports is None:
+        raise ValueError("a comparison --write needs a reports directory")
+    started = now()
+    worked = _compositions.work_out(
+        rules,
+        client=None,
+        archive=archive,
+        snapshots=snapshots,
+        changes=changes,
+        identifiers=identifiers,
+        corrections=corrections,
+        daily_code=daily_code,
+        since=since,
+        now=now,
+        lag_sessions=lag_sessions,
+        refresh_days=0,
+        rebuild=False,
+        trace=False,
+        past=True,
+    )
+    linked = pa.concat_tables([identifiers, worked.links.rows])
+    files = sorted(code for code, info in published.items() if info.origin == "file")
+    days = {
+        rule.index_code: _compare.compare(
+            rule.index_code,
+            worked.held.get(rule.index_code, {}),
+            snapshots,
+            linked,
+            corrections,
+            files,
+            first=since,
+            last=worked.clock.date(),
+        )
+        for rule in rules
+    }
+    by_year = {code: _compare.counts_by_year(each) for code, each in days.items()}
+    done = [day for each in days.values() for day in each if day.compared]
+    run = None
+    if write:
+        assert reports is not None
+        run = _run_dir(reports, run_id)
+        detail = json.dumps(_comparison_detail(worked, days, linked, since), indent=2) + "\n"
+        (run / COMPARISON_FILE).write_text(detail, encoding="utf-8")
+    indices = worked.indices.values()
+    reasons = {
+        COMPOSITION_CONFLICT: any(i.status in _compositions.BLOCKED for i in indices),
+        WIKIPEDIA_UNAVAILABLE: any(i.status == _compositions.ERROR for i in indices),
+        NOTHING_COMPARED: not done,
+    }
+    return StepResult(
+        "compositions",
+        summarize_safely(run_id, started_at=started),
+        write,
+        WIKIPEDIA,
+        {
+            "compared": len(done),
+            "not_compared": sum(map(len, days.values())) - len(done),
+            "identical": sum(1 for day in done if not day.differing),
+            "median": median_high([day.differing for day in done] or [0]),
+            "most": max((day.differing for day in done), default=0),
+        },
+        run,
+        kind="compare",
+        extra_reasons=tuple(reason for reason, holds in reasons.items() if holds),
+        parameters={code: i.status for code, i in worked.indices.items()},
+        by_year=by_year,
+    )
+
+
+def _comparison_detail(
+    worked: _compositions.Worked,
+    days: Mapping[str, Sequence[_compare.Compared]],
+    identifiers: pa.Table,
+    since: date,
+) -> dict[str, Any]:
+    """The names behind the counts: each composition that differs, and the pairs made by ticker with
+    the first and the last date they were needed."""
+    tickers = _compare.tickers(identifiers)
+    out: dict[str, Any] = {}
+    for code, each in days.items():
+        pairs: dict[tuple[str, str], list[date]] = {}
+        for day in each:
+            for pair in day.by_ticker:
+                pairs.setdefault(pair, []).append(day.day)
+        out[code] = {
+            "status": worked.indices[code].status,
+            "problems": list(worked.indices[code].problems),
+            "differences": [
+                {
+                    "date": day.day.isoformat(),
+                    "source": day.source,
+                    "only_file": [[who, *sorted(tickers.get(who, ()))] for who in day.only_file],
+                    "file_without_instrument": list(day.unnamed),
+                    "only_wikipedia": list(day.only_wikipedia),
+                }
+                for day in each
+                if day.differing
+            ],
+            "not_compared": [day.day.isoformat() for day in each if not day.compared],
+            "paired_by_ticker": [
+                [symbol, instrument, min(on).isoformat(), max(on).isoformat()]
+                for (symbol, instrument), on in sorted(pairs.items())
+            ],
+        }
+    return {"clock": worked.clock.isoformat(), "since": since.isoformat(), "indices": out}
 
 
 def mapped_symbols(identifiers: pa.Table, source_code: str) -> list[str]:

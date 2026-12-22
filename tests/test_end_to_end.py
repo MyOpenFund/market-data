@@ -10,7 +10,13 @@ from __future__ import annotations
 import csv
 import json
 import math
+import os
+import re
+import shutil
+import subprocess
+import sys
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 
 import httpx
 import pyarrow as pa
@@ -516,3 +522,58 @@ def test_upgrading_a_store_without_declarations(world, monkeypatch, capsys):
     SpyFigi.jobs = []
     assert run("map", "--openfigi") in (EXIT_OK, EXIT_DEGRADED)
     assert not {j["idValue"] for j in SpyFigi.jobs} & tokens
+
+
+# --- the README's quick start -------------------------------------------------------------------
+
+README = Path(__file__).parents[1] / "README.md"
+
+
+def quick_start() -> tuple[str, str]:
+    """The commands and the Python of the README's quick start, as they are."""
+    text = README.read_text(encoding="utf-8")
+    section = text[text.index("\n## Quick start") :]
+    section = section[: section.index("\n## ", 2)]
+    blocks = re.findall(r"^```(bash|python)\n(.*?)^```$", section, re.M | re.S)
+    assert [kind for kind, _ in blocks] == ["bash", "bash", "bash", "python"]
+    return "".join(code for kind, code in blocks if kind == "bash"), blocks[-1][1]
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="the quick start is for a shell")
+def test_the_quick_start_of_the_readme(tmp_path):
+    """From an empty store to the members of June 2016, by the README's own commands in a shell: the
+    first that fails stops the test. Wikipedia's pages are the recorded ones and Massive is invented
+    (``quick_start_cli``); the store and its publisher are real."""
+    commands, code = quick_start()
+    tests = Path(__file__).parent
+    programs = {
+        "market-data": f'"{tests / "quick_start_cli.py"}"',
+        "open-data-store": "-m open_data_store.cli",
+        "python": "",
+    }
+    (tmp_path / "bin").mkdir()
+    for name, what in programs.items():
+        program = tmp_path / "bin" / name
+        program.write_text(f'#!/bin/sh\nexec "{sys.executable}" {what} "$@"\n')
+        program.chmod(0o755)
+    script = f"set -e\n{commands}\npython - <<'END'\n{code}\nEND\n"
+    kept = {
+        name: os.environ[name] for name in ("LANG", "SYSTEMROOT", "TMPDIR") if name in os.environ
+    }
+    env = kept | {
+        "HOME": str(tmp_path),
+        "PATH": f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}",
+        "PYTHONPATH": os.pathsep.join([str(Path(cli.__file__).parents[1]), str(tests)]),
+    }
+    done = subprocess.run(["bash"], input=script, env=env, cwd=tmp_path, text=True,
+                          capture_output=True, timeout=600)  # fmt: skip
+    print(done.stdout, done.stderr)
+    assert done.returncode == 0, done.stderr
+    line = next(line for line in done.stdout.splitlines() if line.startswith("compositions: "))
+    assert line.startswith("compositions: ok source=wikipedia requests=4 ")
+    assert " unresolved_today=0 " in line and " SPX=good NDX=good " in line
+    assert done.stdout.splitlines()[-3:] == [
+        "503 members today",
+        "336 members of June 2016 have an instrument",
+        "280 symbols had none at some time: AA ...",
+    ]

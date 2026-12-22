@@ -51,6 +51,23 @@
   (`composition_conflict`), and so does a failure of the step (`composition_error`), which never
   stops the night. Other settings: `MOF_COMPOSITIONS_SINCE`, `_LAG_SESSIONS`,
   `_REFRESH_DAYS`, `_CORRECTIONS`.
+- **Compositions since 2015 under the tickers of the time.** The package ships 102 reviewed
+  corrections with their public references (ticker changes, mergers, dates a few sessions off): the
+  list of members contradicts none of the changes since 2015 any more. **An S&P 500 history
+  built before them is in `conflict` at every run (exit 3) until `market-data compositions --rebuild
+  --write`**; no released version has built one.
+  An entry that a later rename and its successor hid (`FOX`, September 2015) is found again.
+- **`compositions` counts the members without an instrument by index and year**, on the run's record
+  (`by_year` in `summary.json`, `members_by_year` in `compositions.json`): how far back a backtest on
+  the resolved members sees more than the survivors.
+- **`compositions --compare`**: every composition of your file sources since 2015 against Wikipedia's
+  of the same date, by instrument, whatever the first date of Wikipedia's in the store. Asks nothing,
+  lands nothing; counts by index and year, names in the private run directory only.
+- **A composition history cut short is said**: when the store's begins after `MOF_COMPOSITIONS_SINCE`
+  (a first build killed on its way, or a date moved back), on the command's line and in the notes of
+  the night, with what completes it (`--rebuild`). It degrades nothing.
+- **README quick start**: from an empty store to the members of an index on any day since 2015,
+  without an export. A test runs its commands as they are.
 
 ## Earlier unreleased changes
 

@@ -83,11 +83,12 @@ __all__ = [
 # quarterly S&P 500 changes (announced on a Friday evening for the Monday two weeks later).
 TRUST_SESSIONS = 11
 # First build: the share of the entries dated by the list that the page may lack. Measured on the
-# S&P 500 pages of 2026-12-21, since 2015: 3.7 %, or 2.1 % once the renames RE, FLT, CDAY and SATS
-# are corrected; with the rows of any one year removed at least 8.4 %, or 6.8 %.
-MAX_UNDATED = 0.05
+# S&P 500 pages of 2026-12-21, since 2015: 3.7 %, or 1.6 % with the corrections of the package (the
+# three members left are dated wrongly by the list itself); with the rows of any one year removed at
+# least 8.4 %, or 6.3 %. The page is thinner before: 4.2 % from 2010, 6 % from 2009, both refused.
+MAX_UNDATED = 0.04
 # First build: the share of the changes since the first date that the list may contradict, by index.
-# Same pages for the S&P 500: 1.3 %, or 0.6 %. None out of 257 for the Nasdaq-100 (2026-12-22),
+# Same pages for the S&P 500: 1.3 %, or none. None out of 257 for the Nasdaq-100 (2026-12-22),
 # whose list dates nothing: this limit alone sees a page cut short, so it is lower. With the rows of
 # any one year after the first removed, 0.8 % at least.
 MAX_CONTRADICTIONS = {"SPX": 0.03, "NDX": 0.005}
@@ -210,8 +211,9 @@ class Outcome:
 
 @dataclass(frozen=True, order=True)
 class _Row:
-    """One entry or exit. ``source``: ``page``, ``review`` (a correction) or ``rename`` (one side
-    of a reviewed rename, applied as a whole from ``_Book.renames``)."""
+    """One entry or exit. ``source``: ``page``, ``review`` (a correction), ``rename`` (one side of a
+    reviewed rename, applied as a whole from ``_Book.renames``) or ``taken`` (the same, when another
+    company takes the ticker that very day: it only separates two entries of the ticker)."""
 
     effective: date
     kind: str
@@ -334,6 +336,11 @@ class _Book:
         review |= {key for key in page if _twin(key) in sides}
         page -= review
         self._sides = sides
+        self._taken = [
+            _Row(*key, "taken")
+            for key in sides
+            if key[1] == "remove" and _twin(key) in review and key[0] <= opened
+        ]
         # a symbol in and out on one day: a correction says which, else it stays what it was
         rows = [_Row(*key) for key in page if _twin(key) not in page | review]
         rows += [_Row(*key, "review") for key in review if _twin(key) not in review]
@@ -368,6 +375,8 @@ class _Book:
             lines[symbol].append((day, 0, kind, None))
         for row in rows:
             lines[row.symbol].append((row.effective, 1, row.kind, row))
+        for row in self._taken:  # before the entry of that day
+            lines[row.symbol].append((row.effective, -1, row.kind, row))
         runs = {}
         for symbol, line in lines.items():
             line.sort(key=itemgetter(0, 1))
@@ -428,14 +437,14 @@ class _Book:
         for symbol, runs in self._runs(rows).items():
             for kind, run in runs:
                 given = [row for *_, row in run if row is not None]
-                renamed = [row for row in given if row.source == "rename"]
+                renamed = [row for row in given if row.source in ("rename", "taken")]
                 reviewed = [row for row in given if row.source == "review"]
                 dates = reviewed or [
                     row
                     for row in given
                     if row.source == "page" and not self._dated_by(row.key, renamed)
                 ]
-                self.rows += renamed + dates[-1:]
+                self.rows += [row for row in renamed if row.source == "rename"] + dates[-1:]
                 self.doubles += dates[:-1]
                 # A reviewed date replaces the others, published or not; that of a rename those
                 # close to it only: the symbol may come and go for itself at another time.

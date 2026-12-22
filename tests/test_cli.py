@@ -8,6 +8,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from open_data_store.config import StoreConfig
+from open_data_store.contracts.standard.market import INDEX_SNAPSHOTS as SNAPSHOTS
 from open_data_store.contracts.standard.market import INSTRUMENT_IDENTIFIERS, MARKET_CONTRACTS
 from open_data_store.contracts.standard.sources import SOURCES
 from open_data_store.lake import connect
@@ -16,7 +17,13 @@ from open_data_store.market.returns import resolve_actions, resolve_prices, tota
 from open_data_store.market.store import load_market_inputs
 from open_data_store.publisher import approve_contract, publish_pending
 from open_data_store.reader import Store
-from open_data_store.sources import SourceInfo, infos_from_table, published_sources
+from open_data_store.sources import (
+    SourceInfo,
+    discover_sources,
+    infos_from_table,
+    published_sources,
+    sources_table,
+)
 from open_data_store.writer.batch import write_batch
 from wikipedia_pages import Wikipedia, changes_html, members_html
 
@@ -25,6 +32,7 @@ from market_data.adapters._quota import STATE_DIR_ENV
 from market_data.archive import RawArchive
 from market_data.cli import EXIT_DEGRADED, EXIT_ERROR, EXIT_OK, main, make_wikipedia
 from market_data.compositions.pages import INDEX_PAGES, Change
+from market_data.compositions.timeline import load_corrections
 from market_data.reports import RunSummary
 
 HISTORY = Path(__file__).parent / "fixtures" / "history_file"
@@ -1880,8 +1888,14 @@ def test_declare_refuses_two_declarations_of_one_code(tmp_path):
 
 @pytest.fixture
 def wiki(env, monkeypatch) -> Wikipedia:
-    """A fake Wikipedia behind the command: two small indices, one entry two weeks ago. The first
-    date is recent: the reviewed corrections before it are not about these indices."""
+    """A fake Wikipedia behind the command: two small indices, one entry two weeks ago. The
+    corrections of the package are about the real ones: only the operator's file counts."""
+    shipped = load_corrections()
+    monkeypatch.setattr(
+        cli,
+        "load_corrections",
+        lambda extra: tuple(c for c in load_corrections(extra) if c not in shipped),
+    )
     for code in INDEX_PAGES:
         monkeypatch.setitem(INDEX_PAGES, code, replace(INDEX_PAGES[code], low=1, high=20))
     fake, entry = Wikipedia(), ago(14)
@@ -2024,3 +2038,92 @@ def test_compositions_first_date_and_correction(env, run, wiki, monkeypatch, tmp
     held = published(env)
     assert min(day for _, day in held) == ago(45)
     assert held["SPX", ago(45)] == {"AAA", "LEFT"} and held["NDX", ago(45)] == {"AAA"}
+
+
+def test_compositions_name_what_completes_a_history(env, run, wiki, capsys):
+    assert run("compositions", "--write", "--since", str(ago(45))) == EXIT_OK
+    assert publish_pending(env["cfg"]).exit_code == 0
+    assert "cut_short" not in capsys.readouterr().out
+    assert run("compositions", "--write") == EXIT_OK
+    said = capsys.readouterr()
+    assert " history_cut_short=SPX,NDX(--rebuild) " in said.out
+    assert f"SPX: the history in the store begins on {ago(45)}, after {ago(60)}" in said.err
+    assert f"compositions --rebuild --write --since {ago(60)} completes it" in said.err
+    assert run("compositions", "--rebuild", "--write", "--since", str(ago(60))) == EXIT_OK
+    assert publish_pending(env["cfg"]).exit_code == 0
+    assert run("compositions", "--write") == EXIT_OK
+    said = capsys.readouterr()
+    assert "cut_short" not in said.out and "begins on" not in said.err
+    assert min(day for _, day in published(env)) == ago(60)
+
+
+def test_compositions_compared_with_a_file_source(env, run, wiki, monkeypatch, capsys):
+    """Wikipedia's rows since two months ago, a file source that goes back more than a year: the
+    default first date does not follow ``MOF_COMPOSITIONS_SINCE``, set after the export."""
+    assert run("compositions", "--compare") == EXIT_DEGRADED
+    assert "reasons=wikipedia_unavailable,nothing_compared" in capsys.readouterr().out
+    assert run("compositions", "--write") == EXIT_OK
+    filed(env, "SPX", {ago(400): "aaa", ago(20): "aaa", ago(7): "aaa bbb", ago(3): "aaa left"})
+    assert publish_pending(env["cfg"]).exit_code == 0
+    capsys.readouterr()
+    before, requests = tree(env["root"]), len(wiki.requests)
+    assert run("compositions", "--compare", "--index", "SPX") == EXIT_OK
+    out = capsys.readouterr().out
+    assert "compared=4 not_compared=0 identical=3 median=0 most=2 SPX=good" in out
+    assert f"SPX {ago(3).year}: " in out and "differing members: median " in out
+    assert "LEFT" not in out and "bbb" not in out
+    assert tree(env["root"]) == before and len(wiki.requests) == requests
+    # kept with --write: the counts on the record, the names in the private file; nothing landed
+    assert run("compositions", "--compare", "--write") == EXIT_OK
+    capsys.readouterr()
+    newest = max(env["reports"].glob("runs/*-compositions/summary.json"))
+    record = json.loads(newest.read_text())
+    assert (record["kind"], set(record["by_year"])) == ("compare", {"SPX", "NDX"})
+    names = json.loads((newest.parent / pipeline.COMPARISON_FILE).read_text())["indices"]["SPX"]
+    assert [(d["date"], d["only_file"], d["only_wikipedia"]) for d in names["differences"]] == [
+        (str(ago(3)), [["left"]], ["BBB"])
+    ]
+    assert not list((env["store"] / "landing").glob("*_v1/*"))
+    # the piece of the last real run is still the one the report reads
+    assert {p["kind"] for p in pipeline._pieces(env["reports"])} == {None, "compare"}
+    assert run("compositions", "--compare", "--since", str(ago(2))) == EXIT_DEGRADED
+    assert "reasons=nothing_compared" in capsys.readouterr().out
+    # refused
+    assert run("compositions", "--compare", "--rebuild") == EXIT_ERROR
+    assert "--rebuild has no use with it" in capsys.readouterr().err
+    monkeypatch.delenv("MOF_MARKET_REPORTS")
+    assert run("compositions", "--compare", "--write") == EXIT_ERROR
+    monkeypatch.delenv("OPEN_DATA_STORE_CATALOG")
+    assert run("compositions", "--compare") == EXIT_ERROR
+    assert "--compare needs the store" in capsys.readouterr().err
+
+
+def filed(env, code: str, compositions: dict[date, str]) -> None:
+    """Lands the compositions of a file source, its instruments named by their tokens, and those of
+    the daily source: AAA and BBB."""
+    at = datetime.now(UTC) - timedelta(minutes=5)
+    stamp = {"known_at": at, "known_at_kind": "collected", "known_at_basis": "load_time"}
+    stamp |= {"source_doc_id": None}
+    members = [
+        {"source_code": "my_broker", "index_code": code, "source_symbol": token, "is_member": True,
+         "weight": None, "snapshot_size": len(tokens.split()), "valid_date": day} | stamp
+        for day, tokens in compositions.items() for token in tokens.split()
+    ]  # fmt: skip
+    links = [
+        {"source_code": source, "instrument_id": who, "id_scheme": "source_symbol",
+         "id_value": f"{source}:{symbol}", "valid_date": date(2015, 1, 2), "valid_to": None,
+         "link_reason": None} | stamp
+        for source, symbol, who in (("my_broker", "aaa", "aaa"), ("my_broker", "bbb", "bbb"),
+                                    ("my_broker", "left", "left"), ("massive", "AAA", "aaa"),
+                                    ("massive", "BBB", "bbb"))
+    ]  # fmt: skip
+    broker = SourceInfo(code="my_broker", licence="synthetic broker terms", origin="file")
+    infos = [broker, discover_sources()["massive"]]
+    for contract, table in (
+        (SOURCES, sources_table(infos, known_at=at)),
+        (SNAPSHOTS, pa.Table.from_pylist(members, schema=SNAPSHOTS.schema)),
+        (INSTRUMENT_IDENTIFIERS, pa.Table.from_pylist(links, schema=INSTRUMENT_IDENTIFIERS.schema)),
+    ):
+        write_batch(
+            contract, table, landing_root=env["cfg"].landing, run_id="filed", producer="test"
+        )

@@ -279,7 +279,7 @@ def every_day(snapshots: pa.Table, since: date, clock: datetime) -> list[int]:
 
 @pytest.mark.parametrize("fill_days", [step.FILL_DAYS, 10_000])
 def test_the_history_is_never_empty(tmp_path, monkeypatch, fill_days):
-    """Since 2015, 28 gaps between two changes of the S&P 500 are longer than the 45 days a
+    """Since 2015, 21 gaps between two changes of the S&P 500 are longer than the 45 days a
     composition is valid. With the dates in between, the readers find the index on every day; and
     as it was known on that day."""
     monkeypatch.setattr(step, "FILL_DAYS", fill_days)
@@ -859,29 +859,23 @@ def test_killed_between_two_batches(nights, monkeypatch, after):
             nights.compute(at(7), max_batch_rows=5)
     nights.store.publish(nights.landing, nights.clock())
     assert nights.said() == dict([(6, "A B C D"), (7, "A B C D E")][-after:])
-    assert nights.run(10).status == {"SPX": "good"}
-    nights.run(11, rebuild=True)
+    # nothing else would ever say it: each later run names what completes it, and stays "ok"
+    for day in (10, 11):
+        report = nights.run(day)
+        assert report.status == {"SPX": "good"}
+        assert report.short == {"SPX": aug(8 - after)}
+        assert nights.result.outcome == "ok"
+        assert "history_cut_short=SPX(--rebuild)" in nights.result.line()
+    assert nights.compute(at(11), write=False).short == report.short  # a dry run too
+    report = nights.run(11, rebuild=True)
+    assert (report.short, "cut_short" in nights.result.line()) == ({}, False)
+    assert nights.run(12).short == {}
     assert nights.said() == {3: "A B", 5: "A B C", 6: "A B C D", 7: "A B C D E"}
     for day in (3, 5, 6, 7):
         assert nights.known(aug(day)) == {(OPENING, opening(day))}, day
 
 
 # --- links ----------------------------------------------------------------------------------------
-
-
-def test_the_members_of_2016_that_left_before_2024(tmp_path):
-    """The README's figure for the survivors: symbols of June 2016 that were no longer in the
-    index at the start of 2024, hence without a price in a store that begins there."""
-    nights = Nights(tmp_path, rules=(SPX,), since=date(2015, 1, 1))
-    nights.options["corrections"] = load_corrections()
-    nights.wiki.pages[SPX.members_title] = real_page("spx_members.html")
-    nights.wiki.pages[SPX.changes_title] = real_page("spx_changes.html")
-    nights.run(REPLAY)
-    then, later = (
-        nights.held()[max(day for day in nights.held() if day <= limit)]
-        for limit in (date(2016, 6, 30), date(2024, 1, 2))
-    )
-    assert (len(then), len(then - later)) == (508, 126)
 
 
 def test_links_follow_every_index_and_keep_names_private(tmp_path):
@@ -903,6 +897,52 @@ def test_links_follow_every_index_and_keep_names_private(tmp_path):
     nights.daily("QUIET quiet 2026-08-07")
     assert nights.run(10).unresolved_today == ()
     assert nights.landed == {"instrument_identifiers": 1}
+
+
+def test_a_history_that_begins_after_the_first_date(tmp_path):
+    """A first date moved back since: the store cannot have what comes before. Moved forward, or a
+    first build that begins on it, session or not: nothing to say."""
+    nights = Nights(tmp_path, rules=(SMALL, SMALL_NDX), since=aug(8))  # a Saturday
+    nights.page("A B")
+    nights.page("A M", rule=SMALL_NDX)
+    assert nights.run(10, rules=(SMALL,)).short == {}
+    nights.run(11, rules=(SMALL_NDX,), since=aug(3))
+    assert nights.run(12).short == {}
+    assert nights.run(12, since=aug(10)).short == {}
+    assert nights.run(13, since=aug(3)).short == {"SPX": aug(8)}
+    # said too when a page is refused, or when the two disagree
+    nights.wiki.down()
+    assert nights.run(14, since=aug(3)).short == {"SPX": aug(8)}
+    nights.wiki.down(None)
+    nights.page("A B X Y")
+    report = nights.run(17, since=aug(3))
+    assert (report.status["SPX"], report.short) == ("conflict", {"SPX": aug(8)})
+
+
+def test_the_members_without_an_instrument_by_year(tmp_path):
+    """A store priced since 2026: LEFT was replaced by B before, M has no price at all. A member
+    counts once a year and index, however short its stay."""
+    nights = Nights(tmp_path, Real(tmp_path), (SMALL, SMALL_NDX), since=date(2024, 11, 4))
+    nights.daily("A a 2026-01-02", "B b 2026-01-02")
+    turn = date(2025, 3, 3)
+    nights.page("A B", Change(turn, "add", "B", "B Inc."), Change(turn, "remove", "LEFT", "Left"))
+    nights.page("A M", rule=SMALL_NDX)
+    report = nights.compute(at(6))
+    assert report.members_by_year == {
+        "SPX": {2024: (2, 1), 2025: (3, 1), 2026: (2, 0)},
+        "NDX": {2024: (2, 1), 2025: (2, 1), 2026: (2, 1)},
+    }
+    said = {"2024": {"members": 2, "unresolved": 1}, "2025": {"members": 3, "unresolved": 1},
+            "2026": {"members": 2, "unresolved": 0}}  # fmt: skip
+    assert nights.detail()["members_by_year"]["SPX"] == said
+    # the record of the run has the numbers, never a name; the line has the total only
+    record = pipeline.save_piece(nights.root / "reports", nights.result).read_text()
+    assert json.loads(record)["by_year"]["SPX"] == said
+    assert "LEFT" not in record and "unresolved_members=2" in nights.result.line()
+    assert "2025" not in nights.result.line()
+    # one index only: the store's other one is counted too, its links are the same rows
+    nights.landed = nights.store.publish(nights.landing, nights.clock())
+    assert nights.run(7, rules=(SMALL,)).members_by_year == report.members_by_year
 
 
 def test_links_wait_when_the_rows_of_an_index_are_lost(nights):
