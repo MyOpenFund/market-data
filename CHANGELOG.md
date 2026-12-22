@@ -28,6 +28,10 @@
   a corrected past composition is dated at its load and the removed member leaves it (was: dated
   back to the snapshot, the removed member kept, unless `--previous-snapshots` was given). An
   identical reload lands no snapshot row.
+- **Fix: `daily` no longer asks Tiingo for a ticker the member has lost.** When Massive's newest
+  active list gives the member's composite FIGI to other tickers only, or the ticker to another
+  composite FIGI, the request is dropped (counted in `skipped_conflict`) and the gap stays (was:
+  the prices of the company that took the ticker were stored as the member's, outcome `ok`).
 
 ## Earlier unreleased changes
 

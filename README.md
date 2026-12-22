@@ -279,9 +279,13 @@ lock.
 read window; for each checked index, only the sessions from its first snapshot on (a newly added
 index is younger, not empty). Of those retried sessions, only the ones holding a
 `session_not_published` cell (no daily-source price at all for that session) are asked again from
-Massive; every other gap goes to Tiingo, within its budget. When a run's map changes the published
-Massive mapping (a symbol mapped late), the Massive build covers the whole checked window, so the
-symbol's archived sessions are built too; rows already published are skipped by the publisher.
+Massive; every other gap goes to Tiingo, within its budget, unless Massive's newest active list
+shows that the ticker is no longer the instrument's (its composite FIGI is listed under other
+tickers only, or the ticker is listed with another composite FIGI). That request is dropped
+(`skipped_conflict` in the report), the gap stays and the night degrades. When a run's map changes
+the published Massive mapping (a symbol mapped late), the Massive build covers the whole checked
+window, so the symbol's archived sessions are built too; rows already published are skipped by the
+publisher.
 
 **OpenFIGI.** The map asks at most `MOF_DAILY_OPENFIGI_MAX_JOBS` jobs a run. Every current
 member's ticker (mapped or not) takes a member share of at least one and at most half the cap

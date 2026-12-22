@@ -9,7 +9,7 @@ from market_data.adapters.base import FetchResult
 from market_data.adapters.massive import SYMBOLS_LIST_KEY, MassiveAdapter
 from market_data.archive import MemoryArchive, RawArchive
 from market_data.daily.evidence import (
-    massive_active_figis,
+    massive_active_tickers,
     massive_delistings,
     tiingo_absent,
 )
@@ -100,7 +100,7 @@ def test_delistings_on_disk_archive(tmp_path):
     assert massive_delistings(archive, _adapter()) == {"AAA": date(2026, 11, 20)}
 
 
-def test_active_figis_from_newest_active_list_only():
+def test_active_tickers_from_newest_active_list_only():
     archive = MemoryArchive()
     archive.put(
         _symbols([{"ticker": "OLD", "composite_figi": "BBG000000OL1"}], active="true", at=1)
@@ -123,20 +123,21 @@ def test_active_figis_from_newest_active_list_only():
         _symbols([{"ticker": "GONE", "composite_figi": "BBG000000GN1"}], active="false", at=5)
     )
     archive.put(_symbols([], active="true", at=6, status="error"))
-    assert massive_active_figis(archive, _adapter()) == {"BBG000000NW1"}
+    listed = {"NEW": {"BBG000000NW1"}, "NOFIGI": set()}
+    assert massive_active_tickers(archive, _adapter()) == listed
     # a newer empty answer is no list: the newest non-empty one still counts
     archive.put(_symbols([], active="true", at=7, status="empty"))
-    assert massive_active_figis(archive, _adapter()) == {"BBG000000NW1"}
+    assert massive_active_tickers(archive, _adapter()) == listed
 
 
-def test_active_figis_none_without_non_empty_list():
-    assert massive_active_figis(MemoryArchive(), _adapter()) is None
+def test_active_tickers_none_without_non_empty_list():
+    assert massive_active_tickers(MemoryArchive(), _adapter()) is None
     archive = MemoryArchive()
     archive.put(_symbols([], active="true", at=1, status="empty"))
     archive.put(
         _symbols([{"ticker": "GONE", "composite_figi": "BBG000000GN1"}], active="false", at=2)
     )
-    assert massive_active_figis(archive, _adapter()) is None
+    assert massive_active_tickers(archive, _adapter()) is None
 
 
 def test_tiingo_absent_latest_not_found_or_empty():

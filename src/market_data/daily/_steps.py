@@ -40,7 +40,7 @@ from market_data.daily.config import DailyConfig
 from market_data.daily.evidence import (
     ACTIVE_LIST,
     INACTIVE_LIST,
-    massive_active_figis,
+    massive_active_tickers,
     massive_delistings,
     tiingo_absent,
 )
@@ -491,6 +491,16 @@ def label_rows(identifiers: pa.Table, scheme: str, column: str) -> pa.Table:
     )
 
 
+def composite_figis(identifiers: pa.Table) -> dict[str, set[str]]:
+    """Instrument -> its composite FIGIs, ended labels included (a delisting ends them, the FIGI
+    stays the instrument's); a label closed on its own first day was a correction: left out."""
+    out: dict[str, set[str]] = {}
+    for r in label_rows(identifiers, "composite_figi", "figi").to_pylist():
+        if r["valid_to"] is None or r["valid_to"] > r["valid_date"]:
+            out.setdefault(r["instrument_id"], set()).add(r["figi"])
+    return out
+
+
 def member_tickers(view: StoreView, member_table: pa.Table, today: date) -> set[str]:
     """The plain tickers valid ``today`` of the instruments that are members ``today``."""
     current = {
@@ -530,14 +540,19 @@ class Context:
 class Evidence:
     """The archived provider proofs (read once, refreshed only after a fetch that adds some)."""
 
-    active_figis: set[str] | None
+    active: dict[str, set[str]] | None  # the active list: ticker -> composite FIGIs
     delistings: dict[str, date]
     absent: dict[str, date]
+
+    @property
+    def active_figis(self) -> set[str] | None:
+        """Every composite FIGI of the active list (None: no such list)."""
+        return None if self.active is None else set().union(*self.active.values())
 
 
 def read_evidence(ctx: Context) -> Evidence:
     return Evidence(
-        massive_active_figis(ctx.archive, ctx.daily),
+        massive_active_tickers(ctx.archive, ctx.daily),
         massive_delistings(ctx.archive, ctx.daily),
         tiingo_absent(ctx.archive, ctx.fallback_code),
     )
@@ -547,7 +562,7 @@ def refresh_absent(ctx: Context, evidence: Evidence) -> Evidence:
     """``evidence`` with the fallback source's absence proofs read again (after its fetches);
     the daily source's lists are unchanged by them and are not parsed again."""
     return Evidence(
-        evidence.active_figis, evidence.delistings, tiingo_absent(ctx.archive, ctx.fallback_code)
+        evidence.active, evidence.delistings, tiingo_absent(ctx.archive, ctx.fallback_code)
     )
 
 

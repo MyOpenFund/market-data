@@ -195,7 +195,7 @@ def classify_cells(
       FIGIs (several rows per instrument allowed; an instrument without one keeps the two-proof
       rule).
     - ``active_figis``: the composite FIGIs of the daily source's newest non-empty active list
-      (``evidence.massive_active_figis``); an instrument with one of them is never
+      (``_steps.Evidence.active_figis``); an instrument with one of them is never
       ``explained_provider``. None (no usable active list archived): no instrument with a
       composite FIGI in ``member_figis`` is ever ``explained_provider`` (aliveness unproved).
     - ``delistings``: ticker -> delisting date (``evidence.massive_delistings``).

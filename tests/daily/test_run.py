@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pyarrow.compute as pc
 import pytest
+from conftest import FIGI
 
 from market_data.daily import run as run_module
 from market_data.daily.publish import PublishError
@@ -919,7 +920,7 @@ def test_fallback_refresh_reads_only_the_absence_proofs(daily_world, monkeypatch
     w.massive.absent = {"DDD": w.cal.due[-1]}
     w.tiingo.unknown = {"DDD"}
     calls = Counter()
-    for name in ("massive_delistings", "massive_active_figis", "tiingo_absent"):
+    for name in ("massive_delistings", "massive_active_tickers", "tiingo_absent"):
         real = getattr(_steps, name)
 
         def spy(*a, _real=real, _name=name, **kw):
@@ -929,7 +930,7 @@ def test_fallback_refresh_reads_only_the_absence_proofs(daily_world, monkeypatch
         monkeypatch.setattr(_steps, name, spy)
     assert w.run().exit_code == 3
     assert w.tiingo.requests == ["DDD"]
-    assert calls == {"massive_delistings": 1, "massive_active_figis": 1, "tiingo_absent": 2}
+    assert calls == {"massive_delistings": 1, "massive_active_tickers": 1, "tiingo_absent": 2}
 
 
 # --- provider failures (D8): degraded, never error; keys refused stay errors ------------------
@@ -1078,3 +1079,93 @@ def test_openfigi_every_current_member_is_in_the_member_share(daily_world, fake_
     assert "openfigi_jobs=2 " in line
     offered = int(line.split("openfigi_offered=")[1].split()[0])
     assert offered >= 6 and report["calls"]["openfigi_jobs"] == 2
+
+
+# --- a ticker that changed hands ------------------------------------------------------------------
+
+STRANGER = "BBG000SYNDZ1"  # another security's composite FIGI
+
+
+def _listed(**changes: list[dict]) -> list[dict]:
+    """The active list's rows with each ticker of ``changes`` replaced by the rows given."""
+    rows = [{"ticker": t, "composite_figi": f} for t, f in FIGI.items() if t not in changes]
+    return rows + [r for given in changes.values() for r in given]
+
+
+@pytest.mark.parametrize(
+    "holder",
+    [
+        [{"ticker": "AAA", "name": "Other Corp", "type": "CS", "composite_figi": STRANGER}],
+        # as Massive lists a preferred share that took a renamed member's ticker (SATS, 2026)
+        [{"ticker": "AAA", "name": "Other Inc. 15% Series A Preferred Stock", "type": "PFD"}],
+        [],
+    ],
+    ids=["other_figi", "without_figi", "not_listed"],
+)
+def test_fallback_never_asks_a_renamed_member_s_old_ticker(daily_world, holder):
+    """The member AAA is listed as AAN: whoever answers to AAA at the fallback source is not the
+    member, whose session stays a gap."""
+    w = daily_world
+    last = w.cal.due[-1]
+    w.catch_up(w.cal.due[-2])
+    w.massive.absent = {"AAA": last}
+    w.massive.extra = ["AAN"]
+    w.massive.active = _listed(AAA=[{"ticker": "AAN", "composite_figi": FIGI["AAA"]}, *holder])
+    result = w.run(deps=_aged_symbols(w), publication_delay=w.cal.delay_until(last))
+    assert w.tiingo.requests == []
+    report = _report(w)
+    assert (result.outcome, report["reasons"]) == ("degraded", ["unmapped"])
+    assert [(g["ticker"], g["session"]) for g in report["gaps"]] == [("AAA", last.isoformat())]
+    assert report["fallback"]["requested"] == 0 and report["fallback"]["skipped_conflict"] == 1
+    prices = w.read("prices")
+    assert not prices.filter(pc.equal(prices["source_code"], "tiingo")).num_rows
+
+
+def test_fallback_never_asks_a_delisted_member_s_reused_ticker(daily_world):
+    """The member is in no active list any more and its ticker is another company's."""
+    w = daily_world
+    last = w.cal.due[-1]
+    w.catch_up(w.cal.due[-2])
+    w.massive.active = _listed(DDD=[{"ticker": "DDD", "composite_figi": STRANGER}])
+    w.massive.inactive = [
+        {
+            "ticker": "DDD",
+            "composite_figi": FIGI["DDD"],
+            "delisted_utc": f"{w.cal.due[-2].isoformat()}T00:00:00Z",
+        }
+    ]
+    result = w.run(deps=_aged_symbols(w), publication_delay=w.cal.delay_until(last))
+    assert w.tiingo.requests == []
+    assert result.outcome == "degraded"
+    assert [(g["ticker"], g["session"]) for g in _report(w)["gaps"]] == [("DDD", last.isoformat())]
+
+
+def test_fallback_asks_a_member_s_ticker_listed_without_a_figi(daily_world):
+    """A list row without a composite FIGI proves nothing: the gap is filled as before."""
+    w = daily_world
+    last = w.cal.due[-1]
+    w.catch_up(w.cal.due[-2])
+    w.massive.absent = {"DDD": last}
+    w.massive.no_figi = {"DDD"}
+    result = w.run(deps=_aged_symbols(w), publication_delay=w.cal.delay_until(last))
+    assert w.tiingo.requests == ["DDD"]
+    assert (result.outcome, _report(w)["gaps"]) == ("ok", [])
+
+
+@pytest.mark.parametrize(
+    ("active", "lost"),
+    [
+        ({"XX.B": {"F1"}}, False),  # its own, in the list's spelling
+        ({"XX.B": {"F1"}, "XXN": {"F1"}}, False),  # listed under both
+        ({"XX.B": set()}, False),  # no composite FIGI in the list: nothing proved
+        ({"YYY": {"F9"}}, False),  # in no active list: a delisted member is still asked
+        (None, False),  # no active list
+        ({"XXN": {"F1"}}, True),
+        ({"XXN": {"F1"}, "XX.B": set()}, True),
+        ({"XXN": {"F1"}, "XX.B": {"F9"}}, True),
+        ({"XX.B": {"F9"}}, True),
+    ],
+)
+def test_ticker_lost(active, lost):
+    assert run_module._ticker_lost("XX-B", {"F1"}, active) is lost
+    assert run_module._ticker_lost("XX-B", set(), active) is False  # no FIGI to compare

@@ -160,9 +160,11 @@ class FakeMassive:
     """Massive answers for every ticker of ``FIGI``; ``empty_days`` answer empty, ``absent``
     leaves a ticker out of the grouped answers from a date on; ``extra`` tickers are priced but
     in no tickers list, ``no_figi`` tickers are listed without a composite FIGI (both reach
-    OpenFIGI). ``scale``: ticker -> (first session, factor) multiplies its grouped closes from
-    that session on (a jump). ``fail``: path fragment -> HTTP status answered for any request
-    whose path holds it (e.g. ``{"/reference/tickers": 400}``). ``requests``: every path asked."""
+    OpenFIGI). ``active``: when set, the active list's rows (default: ``FIGI``'s tickers);
+    ``inactive``: more rows of the inactive list. ``scale``: ticker -> (first session, factor)
+    multiplies its grouped closes from that session on (a jump). ``fail``: path fragment -> HTTP
+    status answered for any request whose path holds it (e.g. ``{"/reference/tickers": 400}``).
+    ``requests``: every path asked."""
 
     def __init__(self) -> None:
         self.requests: list[str] = []
@@ -170,6 +172,8 @@ class FakeMassive:
         self.absent: dict[str, date] = {}
         self.extra: list[str] = []
         self.no_figi: set[str] = set()
+        self.active: list[dict] | None = None
+        self.inactive: list[dict] = []
         self.scale: dict[str, tuple[date, float]] = {}
         self.fail: dict[str, int] = {}
         self.today_refused: set[date] = set()  # grouped sessions answered 403 "today's data"
@@ -205,15 +209,16 @@ class FakeMassive:
             return httpx.Response(200, json=body)
         if path.endswith("/reference/tickers"):
             if request.url.params["active"] == "true":
-                rows = [
+                rows = self.active if self.active is not None else [
                     {"ticker": t, "market": "stocks", "active": True}
                     | ({} if t in self.no_figi else {"composite_figi": f})
                     for t, f in FIGI.items()
-                ]
+                ]  # fmt: skip
             else:
                 rows = [
                     {"ticker": "OLDX", "market": "stocks", "active": False,
-                     "composite_figi": "BBG000SYND99", "delisted_utc": "2015-03-02T00:00:00Z"}
+                     "composite_figi": "BBG000SYND99", "delisted_utc": "2015-03-02T00:00:00Z"},
+                    *self.inactive,
                 ]  # fmt: skip
             return httpx.Response(200, json={"status": "OK", "results": rows})
         if path.endswith(("/dividends", "/splits")):
