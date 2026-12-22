@@ -262,6 +262,7 @@ class _Run:
     lag_sessions: int
     refresh_days: int
     rebuild: bool
+    past: bool
 
     def same_company(self, old: str, new: str) -> bool:
         """The daily source gives both tickers to one instrument: the newest holder of each. Its
@@ -295,7 +296,7 @@ class _Index:
         self.members = _Reads(shared.archive, rule.members_title, parse_members, rule)
         self.changes = _Reads(shared.archive, rule.changes_title, parse_changes, rule)
         self.published = published_compositions(shared.snapshots, rule.index_code)
-        self.build = shared.rebuild or not self.published
+        self.build = shared.rebuild or shared.past or not self.published
         self.opened = last_opened(self.mic, shared.clock)
 
     def pair(self, limit: datetime) -> _Pair | None:
@@ -390,6 +391,8 @@ class _Index:
             return self.done
         shared, outcome, code = self.shared, self.outcome, self.rule.index_code
         self.fill(cuts)
+        if shared.past:
+            return IndexRun(status=outcome.status, outcome=outcome, **self.common)
         new, held = self.new, self.held
         moves = {day: _moves(held[last], held[day], day) for last, day in pairwise(held)}
         options: dict[str, Any] = {
@@ -428,6 +431,8 @@ class _Index:
         """The dates to hold, that of a quiet week included, and every composition of the index
         once they are."""
         new, held = dict(outcome.compositions), dict(self.published)
+        if self.shared.past:  # before what is published, which stays what it is
+            new = {day: new[day] for day in new if not held or day < min(held)}
         if self.shared.rebuild:  # a history built again holds on the published dates it skips
             for day in held:
                 if before := [d for d in new if d <= day]:
@@ -518,6 +523,7 @@ class Worked:
     link_again: Callable[[pa.Table, datetime], Links] | None
     # index -> year -> its members, and how many of them have no instrument (``members_by_year``)
     by_year: dict[str, dict[int, tuple[int, int]]]
+    held: dict[str, _Held]  # every composition of each index, those of the run included
 
 
 def members_by_year(
@@ -582,10 +588,13 @@ def work_out(
     refresh_days: int,
     rebuild: bool,
     trace: bool,
+    past: bool = False,
 ) -> Worked:
     """The run (module docstring). ``client``: None asks nothing. ``now`` is read once the pages
     are there: that time is the clock of the run. ``trace``: the run may land rows, it leaves its
-    time in the archive (``Traces``)."""
+    time in the archive (``Traces``). ``past``: to look only, nothing to land: the compositions from
+    ``since`` to the first published date, walking back from today's list, then the published ones
+    as they are (``held``), and the links of them all."""
     traces = Traces(archive)
     # Before this run asks anything: its own answers are not a run in between. On any index: a run
     # for the other one read a store without this one's changes too. An answer counts as well as a
@@ -610,6 +619,7 @@ def work_out(
         lag_sessions=lag_sessions,
         refresh_days=refresh_days,
         rebuild=rebuild,
+        past=past,
     )
     indices = {rule.index_code: _Index(shared, rule) for rule in rules}
     for index in indices.values():
@@ -649,4 +659,4 @@ def work_out(
     empty = INDEX_SNAPSHOTS.schema.empty_table(), INDEX_CHANGES.schema.empty_table()
     both = [pa.concat_tables(each) for each in zip(empty, *tables, strict=True)]
     requests, by_year = 0 if asked is None else len(asked), members_by_year(held, links, opened)
-    return Worked(clock, requests, done, *both, links, link_again, by_year)
+    return Worked(clock, requests, done, *both, links, link_again, by_year, held)

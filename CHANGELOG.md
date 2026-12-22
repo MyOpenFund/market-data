@@ -58,6 +58,9 @@
 - **`compositions` counts the members without an instrument by index and year**, on the run's record
   (`by_year` in `summary.json`, `members_by_year` in `compositions.json`): how far back a backtest on
   the resolved members sees more than the survivors.
+- **`compositions --compare`**: every composition of your file sources since 2015 against Wikipedia's
+  of the same date, by instrument, whatever the first date of Wikipedia's in the store. Asks nothing,
+  lands nothing; counts by index and year, names in the private run directory only.
 
 ## Earlier unreleased changes
 

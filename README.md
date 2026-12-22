@@ -484,6 +484,23 @@ date by date: your composition holds on its own date and until Wikipedia's next 
 replaced; an export loaded later wins on its dates. The report notes how many instruments differ
 between the newest file composition and Wikipedia's (`composition_differs_SPX_3`; no note: none).
 
+**Against an export of your own.** `market-data compositions --compare` takes every composition of your
+file sources since 2015 (`--since` for another date), however late Wikipedia's begin in your store,
+and prints for each index and year how many members differ from Wikipedia's of the same date:
+
+```
+  SPX 2016: 12 compared, differing members: median 0, most 2; 150 at most paired by ticker
+```
+
+It asks Wikipedia nothing and lands nothing: before the first composition the store holds, it walks
+back from the archived pages (run `compositions --write` or a night first). Members are compared by
+instrument, and one replaced by another counts twice, once on each side. A company that left before
+the first prices of your daily source has no instrument on Wikipedia's side: it is paired with the
+member of your file that had its last ticker, and the line says how many were (the most in one
+composition). `--write` keeps the counts in the run's `summary.json` and the names in its private
+`comparison.json`. A difference is for you to read, not a failure; the exit code is 3 when nothing
+could be compared, or when the two pages of an index disagree.
+
 **What it does not say**
 
 - *Dates of knowledge.* The rebuilt history assumes that each change was public before the opening
