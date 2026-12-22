@@ -14,7 +14,6 @@ from test_compositions_links import Nights, missing
 from test_compositions_timeline import NDX, SINCE_2015, SPX, night, real
 
 from market_data.compositions.links import cut_days
-from market_data.compositions.pages import Change
 from market_data.compositions.step import members_by_year
 from market_data.compositions.timeline import Outcome, first_build, load_corrections
 
@@ -43,7 +42,10 @@ def in_force(built: Outcome, day: str | date) -> frozenset[str]:
 def test_the_shipped_file():
     order = [(c.index_code, c.effective) for c in SHIPPED]
     assert order == sorted(order)
-    assert all(c.reference.startswith("https://") and " " not in c.reference for c in SHIPPED)
+    pages = [c.reference.partition(" ") for c in SHIPPED]
+    assert all(page.startswith("https://") for page, _, _ in pages)
+    # one page gives the ticker and not the index date: its row says so
+    assert [c.symbol for c, (_, _, note) in zip(SHIPPED, pages, strict=True) if note] == ["BHGE"]
     assert not [c for c in SHIPPED if "wikipedia" in c.reference]
     assert {c.index_code for c in SHIPPED} == {"SPX", "NDX"}
     assert min(c.effective for c in SHIPPED) >= date(2015, 1, 1)
@@ -181,6 +183,18 @@ def test_every_first_date_gives_the_same_history(pages, built):
             assert later == {d: m for d, m in built.compositions.items() if d > since}
 
 
+def test_a_history_built_before_the_corrections(pages):
+    """The S&P 500 is in conflict every night, until it is built again; the Nasdaq-100 goes on, its
+    old members under the later ticker."""
+    before = tuple(c for c in SHIPPED if c.symbol == "SATS")
+    nasdaq = real(NDX, "members", NDX.members_title), real(NDX, "changes", NDX.changes_title)
+    for rule, listed, status in ((SPX, pages, "conflict"), (NDX, nasdaq, "good")):
+        old = first_build(rule, *listed, before, **SINCE_2015).compositions
+        for day in (22, 23):
+            again = night(rule, old, listed[1], listed[0], date(2026, 12, day), SHIPPED)
+            assert (again.status, again.compositions) == (status, {}), rule.index_code
+
+
 def test_how_far_back_a_first_build_goes(pages):
     """The page lacks too many of the entries that the list dates before 2011."""
     for year, status in ((2009, "refused"), (2010, "refused"), (2011, "list_late")):
@@ -278,11 +292,11 @@ def test_the_links_of_a_store_that_starts_in_2024(pages, built):
 
 
 def test_the_nasdaq_members_that_changed_ticker():
-    """Its page of changes is not in the tests yet: one old row stands for it."""
-    listed = real(NDX, "members", NDX.members_title)
-    old = (Change(date(2007, 1, 3), "remove", "GONE"),)
-    built = first_build(NDX, listed, old, SHIPPED, **SINCE_2015)
+    listed = real(NDX, "members", NDX.members_title), real(NDX, "changes", NDX.changes_title)
+    built = first_build(NDX, *listed, SHIPPED, **SINCE_2015)
     assert (built.status, built.set_aside) == ("good", ())
+    again = night(NDX, built.compositions, listed[1], listed[0], date(2026, 12, 22), SHIPPED)
+    assert (again.status, again.compositions, again.set_aside) == ("good", {}, ())
     assert {"FB", "PCLN"} <= in_force(built, "2018-02-26")
     assert {"FB", "BKNG"} <= in_force(built, "2018-02-27")
     assert {"META", "BKNG"} <= in_force(built, "2022-06-09")

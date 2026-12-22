@@ -565,8 +565,9 @@ of the changes since 2015, on the S&P 500 as on the Nasdaq-100. Three members, `
 `TROW`, are dated by the list years after their entry: they are held from the start, as they were.
 As a check, the S&P 500 of the end of September 2015, 2019 and 2022 was compared with the holdings
 that an index fund filed with the SEC: the same companies, two of 2022 apart that entered on the
-next session. A new version of the package may bring corrections for a past you have built already:
-`compositions --rebuild --write` applies them.
+next session. Corrections that arrive with a new version, for a past the store holds already, do not
+apply by themselves: an S&P 500 history built before these ones is in `conflict` at every run (exit
+3, nothing landed) until `market-data compositions --rebuild --write`.
 
 **Your own compositions come first.** File sources precede `wikipedia` in the derived precedence,
 date by date: your composition holds on its own date and until Wikipedia's next one. Set
@@ -584,12 +585,15 @@ and prints for each index and year how many members differ from Wikipedia's of t
 
 It asks Wikipedia nothing and lands nothing: before the first composition the store holds, it walks
 back from the archived pages (run `compositions --write` or a night first). Members are compared by
-instrument, and one replaced by another counts twice, once on each side. A company that left before
+instrument, and one replaced by another counts twice, once on each side; a member of your file
+without instrument counts once, and the line says how many there were. A company that left before
 the first prices of your daily source has no instrument on Wikipedia's side: it is paired with the
 member of your file that had its last ticker, and the line says how many were (the most in one
 composition). `--write` keeps the counts in the run's `summary.json` and the names in its private
-`comparison.json`. A difference is for you to read, not a failure; the exit code is 3 when nothing
-could be compared, or when the two pages of an index disagree.
+`comparison.json`. Two are false on each date before a merger: ACE bought Chubb and took its name
+and ticker (`CB`, January 2016), Tyco those of Johnson Controls (`JCI`, September 2016), and your
+file knows both companies by that ticker. A difference is for you to read, not a failure; the exit
+code is 3 when nothing could be compared, or when the two pages of an index disagree.
 
 **What it does not say**
 
@@ -612,8 +616,10 @@ could be compared, or when the two pages of an index disagree.
 - *Weights*: none (`weight` is null). Other indices: none.
 - A row missing from the page of changes. The S&P 500 list dates its members' entries, which shows
   most of them; the Nasdaq-100 list has no dates. A ticker that was renamed stays under its new
-  name in the past until a correction says when: those of the Nasdaq-100 members that left it before
-  today are not reviewed yet.
+  name in the past until a correction says when. Six past members of the Nasdaq-100 have a later one
+  on its page, not corrected yet: `FI` (`FISV` then), `NLOK` (`SYMC`), `QRTEA` (`QVCA`), `TCOM`
+  (`CTRP`), `WTW` (`WLTW`), and `AVGO` for the old Broadcom (`BRCM`), so that Avago is missing from
+  11 November 2015 to 31 January 2016.
 - A date a session or two off. The entries that the S&P 500 list dates were checked against the page,
   and the differences settled by the index provider's notices; an exit, or the entry of a member that
   has left since, was checked for part of 2015 and 2016 only.

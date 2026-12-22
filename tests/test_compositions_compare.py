@@ -14,11 +14,11 @@ from open_data_store.sources import SourceInfo
 from test_compositions_history import SHIPPED, company, in_force
 from test_compositions_links import mapped, rename
 from test_compositions_step import REPLAY, Nights, at, real_page
-from test_compositions_timeline import SINCE_2015, SMALL, SMALL_NDX, SPX, real
+from test_compositions_timeline import NDX, SINCE_2015, SMALL, SMALL_NDX, SPX, real
 
 from market_data import pipeline
 from market_data.compositions.pages import Change
-from market_data.compositions.timeline import first_build
+from market_data.compositions.timeline import Correction, first_build
 
 FILE = "my_broker"
 DECLARED = SourceInfo(code=FILE, licence="synthetic broker terms", origin="file")
@@ -110,7 +110,8 @@ class Compare(Nights):
 
 
 def counts(compared: int, median: int = 0, most: int = 0, **others: int) -> dict[str, int]:
-    given = {"only_file": 0, "only_wikipedia": 0, "by_ticker": 0, "not_compared": 0} | others
+    names = "only_file", "only_wikipedia", "unnamed", "by_ticker", "not_compared"
+    given = dict.fromkeys(names, 0) | others
     return {"compared": compared, "median": median, "most": most} | given
 
 
@@ -159,7 +160,13 @@ def test_one_difference_is_found_on_its_date_only(small):
     }
     names = small.names()
     assert names["differences"] == [
-        {"date": "2025-06-30", "source": FILE, "only_file": [["c", "C"]], "only_wikipedia": ["B"]}
+        {
+            "date": "2025-06-30",
+            "source": FILE,
+            "only_file": [["c", "C"]],
+            "file_without_instrument": [],
+            "only_wikipedia": ["B"],
+        }
     ]
     assert names["paired_by_ticker"] == [["LEFT", "left", "2025-01-31", "2025-01-31"]]
     # nothing asked, and no name outside the private file
@@ -212,16 +219,65 @@ def test_the_ticker_a_member_took_later(small):
     renamed = (rename("2025-06-02", "OLD", "LATE"),)
     result = small.compare(corrections=renamed)
     assert result.by_year["SPX"]["2025"] == counts(
-        3, most=2, only_file=1, only_wikipedia=1, by_ticker=1
+        3, most=1, only_wikipedia=1, unnamed=1, by_ticker=1
     )
     names = small.names()
-    assert names["differences"] == [
-        {"date": "2025-08-29", "source": FILE, "only_file": [["t-x"]], "only_wikipedia": ["LATE"]}
-    ]
+    assert [
+        (d["date"], d["only_file"], d["file_without_instrument"], d["only_wikipedia"])
+        for d in names["differences"]
+    ] == [("2025-08-29", [], ["t-x"], ["LATE"])]
     assert names["paired_by_ticker"] == [
         ["LATE", "late", "2025-07-31", "2025-07-31"],
         ["OLD", "late", "2025-01-31", "2025-01-31"],
     ]
+
+
+def test_a_member_of_the_file_without_instrument_counts_once(small):
+    """It is one of the members that only Wikipedia seems to have, nobody knows which: one
+    difference on the date, not two. A second one there is a second difference."""
+    small.file(
+        "SPX", {"2025-04-30": "t-a t-x", "2025-05-30": "t-x t-y", "2025-07-31": "t-a t-b t-x"}
+    )
+    result = small.compare()
+    named = {d["date"]: d for d in small.names()["differences"]}
+    said = {
+        day: (len(d["only_file"]), d["file_without_instrument"], d["only_wikipedia"])
+        for day, d in named.items()
+    }
+    assert said == {
+        "2025-04-30": (0, ["t-x"], ["B"]),
+        "2025-05-30": (0, ["t-x", "t-y"], ["A", "B"]),
+        "2025-06-30": (1, [], ["B"]),
+        "2025-07-31": (0, ["t-x"], []),
+    }
+    # 0, 1, 2, 2, 1 and 0 differing members: the first two dates of the year agree
+    assert result.by_year["SPX"]["2025"] == counts(
+        6, median=1, most=2, only_file=1, only_wikipedia=4, unnamed=2, by_ticker=1
+    )
+
+
+def test_a_company_that_took_the_ticker_of_the_one_it_bought(tmp_path):
+    """ACE bought Chubb, and took its name and its ticker. The file knows both by the ticker CB:
+    ``--compare`` pairs one of them, not ACE (README: two false differences until January 2016)."""
+    store = Compare(tmp_path)
+    store.page("CB", Change(day("2025-06-02"), "remove", "ACE"))
+    store.options["corrections"] = tuple(
+        Correction("SPX", day("2025-06-02"), action, "CB", None, "https://example.com/notice")
+        for action in ("remove", "add")
+    )
+    store.daily("CB chubb-limited 2026-01-02")
+    store.run(4)
+    store.file(
+        "SPX",
+        {"2025-01-31": "t-ace t-chubb", "2025-07-31": "t-ace"},
+        "t-ace chubb-limited CB",
+        "t-chubb a-chubb-corp CB",
+    )
+    assert store.compare().by_year["SPX"] == {
+        "2025": counts(2, 2, 2, only_file=1, only_wikipedia=1, by_ticker=1)
+    }
+    (found,) = store.names()["differences"]
+    assert (found["date"], found["only_wikipedia"]) == ("2025-01-31", ["ACE"])
 
 
 def test_what_cannot_be_compared_is_said(small):
@@ -276,7 +332,8 @@ def test_two_classes_that_exchanged_a_ticker(tmp_path):
         "t-2 class-c UA",
     )
     moved = rename("2025-03-03", "UA", "UAA"), rename("2025-03-03", "UA.C", "UA")
-    assert store.compare(corrections=moved).by_year["SPX"] == {"2025": counts(2, by_ticker=2)}
+    for review in (moved, moved[::-1]):  # whatever the order of the two rows
+        assert store.compare(corrections=review).by_year["SPX"] == {"2025": counts(2, by_ticker=2)}
     assert [pair[:2] for pair in store.names()["paired_by_ticker"]] == [
         ["UA", "class-a"], ["UA", "class-c"], ["UA.C", "class-c"], ["UAA", "class-a"]
     ]  # fmt: skip
@@ -285,16 +342,25 @@ def test_two_classes_that_exchanged_a_ticker(tmp_path):
 # --- as the owner's store -------------------------------------------------------------------------
 
 
-def test_an_export_since_2015_on_a_store_that_starts_in_november_2026(tmp_path):
+@pytest.mark.parametrize(
+    ("rule", "wrong", "replaced", "pairs"),
+    [(SPX, date(2018, 6, 30), "FLT", 150), (NDX, date(2016, 6, 30), "MAT", 40)],
+    ids=["SPX", "NDX"],
+)
+def test_an_export_since_2015_on_a_store_that_starts_in_november_2026(
+    tmp_path, rule, wrong, replaced, pairs
+):
     """The acceptance: the real pages, Wikipedia's rows published since 2 November 2026 only, prices
     since January 2024, and an export with a composition a month since 2015, true but for one
-    member on one date. That one is found, and nothing else."""
-    listed = real(SPX, "members", SPX.members_title), real(SPX, "changes", SPX.changes_title)
-    built = first_build(SPX, *listed, SHIPPED, **SINCE_2015)
-    store = Compare(tmp_path, rules=(SPX,), since=date(2026, 11, 2))
+    member on one date. That one is found, and nothing else. The Nasdaq-100 page has Fiserv as FI
+    and Symantec as NLOK, tickers they changed again since: the S&P 500 renames say how."""
+    code = rule.index_code
+    listed = real(rule, "members", rule.members_title), real(rule, "changes", rule.changes_title)
+    built = first_build(rule, *listed, SHIPPED, **SINCE_2015)
+    store = Compare(tmp_path, rules=(rule,), since=date(2026, 11, 2))
     store.options["corrections"] = SHIPPED
-    store.wiki.pages[SPX.members_title] = real_page("spx_members.html")
-    store.wiki.pages[SPX.changes_title] = real_page("spx_changes.html")
+    store.wiki.pages[rule.members_title] = real_page(f"{code.lower()}_members.html")
+    store.wiki.pages[rule.changes_title] = real_page(f"{code.lower()}_changes.html")
 
     # who is who: a company goes by the last ticker it had; a ticker that changed hands is two
     def who(symbol: str, on: date) -> str:
@@ -314,16 +380,16 @@ def test_an_export_since_2015_on_a_store_that_starts_in_november_2026(tmp_path):
             for (symbol, held_by), (a, b) in lines.items()
         )
     )
-    assert store.run(REPLAY).status == {"SPX": "list_late"}
-    assert min(store.held()) == date(2026, 11, 2)
+    assert store.run(REPLAY).status == {code: built.status}
+    assert min(store.held(code)) == date(2026, 11, 2)
 
     ends = [date(y, m, 1) - timedelta(days=1) for y in range(2015, 2027) for m in range(1, 13)]
     ends = [end for end in ends if SINCE_2015["since"] <= end <= date(2026, 11, 30)]
     members = {end: sorted({who(s, end) for s in in_force(built, end)}) for end in ends}
-    wrong = date(2018, 6, 30)
-    members[wrong] = [m if m != "co-CPAY" else "co-NOBODY" for m in members[wrong]]
+    true = who(replaced, wrong)
+    members[wrong] = [m if m != true else "co-NOBODY" for m in members[wrong]]
     store.store.rows[INDEX_SNAPSHOTS] = pa.concat_tables(
-        [store.store.read(INDEX_SNAPSHOTS), filed("SPX", members)]
+        [store.store.read(INDEX_SNAPSHOTS), filed(code, members)]
     )
     everyone = sorted(set().union(*members.values()))
     named = known_as(*(f"{m} {m} {m.partition('-')[2].replace('.', '/')}" for m in everyone))
@@ -334,14 +400,15 @@ def test_an_export_since_2015_on_a_store_that_starts_in_november_2026(tmp_path):
         "ok",
         {"compared": 143, "not_compared": 0, "identical": 142, "median": 0, "most": 2},
     )
-    assert store.names()["differences"] == [
+    assert store.names(code)["differences"] == [
         {
-            "date": "2018-06-30",
+            "date": str(wrong),
             "source": FILE,
             "only_file": [["co-NOBODY", "NOBODY"]],
-            "only_wikipedia": ["FLT"],
+            "file_without_instrument": [],
+            "only_wikipedia": [replaced],
         }
     ]
-    years = result.by_year["SPX"]
+    years = result.by_year[code]
     assert list(years) == [str(year) for year in range(2015, 2027)]
-    assert years["2015"]["by_ticker"] > 150 and years["2026"]["by_ticker"] == 0
+    assert years["2015"]["by_ticker"] > pairs and years["2026"]["by_ticker"] == 0

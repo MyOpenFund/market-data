@@ -53,7 +53,9 @@
   `_REFRESH_DAYS`, `_CORRECTIONS`.
 - **Compositions since 2015 under the tickers of the time.** The package ships 102 reviewed
   corrections with their public references (ticker changes, mergers, dates a few sessions off): the
-  list of members contradicts none of the changes since 2015 any more. A history already built keeps its old tickers until `compositions --rebuild --write`.
+  list of members contradicts none of the changes since 2015 any more. **An S&P 500 history
+  built before them is in `conflict` at every run (exit 3) until `market-data compositions --rebuild
+  --write`**; no released version has built one.
   An entry that a later rename and its successor hid (`FOX`, September 2015) is found again.
 - **`compositions` counts the members without an instrument by index and year**, on the run's record
   (`by_year` in `summary.json`, `members_by_year` in `compositions.json`): how far back a backtest on

@@ -46,7 +46,7 @@ SPX,2016-10-03,remove,DO,,https://www.prnewswire.com/news-releases/coty-set-to-j
 SPX,2016-12-07,rename,UA,UAA,https://prnewswire.com/news-releases/under-armour-announces-change-of-class-a-and-class-c-ticker-symbols-300368197.html
 SPX,2016-12-07,rename,UA.C,UA,https://prnewswire.com/news-releases/under-armour-announces-change-of-class-a-and-class-c-ticker-symbols-300368197.html
 SPX,2017-07-07,ignore_add,BKR,,https://investors.bakerhughes.com/news/press-releases/news-details/2017/Baker-Hughes-and-GE-Oil-Gas-Complete-Combination-Creating-the-Worlds-First-and-Only-Fullstream-Oil-and-Gas-Company-07-03-2017/default.aspx
-SPX,2017-07-07,add,BHGE,,https://investors.bakerhughes.com/news/press-releases/news-details/2017/Baker-Hughes-and-GE-Oil-Gas-Complete-Combination-Creating-the-Worlds-First-and-Only-Fullstream-Oil-and-Gas-Company-07-03-2017/default.aspx
+SPX,2017-07-07,add,BHGE,,https://investors.bakerhughes.com/news/press-releases/news-details/2017/Baker-Hughes-and-GE-Oil-Gas-Complete-Combination-Creating-the-Worlds-First-and-Only-Fullstream-Oil-and-Gas-Company-07-03-2017/default.aspx (for the ticker: traded since 2017-07-05; the date is that of the two pages: no index notice found)
 SPX,2017-08-01,rename,TSO,ANDV,https://www.sec.gov/Archives/edgar/data/0000050104/000005010417000141/exhibit991tsoandtllpnamech.htm
 SPX,2017-10-31,rename,COH,TPR,https://www.sec.gov/Archives/edgar/data/1116132/000115752317002906/a51707847.htm
 SPX,2017-12-05,rename,DLPH,APTV,https://www.sec.gov/Archives/edgar/data/1521332/000119312517363912/d453817d8k.htm

@@ -1458,6 +1458,7 @@ def _comparison_detail(
                     "date": day.day.isoformat(),
                     "source": day.source,
                     "only_file": [[who, *sorted(tickers.get(who, ()))] for who in day.only_file],
+                    "file_without_instrument": list(day.unnamed),
                     "only_wikipedia": list(day.only_wikipedia),
                 }
                 for day in each

@@ -575,5 +575,5 @@ def test_the_quick_start_of_the_readme(tmp_path):
     assert done.stdout.splitlines()[-3:] == [
         "503 members today",
         "336 members of June 2016 have an instrument",
-        "279 symbols had none at some time: AA ...",
+        "280 symbols had none at some time: AA ...",
     ]

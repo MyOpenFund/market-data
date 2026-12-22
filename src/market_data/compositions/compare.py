@@ -9,7 +9,8 @@ rows of its instrument), or the ticker it took later (the reviewed renames), and
 counted. Two members that name two instruments are never paired, whatever their tickers: that is a
 wrong link, the first thing to look for.
 
-What is left differs: a member replaced by another counts twice, one on each side."""
+What is left differs: a member replaced by another counts twice, one on each side. A member of the
+file without instrument may be any of Wikipedia's that is left: the two count once."""
 
 from __future__ import annotations
 
@@ -43,14 +44,14 @@ class Compared:
     source: str
     day: date
     compared: bool = True  # False: Wikipedia has no composition in force that day
-    # instruments that only the file has; its own token for a member without instrument
-    only_file: tuple[str, ...] = ()
+    only_file: tuple[str, ...] = ()  # instruments
+    unnamed: tuple[str, ...] = ()  # the file's tokens without instrument
     only_wikipedia: tuple[str, ...] = ()  # symbols
     by_ticker: tuple[tuple[str, str], ...] = field(default=(), repr=False)  # symbol, instrument
 
     @property
     def differing(self) -> int:
-        return len(self.only_file) + len(self.only_wikipedia)
+        return len(self.only_file) + max(len(self.unnamed), len(self.only_wikipedia))
 
 
 def _file_members(
@@ -86,11 +87,12 @@ def tickers(identifiers: pa.Table) -> dict[str, set[str]]:
 
 def _names(symbol: str, day: date, renames: Iterable[Correction]) -> list[str]:
     """The tickers of the company that has ``symbol`` on ``day``, from that day on, the last one
-    first. ``renames``: by date."""
+    first. ``renames``: by date, of every index: a company has one ticker in all of them."""
     names = [symbol]
     for c in renames:
         if c.effective > day and c.symbol == names[-1]:
             names.append(c.new_symbol)
+            day = c.effective  # another company may take the ticker it left, that very day
     return [_norm_ticker(name) for name in reversed(names)]
 
 
@@ -133,8 +135,8 @@ def compare(
     on its own date. ``snapshots``: the store's. ``identifiers``: the store's, with the
     ``wikipedia:`` rows that belong to ``held``."""
     mappings, named = symbol_mappings(identifiers), tickers(identifiers)
-    mine = [c for c in corrections if c.index_code == index_code and c.action == "rename"]
-    renames = sorted(mine, key=lambda c: c.effective)
+    renames = [c for c in corrections if c.action == "rename"]
+    renames.sort(key=lambda c: c.effective)
     out = []
     for (day, code), tokens in _file_members(snapshots, index_code, codes, first, last).items():
         in_force = max((d for d in held if d <= day), default=None)
@@ -144,13 +146,14 @@ def compare(
         ours = {s: resolve(mappings, symbol_token(SOURCE, s), in_force) for s in held[in_force]}
         theirs = {token: resolve(mappings, symbol_token(code, token), day) for token in tokens}
         both = set(ours.values()) & set(theirs.values()) - {None}
-        only_file = {held_by or token for token, held_by in theirs.items() if held_by not in both}
+        unnamed = tuple(sorted(token for token, held_by in theirs.items() if held_by is None))
+        only_file = set(theirs.values()) - both - {None}
         only_wikipedia = {symbol for symbol, held_by in ours.items() if held_by not in both}
         unknown = {s: _names(s, day, renames) for s in only_wikipedia if ours[s] is None}
         pairs = _pairs(unknown, only_file, named)
         only_file -= set(pairs.values())
         only_wikipedia -= pairs.keys()
-        differ = tuple(sorted(only_file)), tuple(sorted(only_wikipedia))
+        differ = tuple(sorted(only_file)), unnamed, tuple(sorted(only_wikipedia))
         out.append(Compared(code, day, True, *differ, tuple(sorted(pairs.items()))))
     return out
 
@@ -158,7 +161,8 @@ def compare(
 def counts_by_year(days: Iterable[Compared]) -> dict[str, dict[str, Any]]:
     """Year -> counts, no name: the compositions compared and those that could not be, the
     differing members of a composition (the median, the higher of the two middle ones, and the
-    most), their sums on each side, and the most pairs made by ticker in one composition."""
+    most), their sums on each side, and the most in one composition of the file's members without
+    instrument and of the pairs made by ticker."""
     years: dict[int, list[Compared]] = defaultdict(list)
     for each in days:
         years[each.day.year].append(each)
@@ -173,6 +177,7 @@ def counts_by_year(days: Iterable[Compared]) -> dict[str, dict[str, Any]]:
             "most": max(differing),
             "only_file": sum(len(each.only_file) for each in done),
             "only_wikipedia": sum(len(each.only_wikipedia) for each in done),
+            "unnamed": max((len(each.unnamed) for each in done), default=0),
             "by_ticker": max((len(each.by_ticker) for each in done), default=0),
         }
     return out

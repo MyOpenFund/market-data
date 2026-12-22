@@ -645,6 +645,11 @@ def _compare(
                 f"  {code} {year}: {n['compared']} compared, differing members: median "
                 f"{n['median']}, most {n['most']}"
                 + (f"; {n['by_ticker']} at most paired by ticker" if n["by_ticker"] else "")
+                + (
+                    f"; {n['unnamed']} at most without instrument in the file"
+                    if n["unnamed"]
+                    else ""
+                )
                 + (f"; {n['not_compared']} not compared" if n["not_compared"] else "")
             )
     return result

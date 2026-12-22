@@ -12,7 +12,7 @@ from pathlib import Path
 from zlib import crc32
 
 import httpx
-from wikipedia_pages import Wikipedia, changes_html
+from wikipedia_pages import Wikipedia
 
 from market_data import cli
 from market_data.adapters.massive import MassiveAdapter
@@ -21,7 +21,7 @@ from market_data.compositions.pages import INDEX_PAGES, Page, parse_changes, par
 FIXTURES = Path(__file__).parent / "fixtures" / "wikipedia"
 SPX, NDX = INDEX_PAGES["SPX"], INDEX_PAGES["NDX"]
 # The recorded list was still late on the changes of 21 December 2026: with them, it stays true
-# whatever the day the test runs. The Nasdaq-100 page of changes is not recorded.
+# whatever the day the test runs.
 LATE = {">ARE<": ">LNG<", ">MOS<": ">ROIV<"}
 
 
@@ -38,7 +38,7 @@ def pages() -> dict[str, str]:
         SPX.members_title: members,
         SPX.changes_title: recorded("spx_changes.html"),
         NDX.members_title: recorded("ndx_members.html"),
-        NDX.changes_title: changes_html([]),
+        NDX.changes_title: recorded("ndx_changes.html"),
     }
 
 
