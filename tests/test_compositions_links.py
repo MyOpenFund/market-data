@@ -598,6 +598,40 @@ def test_a_rename_reviewed_before_its_day():
     }
 
 
+@pytest.mark.parametrize("page", [(), ("remove NEW", "add X"), ("remove NEW",), ("add X",)])
+def test_a_rename_in_force_that_the_composition_does_not_show(page):
+    """A night of conflict: NEW is X since today, the composition still has both, and so has the
+    daily mapping, open-ended. NEW is not X's company of before. The night after shows it."""
+    day = on("2026-12-28")
+    before = index({"2026-11-03": "X A", "2026-12-21": "X A NEW"})
+    changes = {"SPX": tuple(Change(day, *line.split()) for line in page)}
+    review = rename("2026-12-28", "NEW", "X"), rename("2026-12-28", "X", "XOLD")
+    for given in (review, review[:1]):
+        nights = Nights()
+        nights.daily("X other 2026-11-02", "A a 2026-11-02")
+        nights.link({"SPX": before}, utc("2026-12-29T03:30"), given, changes)
+        days = [on("2026-12-22"), day]
+        assert nights.read_back(nights.held, days) == [
+            (d, symbol, who)
+            for d in days
+            for symbol, who in (("A", "a"), ("NEW", None), ("X", "other"))
+        ]
+
+    nights.daily("X other 2026-11-02 2026-12-28", "X n 2026-12-28", at=utc("2026-12-30T02:00"))
+    nights.daily("XOLD other 2026-12-28", at=utc("2026-12-30T02:00"), source="manual")
+    shown = before | index({"2026-12-28": "XOLD A X"})
+    links = nights.link({"SPX": shown}, utc("2026-12-30T03:30"), review, changes)
+    assert not links.unresolved
+    assert nights.read_back(nights.held, days) == [
+        (days[0], "A", "a"),
+        (days[0], "NEW", "n"),
+        (days[0], "X", "other"),
+        (day, "A", "a"),
+        (day, "X", "n"),
+        (day, "XOLD", "other"),
+    ]
+
+
 def test_a_class_change_reviewed_before_its_day():
     compositions = {"SPX": index({"2026-11-03": "UA UA.C"})}
     review = rename("2026-12-28", "UA", "UAA"), rename("2026-12-28", "UA.C", "UA")

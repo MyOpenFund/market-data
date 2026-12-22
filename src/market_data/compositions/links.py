@@ -19,10 +19,11 @@ else they keep the earlier company until the next.
 Where it goes on
 - In the other index, when the symbol was in both on some day. Out of one the day it enters the
   other is not enough: nothing says that it is the same company.
-- Through a reviewed rename: the old symbol until its day and the new one from it are one
-  membership, and what the daily source says of either holds for both. When it gives them two
-  instruments, the earlier symbols are unresolved and the current one has what is said of itself.
-  A rename that nobody reviewed looks like any replacement: each symbol has its own.
+- Through a reviewed rename, once the composition shows it: the old symbol until its day and the
+  new one from it are one membership, and what the daily source says of either holds for both.
+  When it gives them two instruments, the earlier symbols are unresolved and the current one has
+  what is said of itself. A rename that nobody reviewed looks like any replacement: each symbol
+  has its own.
 
 What is dated after the last session opened, a rename reviewed ahead or an announced row, says
 nothing yet: until that day the ticker is another company's.
@@ -30,9 +31,8 @@ nothing yet: until that day the ticker is another company's.
 What is trusted
 - The dates of the daily mapping. A window that opens too early, before its company took the
   ticker (a series fetched from an older date), reaches into the membership of the company
-  before: all of that membership follows the error, down to the days the source says nothing of
-  (one wrong day in three, in invented worlds). All of it is undone the night the mapping is
-  corrected.
+  before: the whole earlier membership follows the error, down to the days the source says
+  nothing of. All of it is undone the night the mapping is corrected.
 - The silence of the pages. A ticker that changed hands inside the index without a row nor a
   correction is one company here, and so it is again if the page loses its row. ``remove`` and
   ``add`` corrections on that day say otherwise for good, and change no composition.
@@ -207,7 +207,9 @@ def _memberships(
     found: Mapping[str, Sequence[_Window]], corrections: Iterable[Correction], opened: date
 ) -> list[list[_Part]]:
     """The windows of ``found`` begun by ``opened``, cut by the reviewed renames; those that a
-    rename makes one membership together."""
+    rename makes one membership together. It does when the composition shows it: the old symbol
+    leaves that day or the new one enters. With both there before and after (a night of conflict),
+    the new one may still be the company it was."""
     renames = _renames(corrections, opened)
     cuts: dict[str, set[date]] = defaultdict(set)
     for day, old, new in renames:
@@ -225,7 +227,8 @@ def _memberships(
     group = {part: [part] for part in parts}
     for day, old, new in renames:
         a, b = until.get((old, day)), since.get((new, day))
-        if a and b and group[a] is not group[b]:
+        shown = (old, day) not in since or (new, day) not in until
+        if a and b and shown and group[a] is not group[b]:
             whole = group[a] + group[b]
             group |= dict.fromkeys(whole, whole)
     return list({id(together): together for together in group.values()}.values())
