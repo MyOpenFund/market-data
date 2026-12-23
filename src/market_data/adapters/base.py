@@ -76,8 +76,13 @@ RAW_PRICE_SCHEMA = pa.schema(
         pa.field("close", pa.float64(), nullable=False),
         pa.field("volume", pa.int64()),
         pa.field("currency", pa.string(), nullable=False),
+        # the volume as the source sent it (fractional shares kept), next to ``volume`` rounded by
+        # the adapter's rule; optional: an adapter that does not give it gets nulls
+        pa.field("volume_exact", pa.float64()),
     ]
 )
+# raw columns an adapter may leave out (the builder fills nulls): added after adapters existed
+OPTIONAL_RAW_COLUMNS = frozenset({"volume_exact"})
 
 # valid_date is the ex-date. action_seq is the order within one payload; the builder (B3) assigns
 # the final cross-fetch action_seq.

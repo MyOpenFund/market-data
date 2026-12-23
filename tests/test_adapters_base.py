@@ -2,6 +2,7 @@ import tomllib
 from datetime import UTC, date, datetime
 from pathlib import Path
 
+import pyarrow as pa
 import pytest
 from open_data_store.contracts.standard.market import CORPORATE_ACTIONS, PRICES
 from open_data_store.sources import SourceInfo, discover_sources
@@ -189,6 +190,8 @@ def test_raw_schema_matches_contract(raw, contract):
     dropped = {"price_basis", "known_at", "known_at_kind", "known_at_basis", "source_doc_id",
                "volume_basis"}  # fmt: skip
     expected = {k: v for k, v in _shape(contract.schema).items() if k not in dropped}
+    if contract is PRICES:  # the exact volume is raw from the start, whatever prices installed
+        expected["volume_exact"] = (pa.float64(), True)
     assert _shape(raw) == expected
 
 

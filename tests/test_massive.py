@@ -486,9 +486,11 @@ def test_parse_grouped_prices():
     assert table.schema == RAW_PRICE_SCHEMA
     assert table.to_pylist() == [
         {"source_code": "massive", "source_symbol": "AAA", "valid_date": day, "open": 10.0,
-         "high": 10.8, "low": 9.9, "close": 10.5, "volume": 120000, "currency": "USD"},
+         "high": 10.8, "low": 9.9, "close": 10.5, "volume": 120000, "currency": "USD",
+         "volume_exact": 120000.0},
         {"source_code": "massive", "source_symbol": "BBB", "valid_date": day, "open": 20.0,
-         "high": 20.2, "low": 19.1, "close": 19.5, "volume": 5300, "currency": "USD"},
+         "high": 20.2, "low": 19.1, "close": 19.5, "volume": 5300, "currency": "USD",
+         "volume_exact": 5300.0},
     ]  # fmt: skip
 
 

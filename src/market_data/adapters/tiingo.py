@@ -342,7 +342,8 @@ class _Tally:
         out = []
         for ident, same in groups.items():
             key = (ident[0], ident[1])
-            if any(r != same[0] for r in same[1:]):
+            # a price's exact volume rides with the first record: decimals alone never conflict
+            if any(_but_exact(r) != _but_exact(same[0]) for r in same[1:]):
                 for _ in same:
                     self.add(CONFLICTING_DUPLICATE, key)
                 continue
@@ -733,7 +734,7 @@ class TiingoAdapter:
             raise _KeptOut(MISSING_FIELD, symbol, day)
         if close <= 0:
             raise _KeptOut(NON_POSITIVE_CLOSE, symbol, day)
-        return {
+        out = {
             "source_code": self.source_code,
             "source_symbol": symbol,
             "valid_date": day,
@@ -744,6 +745,8 @@ class TiingoAdapter:
             "volume": _volume(row.get("volume"), symbol, day, self.volume_rounding),
             "currency": CURRENCY,
         }
+        out["volume_exact"] = None if out["volume"] is None else float(row["volume"])  # as sent
+        return out
 
     def _actions(self, symbol: str, rows: list[Any]) -> ParseReport:
         tally = _Tally()
@@ -863,6 +866,11 @@ def _number(value: Any, symbol: str, day: date | None) -> float | None:
     if not math.isfinite(number):
         raise _KeptOut(NON_FINITE, symbol, day)
     return number
+
+
+def _but_exact(record: dict[str, Any]) -> dict[str, Any]:
+    """A record compared for duplicates: no ``volume_exact`` (it rides with the kept one)."""
+    return {k: v for k, v in record.items() if k != "volume_exact"}
 
 
 def _volume(value: Any, symbol: str, day: date | None, rounding: str) -> int | None:

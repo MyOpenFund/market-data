@@ -679,6 +679,18 @@ class, region, legal form, issuer, index tracked, futures-based), never a price.
   otherwise. Volumes carry `volume_basis`: Massive counts a 23-hour day from 2026-12-07
   (`extended_23h`), unknown before; a history file states its own (manifest `volume_basis`).
   Volumes of two bases do not compare: lag volume features at a change.
+- **Exact volumes (open-data-store `prices` 1.2.0).** Next to the whole-share `volume`
+  (`MOF_MARKET_VOLUME_ROUNDING`), each row carries `volume_exact`, the volume as the source sent
+  it (fractional shares kept; a history file's whole shares; null without a volume, or for a
+  negative export volume). It rides with the row it came with: decimals alone never make a
+  correction row or a duplicate conflict. Installed with an open-data-store whose `prices` is
+  1.1.0, nothing changes. An adapter's `parse` may leave the raw `volume_exact` column out
+  (nulls), but should not start filling it later for payloads already published on a store
+  first approved at 1.2.0: the same rows with a value over a published NULL are refused there
+  (`conflicting_republish`). "The row it came with" is the first sighting in the raw archive's
+  order, so the archive must only grow forward in time: a fetch stamped earlier than one already
+  built, or a kept-out rule relaxed for payloads already published, can change it, which the store
+  refuses as a `conflicting_republish`.
 
 ## History-file format
 
