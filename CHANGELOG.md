@@ -2,6 +2,12 @@
 
 ## 0.3.0 (unreleased)
 
+- **`docs/PUBLIC_API.md` declares the whole public surface**: what myopenfund-mcp imports (the
+  live adapters, their errors and constants, `api.prices` and its errors), the notebook API
+  (`market_data.api.__all__`), the 0.3.0 ETF catalogue names, the commands, the entry-point groups
+  and the environment names the NAS stack sets. `tests/test_public_api.py` fails CI when a listed
+  name goes, a call its users make is no longer accepted, a constant changes value, an error
+  changes base, or a command, entry point or environment name goes.
 - **ETF catalogue `mof_etf_v1`** (package data): 120 US-listed benchmark ETFs, public facts only.
   New command **`market-data profiles`** checks each entry against SEC N-CEN, the SEC
   series/class and ticker files, EDGAR forms and OpenFIGI, and lands `instrument_profiles`,
