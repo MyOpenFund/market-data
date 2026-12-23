@@ -11,7 +11,7 @@ import pytest
 from open_data_store.contracts.base import Column
 from open_data_store.contracts.standard.market import PRICES
 from test_build import FakeAdapter, arc, bar, put, utc  # noqa: F401 (arc is a fixture)
-from test_file_adapter import fh  # noqa: F401 (a fixture)
+from test_file_adapter import csv_export, edit_csv, fh, history  # noqa: F401 (fh: a fixture)
 from test_massive import DAY as M_DAY
 from test_massive import fixture as m_fixture
 from test_massive import make as m_make
@@ -121,19 +121,55 @@ def test_build_writes_the_exact_volume_under_1_2_only(arc, contract):  # noqa: F
         assert "volume_exact" not in res.table.column_names
 
 
-def test_a_revision_of_the_exact_volume_alone(arc, contract):  # noqa: F811
-    # same rounded volume, another exact one: a correction under 1.2.0, nothing under 1.1.0
+def test_exact_volume_alone_is_never_a_revision(arc, contract):  # noqa: F811
+    # decimals that jitter while the rounded volume stays: one row, the first sighting's value
+    for i, exact in enumerate((100.4, 100.2, 100.4, 100.2)):
+        bar_ = bar("AAA", "2026-01-05", 10.0, volume=100, volume_exact=exact)
+        put(arc, [bar_], utc(2026, 1, 6 + i, 2))
+    rows = build_prices(arc, FakeAdapter(), ["AAA"]).table.to_pylist()
+    assert len(rows) == 1
+    if contract is PRICES_1_2:
+        assert rows[0]["volume_exact"] == 100.4
+
+
+def test_exact_volume_follows_a_real_revision(arc, contract):  # noqa: F811
     put(arc, [bar("AAA", "2026-01-05", 10.0, volume=100, volume_exact=100.4)], utc(2026, 1, 6, 2))
     fix = utc(2026, 1, 7, 2)
-    put(arc, [bar("AAA", "2026-01-05", 10.0, volume=100, volume_exact=100.2)], fix)
+    put(arc, [bar("AAA", "2026-01-05", 10.0, volume=120, volume_exact=120.3)], fix)
     rows = build_prices(arc, FakeAdapter(), ["AAA"]).table.to_pylist()
+    assert [r["known_at"] for r in rows] == [utc(2026, 1, 5, 21), fix]
     if contract is PRICES_1_2:
-        assert [(r["known_at"], r["volume_exact"]) for r in rows] == [
-            (utc(2026, 1, 5, 21), 100.4),
-            (fix, 100.2),
-        ]
-    else:
-        assert len(rows) == 1
+        assert [r["volume_exact"] for r in rows] == [100.4, 120.3]
+
+
+def test_same_fetch_time_differing_only_in_decimals_is_no_conflict(arc, contract):  # noqa: F811
+    at = utc(2026, 1, 6, 2)
+    put(arc, [bar("AAA", "2026-01-05", 10.0, volume=100, volume_exact=100.4)], at, symbol="*")
+    put(arc, [bar("AAA", "2026-01-05", 10.0, volume=100, volume_exact=100.2)], at, symbol="AAA")
+    rows = build_prices(arc, FakeAdapter(), ["AAA"]).table.to_pylist()
+    assert len(rows) == 1  # was a ValueError ("conflicting values ... at one fetch time")
+    if contract is PRICES_1_2:
+        assert rows[0]["volume_exact"] in (100.4, 100.2)
+        again = build_prices(arc, FakeAdapter(), ["AAA"]).table.to_pylist()
+        assert again == rows  # the archive order decides, the same each run
+
+
+def test_massive_duplicate_bars_differing_only_in_decimals_are_one_row():
+    body = m_fixture("grouped_daily.json")
+    twin = dict(body["results"][1])
+    body["results"][1]["v"], twin["v"] = 1500.4, 1500.2
+    body["results"].append(twin)
+    report = m_make().parse_report(m_result("prices", body, frm=M_DAY, to=M_DAY))
+    t = report.table
+    assert t["source_symbol"].to_pylist() == ["AAA", "BBB"]  # kept, as before volume_exact
+    assert (t["volume"].to_pylist()[1], t["volume_exact"].to_pylist()[1]) == (1500, 1500.4)
+
+
+def test_tiingo_duplicate_records_differing_only_in_decimals_are_one_row():
+    rows = [t_row("2026-11-20", volume=100.4), t_row("2026-11-20", volume=100.2)]
+    t = t_make().parse(t_result(rows))
+    assert t["volume"].to_pylist() == [100]
+    assert t["volume_exact"].to_pylist() == [100.4]
 
 
 def test_history_file_gives_its_integer_volume_as_exact(fh, contract):  # noqa: F811
@@ -143,6 +179,17 @@ def test_history_file_gives_its_integer_volume_as_exact(fh, contract):  # noqa: 
         vol, exact = t["volume"].to_pylist(), t["volume_exact"].to_pylist()
         assert exact == [None if v is None else float(v) for v in vol]
         assert any(v is not None for v in vol)
+
+
+def test_history_file_negative_volume_gives_no_exact_volume(tmp_path, contract):
+    path = csv_export(tmp_path)
+    edit_csv(path, "prices_daily.csv", "2020-01-30,100.0,1000,", "2020-01-30,100.0,-5,")
+    t = history(path).prices()
+    assert t.schema.equals(contract.schema)
+    if contract is PRICES_1_2:
+        got = {(r["valid_date"].isoformat(), r["volume"]): r["volume_exact"] for r in t.to_pylist()}
+        assert got[("2020-01-30", -5)] is None
+        assert all(e is None or e >= 0 for e in got.values())
 
 
 class _Store:

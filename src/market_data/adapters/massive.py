@@ -846,7 +846,8 @@ class MassiveAdapter:
             bars.setdefault((bar["source_symbol"], bar["valid_date"]), []).append(bar)
         out_rows = []
         for key, same in bars.items():
-            if any(b != same[0] for b in same[1:]):
+            # the exact volume rides with the first bar: decimals alone never conflict
+            if any(_but_exact(b) != _but_exact(same[0]) for b in same[1:]):
                 for _ in same:
                     tally.add(CONFLICTING_DUPLICATE, key)
                 continue
@@ -1126,6 +1127,11 @@ def _number(value: Any, symbol: str, day: date | None) -> float | None:
     if not math.isfinite(number):
         raise _KeptOut(NON_FINITE, symbol, day)
     return number
+
+
+def _but_exact(bar: dict[str, Any]) -> dict[str, Any]:
+    """A bar as compared for duplicates: without ``volume_exact`` (it rides with the bar kept)."""
+    return {k: v for k, v in bar.items() if k != "volume_exact"}
 
 
 def _volume(value: Any, symbol: str, day: date | None, rounding: str) -> int | None:

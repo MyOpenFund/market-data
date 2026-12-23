@@ -681,10 +681,13 @@ class, region, legal form, issuer, index tracked, futures-based), never a price.
   Volumes of two bases do not compare: lag volume features at a change.
 - **Exact volumes (open-data-store `prices` 1.2.0).** Next to the whole-share `volume`
   (`MOF_MARKET_VOLUME_ROUNDING`), each row carries `volume_exact`, the volume as the source sent
-  it (fractional shares kept; a history file's whole shares as they are; null without a volume).
-  A revision of the exact volume alone is a correction (a row at the fetch time). Installed with an
-  open-data-store whose `prices` is 1.1.0, nothing changes: no such column, no extra row. An
-  adapter's `parse` may leave the raw `volume_exact` column out (nulls).
+  it (fractional shares kept; a history file's whole shares; null without a volume, or for a
+  negative export volume). It rides with the row it came with: decimals alone never make a
+  correction row or a duplicate conflict. Installed with an open-data-store whose `prices` is
+  1.1.0, nothing changes. An adapter's `parse` may leave the raw `volume_exact` column out
+  (nulls), but should not start filling it later for payloads already published on a store
+  first approved at 1.2.0: the same rows with a value over a published NULL are refused there
+  (`conflicting_republish`).
 
 ## History-file format
 

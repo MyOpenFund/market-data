@@ -1368,7 +1368,13 @@ class FileHistory:
             basis = self.manifest.volume_basis
             cols["volume_basis"] = pa.nulls(n, _S) if basis is None else _const(basis, n, _S)
         if "volume_exact" in contract.schema.names:  # prices 1.2.0: the export's whole shares
-            cols["volume_exact"] = pc.cast(cols["volume"], pa.float64())
+            vol = cols["volume"]
+            # past 2**53 the nearest float; a negative volume (not refused here) gets none, so the
+            # store's volume_exact_range check never refuses the whole batch for it
+            as_float = pc.cast(vol, pa.float64(), safe=False)
+            cols["volume_exact"] = pc.if_else(
+                pc.less(vol, 0), pa.scalar(None, pa.float64()), as_float
+            )
         return pa.table(cols, schema=contract.schema)
 
     def _cached(self, name: str, build: Callable[[], pa.Table]) -> pa.Table:

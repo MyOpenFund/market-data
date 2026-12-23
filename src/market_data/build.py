@@ -257,10 +257,11 @@ def build_prices(
 ) -> BuildResult:
     """``prices`` rows of ``adapter``'s source for ``symbols`` (None: every symbol archived)."""
     fetches = _rows(archive, adapter, "prices", symbols)
-    # the exact volume only when the installed contract has it (open-data-store prices 1.2.0): it
-    # is then a value like the others (a revision of it alone is a correction); under 1.1.0 it is
-    # neither written nor compared, so the rows stay what they were
-    values = (*_PRICE_VALUE, *(c for c in _EXACT if c in PRICES.schema.names))
+    # the exact volume is written only when the installed contract has it (open-data-store prices
+    # 1.2.0), and never compared: it rides with the row whose values it came with (the first
+    # sighting, in archive order). Decimals that move while the rounded volume stays the same are no
+    # correction (a source's jitter would make a row each night) and never a tie conflict.
+    exact = tuple(c for c in _EXACT if c in PRICES.schema.names)
     # what a row's volume covers: the adapter's rule by session (None for adapters without one)
     basis_of = getattr(adapter, "volume_basis", None)
     days = [r["valid_date"] for _, _, rows in fetches for r in rows]
@@ -276,7 +277,7 @@ def build_prices(
     groups = _observations(
         fetches,
         lambda r: (r["source_symbol"], r["valid_date"]),
-        lambda r: _comparable(r[c] for c in values),
+        lambda r: _comparable(r[c] for c in _PRICE_VALUE),
     )
     for fetched_at, observations in groups:
         for key, value, r in observations:
@@ -297,7 +298,7 @@ def build_prices(
             last[key] = value
             out.append(
                 {
-                    **{c: r[c] for c in ("source_symbol", "valid_date", *values)},
+                    **{c: r[c] for c in ("source_symbol", "valid_date", *_PRICE_VALUE, *exact)},
                     "price_basis": "raw",
                     "known_at_basis": basis,
                     "known_at": known_at,
