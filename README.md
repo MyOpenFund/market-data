@@ -29,7 +29,7 @@ From PyPI (Python 3.11 or later):
 pip install myopenfund-market-data
 ```
 
-This pulls `myopenfund-open-data-store[writer,recipes,publisher]` 0.5.x (0.5.0 or later).
+This pulls `myopenfund-open-data-store[writer,recipes,publisher]` 0.6.x (0.6.0 or later).
 
 ## Try it: prices in a notebook (`none` profile)
 

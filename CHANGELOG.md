@@ -2,6 +2,10 @@
 
 ## 0.3.0 (unreleased)
 
+- **Requires `myopenfund-open-data-store>=0.6.0,<0.7`** (`prices` 1.2.0 with `volume_exact`); the
+  image builds against 0.6.0 (`OPEN_DATA_STORE_VERSION`). Move the NAS store stack to 0.6.0 with it:
+  drain `landing/` first, then the first 1.2.0 `prices` batch that writes a row before the readers
+  move (open-data-store `docs/MIGRATION.md`, "prices 1.2.0").
 - **`volume_exact` on every price row** once open-data-store's `prices` is 1.2.0: the volume as
   Massive or Tiingo sent it (fractional shares kept; a float, so an integer past 2**53 is the
   nearest one), a history file's whole shares (none for a negative volume); `volume` stays the
@@ -40,7 +44,6 @@
   junction with the daily source is checked (was the first only).
 - `acceptance.compare_distributions`: two sources' distributions and splits per ex-date
   (0.5 % default tolerance).
-- Requires `myopenfund-open-data-store>=0.5.0,<0.6`; the image builds against 0.5.0 (`OPEN_DATA_STORE_VERSION`), so the NAS store stack moves to 0.5.0 with it.
 - **Fix: `map --write` is refused (exit 1) while an `instrument_identifiers` batch waits in the
   landing.** The second of two writing maps did not see the first's new ids and minted others for
   the same companies; once published, every later map was refused. Publish between the two.
