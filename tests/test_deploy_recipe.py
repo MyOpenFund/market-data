@@ -152,7 +152,7 @@ def test_dockerfile_pg16_and_pinned_store_version() -> None:
     text = (ROOT / "Dockerfile").read_text()
     assert "postgresql-client-16" in text
     assert "signed-by=" in text
-    assert "ARG OPEN_DATA_STORE_VERSION=0.5.0" in text
+    assert "ARG OPEN_DATA_STORE_VERSION=0.6.0" in text
     assert "myopenfund-open-data-store==${OPEN_DATA_STORE_VERSION}" in text
     assert "must equal the store stack's version" in (ROOT / "deploy/nas/README.md").read_text()
 
