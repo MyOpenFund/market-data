@@ -85,6 +85,7 @@ from market_data._calendars import (
 )
 from market_data.adapters.base import (
     FETCH_KINDS,
+    OPTIONAL_RAW_COLUMNS,
     RAW_ACTION_SCHEMA,
     RAW_PRICE_SCHEMA,
     RAW_SYMBOL_SCHEMA,
@@ -117,6 +118,7 @@ _RAW_SCHEMAS = {
     "symbols": RAW_SYMBOL_SCHEMA,
 }
 _PRICE_VALUE = ("open", "high", "low", "close", "volume", "currency")
+_EXACT = ("volume_exact",)  # prices 1.2.0
 _ACTION_IDENTITY = ("source_symbol", "valid_date", "action_type", "action_seq")
 _ACTION_VALUE = tuple(
     n for n in RAW_ACTION_SCHEMA.names if n not in (*_ACTION_IDENTITY, "source_code")
@@ -160,6 +162,9 @@ def _parse(adapter: Adapter, result: FetchResult) -> pa.Table:
     """The adapter's rows for one fetch, checked and cast to the raw schema of its kind."""
     schema = _RAW_SCHEMAS[result.kind]
     table = adapter.parse(result)
+    for f in schema:
+        if f.name in OPTIONAL_RAW_COLUMNS and f.name not in table.column_names:
+            table = table.append_column(f, pa.nulls(table.num_rows, f.type))
     missing = [n for n in schema.names if n not in table.column_names]
     if missing:
         raise ValueError(f"adapter {adapter.source_code!r} parse is missing columns {missing}")
@@ -252,6 +257,10 @@ def build_prices(
 ) -> BuildResult:
     """``prices`` rows of ``adapter``'s source for ``symbols`` (None: every symbol archived)."""
     fetches = _rows(archive, adapter, "prices", symbols)
+    # the exact volume only when the installed contract has it (open-data-store prices 1.2.0): it
+    # is then a value like the others (a revision of it alone is a correction); under 1.1.0 it is
+    # neither written nor compared, so the rows stay what they were
+    values = (*_PRICE_VALUE, *(c for c in _EXACT if c in PRICES.schema.names))
     # what a row's volume covers: the adapter's rule by session (None for adapters without one)
     basis_of = getattr(adapter, "volume_basis", None)
     days = [r["valid_date"] for _, _, rows in fetches for r in rows]
@@ -267,7 +276,7 @@ def build_prices(
     groups = _observations(
         fetches,
         lambda r: (r["source_symbol"], r["valid_date"]),
-        lambda r: _comparable(r[c] for c in _PRICE_VALUE),
+        lambda r: _comparable(r[c] for c in values),
     )
     for fetched_at, observations in groups:
         for key, value, r in observations:
@@ -288,7 +297,7 @@ def build_prices(
             last[key] = value
             out.append(
                 {
-                    **{c: r[c] for c in ("source_symbol", "valid_date", *_PRICE_VALUE)},
+                    **{c: r[c] for c in ("source_symbol", "valid_date", *values)},
                     "price_basis": "raw",
                     "known_at_basis": basis,
                     "known_at": known_at,

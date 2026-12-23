@@ -879,7 +879,7 @@ class MassiveAdapter:
             raise _KeptOut(MISSING_FIELD, symbol, day)
         if close <= 0:
             raise _KeptOut(NON_POSITIVE_CLOSE, symbol, day)
-        return {
+        out = {
             "source_code": self.source_code,
             "source_symbol": symbol,
             "valid_date": day,
@@ -890,6 +890,8 @@ class MassiveAdapter:
             "volume": _volume(row.get("v"), symbol, day, self.volume_rounding),
             "currency": CURRENCY,
         }
+        out["volume_exact"] = None if out["volume"] is None else float(row["v"])  # as sent
+        return out
 
     def _actions(self, rows: list[Any]) -> ParseReport:
         tally = _Tally()

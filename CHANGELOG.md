@@ -2,6 +2,15 @@
 
 ## 0.3.0 (unreleased)
 
+- **`volume_exact` on every price row** once open-data-store's `prices` is 1.2.0: the volume as
+  Massive or Tiingo sent it (fractional shares kept), a history file's whole shares as they are;
+  `volume` stays the rounded integer. A revision of the exact volume alone is a correction. With
+  `prices` 1.1.0 installed (open-data-store 0.5.0) nothing changes. The raw schema gains an
+  optional `volume_exact` (an adapter may leave it out). `api` reads a store published before
+  the column with it null (was: the nightly read would fail on the column a newer contract
+  names). Release: move together with the open-data-store release that carries `prices` 1.2.0
+  (cross-version batches are quarantined; open-data-store `docs/MIGRATION.md`); re-emitted sessions
+  published before do not gain the value (`dropped_enrichments`).
 - **`docs/PUBLIC_API.md` declares the whole public surface**: what myopenfund-mcp imports (the
   live adapters, their errors and constants, `api.prices` and its errors), the notebook API
   (`market_data.api.__all__`), the 0.3.0 ETF catalogue names, the commands, the entry-point groups

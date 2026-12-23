@@ -621,6 +621,18 @@ def _read(
     if not published:
         return contract.schema.empty_table()
     table = store.read_asof(name, at, filters=filters)
+    # a table published under an earlier MINOR lacks the nullable columns appended since (prices
+    # volume_exact before the first 1.2.0 row): null-filled, as open-data-store's reader does
+    for col in contract.columns:
+        if col.name not in table.column_names:
+            if not col.nullable:
+                raise ValueError(
+                    f"{name}: required column {col.name!r} of contract {contract.name} "
+                    f"{contract.version} is missing from the published table"
+                )
+            table = table.append_column(
+                pa.field(col.name, col.type, nullable=True), pa.nulls(table.num_rows, col.type)
+            )
     return table.select(contract.schema.names).cast(contract.schema)
 
 

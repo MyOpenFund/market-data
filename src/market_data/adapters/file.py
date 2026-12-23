@@ -1367,6 +1367,8 @@ class FileHistory:
         if "volume_basis" in contract.schema.names:
             basis = self.manifest.volume_basis
             cols["volume_basis"] = pa.nulls(n, _S) if basis is None else _const(basis, n, _S)
+        if "volume_exact" in contract.schema.names:  # prices 1.2.0: the export's whole shares
+            cols["volume_exact"] = pc.cast(cols["volume"], pa.float64())
         return pa.table(cols, schema=contract.schema)
 
     def _cached(self, name: str, build: Callable[[], pa.Table]) -> pa.Table:

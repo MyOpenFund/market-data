@@ -679,6 +679,12 @@ class, region, legal form, issuer, index tracked, futures-based), never a price.
   otherwise. Volumes carry `volume_basis`: Massive counts a 23-hour day from 2026-12-07
   (`extended_23h`), unknown before; a history file states its own (manifest `volume_basis`).
   Volumes of two bases do not compare: lag volume features at a change.
+- **Exact volumes (open-data-store `prices` 1.2.0).** Next to the whole-share `volume`
+  (`MOF_MARKET_VOLUME_ROUNDING`), each row carries `volume_exact`, the volume as the source sent
+  it (fractional shares kept; a history file's whole shares as they are; null without a volume).
+  A revision of the exact volume alone is a correction (a row at the fetch time). Installed with an
+  open-data-store whose `prices` is 1.1.0, nothing changes: no such column, no extra row. An
+  adapter's `parse` may leave the raw `volume_exact` column out (nulls).
 
 ## History-file format
 
