@@ -43,10 +43,13 @@ Rules
       re-dates, closes or replaces a published window. For a series without published
       windows it is not mapped (``ambiguous``) when another series of the same source claims
       it (``openfigi_shared``; claimants: this run's observations and OpenFIGI answers, the
-      published open mapping rows of ``existing`` and the manual targets) or when the series'
-      span ended more than ``max_openfigi_age_days`` (default 30) before the load date
-      (``openfigi_stale``: the symbol may name someone else now). For a series with published
-      windows: when it names the instrument of the newest published window and is neither
+      published open mapping rows of ``existing`` and the manual targets; not a rename's
+      predecessor: an observing series of a non-export source, with ``spans`` given, without a
+      span, a published window or a manual row, whose every window of that composite ended at
+      or before the load date, the old ticker of a renamed company on the inactive list)
+      or when the series' span ended more than ``max_openfigi_age_days`` (default 30) before
+      the load date (``openfigi_stale``: the symbol may name someone else now). For a series with
+      published windows: when it names the instrument of the newest published window and is neither
       shared nor stale, it may only extend that window's end to this run's span end;
       otherwise nothing changes and the series is reported (``openfigi_changed`` when it names
       another instrument, else ``openfigi_shared`` / ``openfigi_stale``). Only a window the
@@ -969,9 +972,24 @@ def build_mapping(
     for c, inst in ids.by_composite.items():
         composites_of[inst].add(c)
     claims: dict[tuple[str, str], set[Series]] = defaultdict(set)
+
+    def predecessor(s: Series, windows: list[Window]) -> bool:
+        """A renamed company's old ticker: listed, never priced, every window of the composite
+        closed at or before the load date. It is no claimant (spans given, a non-export source,
+        no published window, no manual row): only certainty lifts a claim."""
+        return (
+            spans is not None
+            and s not in span_of
+            and s[0] not in export_dated
+            and s not in manual_series
+            and not _published_windows(prior, f"{s[0]}:{s[1]}", s[0])
+            and all(end is not None and end <= load_date for _, end in windows)
+        )
+
     for s, cands in observed.items():
         for c in cands:
-            claims[(s[0], c)].add(s)
+            if not predecessor(s, cands[c]):
+                claims[(s[0], c)].add(s)
     for s, cands in from_figi.items():
         if s not in observed and s not in manual_series:
             for c in cands:

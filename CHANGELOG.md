@@ -37,6 +37,14 @@
   ticker is in Massive's inactive list keeps its place while the newest active list still carries
   it (its composite FIGI under any ticker, or its ticker without one), and when there is no active
   list: its missing sessions degrade the night (`unmapped` or `missing`).
+- **Fix: a renamed company's old ticker no longer blocks its new one** (`openfigi_shared`). An
+  old ticker on Massive's inactive list carries the composite FIGI of its successor; listed, never
+  priced (no span, no published window, no manual row) and delisted at or before the load date, it
+  is no claimant of that composite any more, so the live ticker maps. Anything less certain (a
+  priced old ticker, a delisting still ahead, no delisting date, no spans) still claims. Migration:
+  the reviewed `manual` rows written for renames (71 on 2026-12-02) can be removed from the manual
+  mapping file after this release; the next `map` or `daily` closes them and maps the live tickers
+  from their spans.
 - **Index compositions from Wikipedia.** New command **`market-data compositions`**: the members of
   the S&P 500 and the Nasdaq-100 since 2015, dated, checked (dated changes against the list of
   members) and linked to instruments, without any private export. New source `wikipedia` (CC BY-SA

@@ -2082,3 +2082,148 @@ def test_qualified_ticker_follows_its_instrument_into_death():
         (date(2005, 1, 3), date(2015, 5, 30), "openfigi"),
         (END, END, "openfigi"),
     ]
+
+
+# --- rename predecessor: a closed, unpriced old ticker no longer claims the composite -----------
+# Massive lists a renamed company's old ticker on the inactive list with the composite FIGI of
+# the new one and a delisting date. Priced never, closed before the load: it is not a claimant,
+# so the live ticker's present-time composite maps it. Anything less certain still claims.
+
+OLD_END = date(2022, 6, 10)  # the old ticker's delisted_utc + 1 day (its window's end)
+
+
+def renamed(*extra: dict, old_end=OLD_END) -> pa.Table:
+    return observations(
+        ob("massive", "NEW", "composite_figi", CY),
+        ob("massive", "NEW", "ticker", "NEW"),
+        ob("massive", "OLD", "composite_figi", CY, None, old_end),
+        ob("massive", "OLD", "ticker", "OLD", None, old_end),
+        *extra,
+    )
+
+
+LIVE = spans(("massive", "NEW", date(2022, 6, 10), END))
+
+
+def test_closed_unpriced_predecessor_does_not_claim():
+    got = build(renamed(), spans=LIVE)
+    assert report(got.ambiguous) == {}
+    y = instrument_of(got.identifiers, CY)
+    assert [
+        (r["instrument_id"], r["valid_date"], r["valid_to"])
+        for r in mapping_rows(got, "massive:NEW")
+    ] == [(y, date(2022, 6, 10), END + timedelta(days=1))]
+    assert not mapping_rows(got, "massive:OLD")  # the old ticker is listed, never priced
+    assert report(got.listed_not_priced)[("massive", "OLD")]["reason"] == "listed_not_priced"
+    # its ticker label never lands on the instrument
+    assert not rows_of(got.identifiers, id_scheme="ticker", id_value="OLD")
+    m = symbol_mappings(got.identifiers)
+    assert resolve(m, "massive:NEW", date(2024, 5, 31)) == y
+
+
+def test_two_closed_predecessors_do_not_claim():
+    older = ob("massive", "OLDER", "composite_figi", CY, date(2001, 1, 2), date(2015, 3, 2))
+    got = build(renamed(older), spans=LIVE)
+    assert report(got.ambiguous) == {}
+    assert mapping_rows(got, "massive:NEW")
+
+
+def test_closed_predecessor_leaves_two_live_claimants_shared():
+    other = ob("massive", "NEW2", "composite_figi", CY)
+    sp = spans(
+        ("massive", "NEW", date(2022, 6, 10), END), ("massive", "NEW2", date(2023, 1, 3), END)
+    )
+    got = report(build(renamed(other), spans=sp).ambiguous)
+    assert {k[1]: r["reason"] for k, r in got.items()} == {
+        "NEW": "openfigi_shared",
+        "NEW2": "openfigi_shared",
+    }
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["priced", "delisting_ahead", "delisted_at_load", "open_window", "no_spans", "manual"],
+)
+def test_predecessor_still_claims_when_not_certainly_dead(case):
+    kw: dict = {"spans": LIVE}
+    obs = renamed()
+    if case == "priced":  # the old ticker has a span: a series, not a listing
+        kw["spans"] = spans(
+            ("massive", "NEW", date(2022, 6, 10), END),
+            ("massive", "OLD", date(2001, 1, 2), date(2022, 6, 9)),
+        )
+    elif case == "delisting_ahead":  # a delisting announced for after the load
+        obs = renamed(old_end=LOAD.date() + timedelta(days=30))
+    elif case == "delisted_at_load":  # the window ends the day after the load date: open at it
+        obs = renamed(old_end=LOAD.date() + timedelta(days=1))
+    elif case == "open_window":  # on the list without a delisting (a when-issued line)
+        obs = renamed(old_end=None)
+    elif case == "no_spans":  # whether the old ticker is priced cannot be known
+        kw.pop("spans")
+    elif case == "manual":  # a reviewed row names the old ticker
+        kw["manual"] = pa.Table.from_pylist(
+            [
+                {
+                    "source_code": "massive",
+                    "source_symbol": "OLD",
+                    "instrument_id": None,
+                    "composite_figi": CX,
+                    "valid_date": date(2001, 1, 2),
+                    "valid_to": OLD_END,
+                    "link_reason": None,
+                }
+            ],
+            schema=MANUAL_SCHEMA,
+        )
+    got = report(build(obs, **kw).ambiguous)
+    assert got[("massive", "NEW")]["reason"] == "openfigi_shared"
+
+
+def test_predecessor_window_ending_on_the_load_date_is_closed():
+    got = build(renamed(old_end=LOAD.date()), spans=LIVE)
+    assert report(got.ambiguous) == {}
+
+
+def test_predecessor_priced_in_an_earlier_run_still_claims():
+    first = build(renamed(), spans=spans(("massive", "OLD", date(2001, 1, 2), date(2022, 6, 9))))
+    assert mapping_rows(first, "massive:OLD")  # priced then: mapped over its own window
+    # its published window is a claim across runs, whatever this run's spans say
+    second = build(renamed(), spans=LIVE, existing=first.identifiers, load_time=LATER)
+    assert report(second.ambiguous)[("massive", "NEW")]["reason"] == "openfigi_shared"
+
+
+def test_predecessor_with_one_open_window_of_the_composite_still_claims():
+    back = ob("massive", "OLD", "composite_figi", CY, date(2023, 1, 3))  # the old ticker came back
+    got = report(build(renamed(back), spans=LIVE).ambiguous)
+    assert got[("massive", "NEW")]["reason"] == "openfigi_shared"
+
+
+def test_predecessor_rule_is_stable_across_runs():
+    first = build(renamed(), spans=LIVE)
+    later = spans(("massive", "NEW", date(2022, 6, 10), END + timedelta(days=3)))
+    second = build(renamed(), spans=later, existing=first.identifiers, load_time=LATER)
+    assert report(second.ambiguous) == {} and second.minted == ()
+    rows = mapping_rows(second, "massive:NEW")
+    assert [(r["valid_date"], r["valid_to"]) for r in rows] == [
+        (date(2022, 6, 10), END + timedelta(days=4))  # only the end grows
+    ]
+
+
+def test_export_dated_predecessor_still_claims():
+    # a history file's labels are dated at its export: a closed one is no proof of a rename
+    figi = figi_results(
+        [("private_history", "NEW")], [{"data": [{"figi": CY, "compositeFIGI": CY}]}]
+    )
+    obs = observations(ob("private_history", "OLD", "composite_figi", CY, None, OLD_END))
+    sp = spans(("private_history", "NEW", date(2022, 6, 10), END))
+    got = report(build(obs, figi, spans=sp).ambiguous)
+    assert got[("private_history", "NEW")]["reason"] == "openfigi_shared"
+
+
+def test_predecessor_priced_under_another_composite_still_claims():
+    # published on another instrument: once priced, never a mere listing, whatever it names now
+    once = observations(ob("massive", "OLD", "composite_figi", CX, date(2001, 1, 2), OLD_END))
+    first = build(once, spans=spans(("massive", "OLD", date(2001, 1, 2), date(2022, 6, 9))))
+    assert mapping_rows(first, "massive:OLD")
+    second = build(renamed(), spans=LIVE, existing=first.identifiers, load_time=LATER)
+    assert report(second.ambiguous)[("massive", "NEW")]["reason"] == "openfigi_shared"
