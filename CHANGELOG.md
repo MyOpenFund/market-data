@@ -37,6 +37,23 @@
   ticker is in Massive's inactive list keeps its place while the newest active list still carries
   it (its composite FIGI under any ticker, or its ticker without one), and when there is no active
   list: its missing sessions degrade the night (`unmapped` or `missing`).
+- **Fix: the old ticker of a company renamed before the archive starts no longer blocks its new
+  one** (`openfigi_shared`). Massive's inactive list carries the old ticker with the composite FIGI
+  of the live one. When the old ticker is listed but never priced (no span, no open published
+  window, no manual row) and every sighting of that composite ended strictly before the UTC load
+  date (`delisted_utc` + 1 day at or before it), it no longer claims the composite, so the live
+  ticker maps. Anything less certain still claims: an old ticker priced now or in an earlier run, a
+  delisting still ahead, a sighting without a delisting date (such as `BF.Bw`), the same composite
+  also on the active list, an export source, a run without spans. Only composite sightings count:
+  an old ticker also on the active list without a composite FIGI there no longer claims. Limits: a rename that happens
+  while both tickers are in the archive is still blocked, and so is a rename whose old ticker's
+  sessions are backfilled later (the published window stays; the live one stops growing). Those
+  still need a reviewed `manual` row; a rule for them is a separate decision.
+  Migration (the 71 rename rows of 2026-12-02): remove a `manual` row only after a dry-run `map`
+  with that row removed shows its series mapped on the same `instrument_id`, with no instrument
+  minted and no `openfigi_shared`, and only where the row's `valid_date` is the series' span start
+  (a later date was a reviewed cut). The run that is given
+  the file closes the removed rows; a run without `MOF_MARKET_MANUAL_MAPPING` keeps them in force.
 - **Index compositions from Wikipedia.** New command **`market-data compositions`**: the members of
   the S&P 500 and the Nasdaq-100 since 2015, dated, checked (dated changes against the list of
   members) and linked to instruments, without any private export. New source `wikipedia` (CC BY-SA
