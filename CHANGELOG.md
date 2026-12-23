@@ -7,7 +7,9 @@
   (`market_data.api.__all__`), the 0.3.0 ETF catalogue names, the commands, the entry-point groups
   and the environment names the NAS stack sets. `tests/test_public_api.py` fails CI when a listed
   name goes, a call its users make is no longer accepted, a constant changes value, an error
-  changes base, or a command, entry point or environment name goes.
+  changes base, an attribute, output column or message the MCP reads changes, or a command, entry
+  point or environment name goes. Two private helpers the MCP calls (`api._resolve_inputs`,
+  `api._read`) are listed and flagged: held to the same promise until a public resolver exists.
 - **ETF catalogue `mof_etf_v1`** (package data): 120 US-listed benchmark ETFs, public facts only.
   New command **`market-data profiles`** checks each entry against SEC N-CEN, the SEC
   series/class and ticker files, EDGAR forms and OpenFIGI, and lands `instrument_profiles`,
