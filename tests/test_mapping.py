@@ -2249,6 +2249,8 @@ def test_backfill_of_the_old_ticker_blocks_the_live_one_again():
     )
     second = build(renamed(), spans=deeper, existing=first.identifiers, load_time=LATER)
     assert report(second.ambiguous)[("massive", "NEW")]["reason"] == "openfigi_shared"
+    assert not mapping_rows(second, "massive:NEW")  # the live window stops growing
+    assert report(second.unresolved)[("massive", "NEW")]["reason"] == "uncovered_span"
     m = symbol_mappings(pa.concat_tables([first.identifiers, second.identifiers]))
     y = instrument_of(first.identifiers, CY)
     assert resolve(m, "massive:NEW", END) == y  # kept as published, never withdrawn
