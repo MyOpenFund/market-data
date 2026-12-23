@@ -44,9 +44,10 @@ Rules
       windows it is not mapped (``ambiguous``) when another series of the same source claims
       it (``openfigi_shared``; claimants: this run's observations and OpenFIGI answers, the
       published open mapping rows of ``existing`` and the manual targets; not a rename's
-      predecessor: an observing series of a non-export source, with ``spans`` given, without a
-      span, a published window or a manual row, whose every window of that composite ended at
-      or before the load date, the old ticker of a renamed company on the inactive list)
+      predecessor, the old ticker of a renamed company on the inactive list: an observing
+      series of a non-export source, with ``spans`` given, without a span, an open published
+      window or a manual row, whose every sighting of that composite ended at or before the
+      load date)
       or when the series' span ended more than ``max_openfigi_age_days`` (default 30) before
       the load date (``openfigi_stale``: the symbol may name someone else now). For a series with
       published windows: when it names the instrument of the newest published window and is neither
@@ -960,6 +961,8 @@ def build_mapping(
         if r["id_scheme"] == "composite_figi":
             seen = observed[(r["source_code"], r["source_symbol"])][r["id_value"]]
             seen.append((r["valid_date"], r["valid_to"]))
+    # every sighting as observed, before the merge drops an undated one next to a dated window
+    sighted = {s: {c: list(w) for c, w in cands.items()} for s, cands in observed.items()}
     for cands in observed.values():
         for c in cands:
             cands[c] = _merge(cands[c])
@@ -973,22 +976,23 @@ def build_mapping(
         composites_of[inst].add(c)
     claims: dict[tuple[str, str], set[Series]] = defaultdict(set)
 
-    def predecessor(s: Series, windows: list[Window]) -> bool:
-        """A renamed company's old ticker: listed, never priced, every window of the composite
-        closed at or before the load date. It is no claimant (spans given, a non-export source,
-        no published window, no manual row): only certainty lifts a claim."""
+    def predecessor(s: Series, c: str) -> bool:
+        """A renamed company's old ticker: listed, never priced, every sighting of the composite
+        ended at or before the load date (an undated one, even next to a dated window, keeps
+        the claim). It is no claimant (spans given, a non-export source, no open published
+        window, no manual row): only certainty lifts a claim."""
         return (
             spans is not None
             and s not in span_of
             and s[0] not in export_dated
             and s not in manual_series
             and not _published_windows(prior, f"{s[0]}:{s[1]}", s[0])
-            and all(end is not None and end <= load_date for _, end in windows)
+            and all(end is not None and end <= load_date for _, end in sighted[s][c])
         )
 
     for s, cands in observed.items():
         for c in cands:
-            if not predecessor(s, cands[c]):
+            if not predecessor(s, c):
                 claims[(s[0], c)].add(s)
     for s, cands in from_figi.items():
         if s not in observed and s not in manual_series:

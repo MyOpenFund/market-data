@@ -1,7 +1,7 @@
 import json
 import re
 import shutil
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pyarrow as pa
@@ -2227,3 +2227,122 @@ def test_predecessor_priced_under_another_composite_still_claims():
     assert mapping_rows(first, "massive:OLD")
     second = build(renamed(), spans=LIVE, existing=first.identifiers, load_time=LATER)
     assert report(second.ambiguous)[("massive", "NEW")]["reason"] == "openfigi_shared"
+
+
+# --- rename predecessor, review: what still blocks, and the migration off the manual rows -------
+
+
+def test_predecessor_on_both_lists_still_claims():
+    # closed on the inactive list, undated on the active one: a live listing states the composite
+    live = ob("massive", "OLD", "composite_figi", CY)
+    got = report(build(renamed(live), spans=LIVE).ambiguous)
+    assert got[("massive", "NEW")]["reason"] == "openfigi_shared"
+
+
+def test_backfill_of_the_old_ticker_blocks_the_live_one_again():
+    # known limit: once the archive holds the old ticker's sessions it is priced, so it claims
+    first = build(renamed(), spans=LIVE)
+    assert mapping_rows(first, "massive:NEW")
+    deeper = spans(
+        ("massive", "NEW", date(2022, 6, 10), END + timedelta(days=3)),
+        ("massive", "OLD", date(2001, 1, 2), date(2022, 6, 9)),
+    )
+    second = build(renamed(), spans=deeper, existing=first.identifiers, load_time=LATER)
+    assert report(second.ambiguous)[("massive", "NEW")]["reason"] == "openfigi_shared"
+    m = symbol_mappings(pa.concat_tables([first.identifiers, second.identifiers]))
+    y = instrument_of(first.identifiers, CY)
+    assert resolve(m, "massive:NEW", END) == y  # kept as published, never withdrawn
+
+
+def test_live_ticker_known_through_openfigi_only():
+    figi = figi_results([("massive", "NEW")], [{"data": [{"figi": CY, "compositeFIGI": CY}]}])
+    obs = observations(ob("massive", "OLD", "composite_figi", CY, None, OLD_END))
+    got = build(obs, figi, spans=LIVE)
+    assert report(got.ambiguous) == {}
+    assert mapping_rows(got, "massive:NEW")
+
+
+def test_load_date_is_the_utc_date():
+    # 00:30 in Paris on June 3 is June 2 in UTC: a window ending June 3 is open at the load
+    paris = datetime(2024, 6, 3, 0, 30, tzinfo=timezone(timedelta(hours=2)))
+    got = build(renamed(old_end=date(2024, 6, 3)), spans=LIVE, load_time=paris)
+    assert report(got.ambiguous)[("massive", "NEW")]["reason"] == "openfigi_shared"
+    assert (
+        report(build(renamed(old_end=date(2024, 6, 2)), spans=LIVE, load_time=paris).ambiguous)
+        == {}
+    )
+
+
+def history_seed():
+    """The live company's instrument, published from a history file (as on the NAS)."""
+    obs = observations(ob("private_history", "t_y", "composite_figi", CY, None, END))
+    return build(obs, spans=spans(("private_history", "t_y", date(2010, 1, 4), END)))
+
+
+def manual_new(instrument_id: str, start: date) -> pa.Table:
+    row = {
+        "source_code": "massive",
+        "source_symbol": "NEW",
+        "instrument_id": instrument_id,
+        "composite_figi": None,
+        "valid_date": start,
+        "valid_to": None,
+        "link_reason": None,
+    }
+    return pa.Table.from_pylist([row], schema=MANUAL_SCHEMA)
+
+
+def test_removing_the_manual_row_maps_the_live_ticker_on_the_same_instrument():
+    # before the rule: the live ticker is shared, a reviewed manual row maps it
+    seed = history_seed()
+    y = instrument_of(seed.identifiers, CY)
+    first = build(
+        renamed(),
+        spans=LIVE,
+        existing=seed.identifiers,
+        load_time=LATER,
+        manual=manual_new(y, date(2022, 6, 10)),
+    )
+    assert [r["source_code"] for r in mapping_rows(first, "massive:NEW")] == ["manual"]
+    both = pa.concat_tables([seed.identifiers, first.identifiers])
+    # the row removed from the file (an empty table: the file is the whole truth)
+    later = LATER + timedelta(days=1)
+    second = build(
+        renamed(),
+        spans=LIVE,
+        existing=both,
+        load_time=later,
+        manual=manual_new(y, date(2022, 6, 10)).slice(0, 0),
+    )
+    assert second.minted == () and report(second.ambiguous) == {}
+    rows = mapping_rows(second, "massive:NEW")
+    assert {(r["source_code"], r["valid_date"], r["valid_to"]) for r in rows} == {
+        ("manual", date(2022, 6, 10), date(2022, 6, 10)),  # closed: an empty window
+        ("massive", date(2022, 6, 10), END + timedelta(days=1)),
+    }
+    m = symbol_mappings(pa.concat_tables([both, second.identifiers]))
+    assert resolve(m, "massive:NEW", END) == y
+
+
+def test_removing_the_manual_row_while_the_old_ticker_is_priced_leaves_a_gap():
+    # why the migration is a dry run first: a priced old ticker still claims
+    seed = history_seed()
+    y = instrument_of(seed.identifiers, CY)
+    priced = spans(
+        ("massive", "NEW", date(2022, 6, 10), END),
+        ("massive", "OLD", date(2001, 1, 2), date(2022, 6, 9)),
+    )
+    first = build(
+        renamed(),
+        spans=priced,
+        existing=seed.identifiers,
+        load_time=LATER,
+        manual=manual_new(y, date(2022, 6, 10)),
+    )
+    both = pa.concat_tables([seed.identifiers, first.identifiers])
+    later = LATER + timedelta(days=1)
+    empty = manual_new(y, date(2022, 6, 10)).slice(0, 0)
+    second = build(renamed(), spans=priced, existing=both, load_time=later, manual=empty)
+    assert report(second.ambiguous)[("massive", "NEW")]["reason"] == "openfigi_shared"
+    m = symbol_mappings(pa.concat_tables([both, second.identifiers]))
+    assert resolve(m, "massive:NEW", END) is None
