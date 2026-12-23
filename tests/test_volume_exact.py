@@ -192,6 +192,17 @@ def test_history_file_negative_volume_gives_no_exact_volume(tmp_path, contract):
         assert all(e is None or e >= 0 for e in got.values())
 
 
+def test_history_file_volume_past_2_53_is_the_nearest_float(tmp_path, contract):
+    path = csv_export(tmp_path)
+    big = 2**53 + 1
+    edit_csv(path, "prices_daily.csv", "2020-01-30,100.0,1000,", f"2020-01-30,100.0,{big},")
+    t = history(path).prices()
+    if contract is PRICES_1_2:
+        # the export reads volumes as floats first: the row holds 2**53, and the cast never fails
+        (row,) = [r for r in t.to_pylist() if r["volume"] == 2**53]
+        assert row["volume_exact"] == float(2**53)
+
+
 class _Store:
     """A store whose published prices predate volume_exact (published under 1.1.0)."""
 

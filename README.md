@@ -687,7 +687,10 @@ class, region, legal form, issuer, index tracked, futures-based), never a price.
   1.1.0, nothing changes. An adapter's `parse` may leave the raw `volume_exact` column out
   (nulls), but should not start filling it later for payloads already published on a store
   first approved at 1.2.0: the same rows with a value over a published NULL are refused there
-  (`conflicting_republish`).
+  (`conflicting_republish`). "The row it came with" is the first sighting in the raw archive's
+  order, so the archive must only grow forward in time: a fetch stamped earlier than one already
+  built, or a kept-out rule relaxed for payloads already published, can change it, which the store
+  refuses as a `conflicting_republish`.
 
 ## History-file format
 
