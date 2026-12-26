@@ -1022,6 +1022,9 @@ def _night_refused_today(w, now: datetime):
     """The night at ``now`` whose newest due session Massive refuses as "today's data"."""
     newest = w.cal.due[-1]
     assert newest == now.astimezone(ZoneInfo("America/New_York")).date()
+    # the catch-up on a pinned clock too (Massive's plan window is measured from it), earlier
+    # than the night's: one archive stamp per fetch
+    w.massive.now = _new_york(newest, 9)
     w.catch_up(w.cal.due[-2])
     w.massive.today_refused = {newest}
     w.massive.now = now

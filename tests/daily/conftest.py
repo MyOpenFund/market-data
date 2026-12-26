@@ -97,7 +97,7 @@ class Calendar:
     (default: the real time; a test pins it to stay off the real date)."""
 
     def __init__(self, now: datetime | None = None) -> None:
-        now = now or datetime.now(UTC)
+        now = datetime.now(UTC) if now is None else now
         self.now = now
         cal = sessions("XNYS", now.date() - timedelta(days=130), now.date())
         self.due: list[date] = [
@@ -118,7 +118,7 @@ class Calendar:
 
     def delay_until(self, day: date) -> timedelta:
         """A publication delay making ``day`` the newest due session (whole minutes)."""
-        gap = datetime.now(UTC) - self.close_utc[day]
+        gap = self.now - self.close_utc[day]
         return timedelta(minutes=int(gap.total_seconds() // 60) - 1)
 
 
