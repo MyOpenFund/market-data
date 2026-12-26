@@ -64,7 +64,7 @@ in `.env.example` and described in the main README.
 
 ## Image
 
-The store version is a build argument, `OPEN_DATA_STORE_VERSION` (default `0.5.0`), used as a pip
+The store version is a build argument, `OPEN_DATA_STORE_VERSION` (default `0.6.0`), used as a pip
 constraint: it must equal the store stack's version. `pg_dump` is `postgresql-client-16` from the
 PGDG repository, so dumps restore with the store stack's `postgres:16` tools.
 
