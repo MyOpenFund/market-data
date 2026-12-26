@@ -8,6 +8,7 @@ from __future__ import annotations
 import csv
 from collections import Counter
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import httpx
 import pyarrow.compute as pc
@@ -1218,3 +1219,62 @@ def test_renamed_catalogue_etf_stays_in_the_verdict(daily_world, monkeypatch, re
         assert gaps == [(instrument, last.isoformat(), "unmapped")]
     else:
         assert (result.outcome, gaps) == ("ok", [])
+
+
+def _publish_report(**kw):
+    """A publisher report's counted fields (the record reads attributes only)."""
+    base = dict(
+        published=[{"rows": 3}],
+        skipped_duplicates=[],
+        skipped_rows=2,
+        quarantined=[],
+        errors=[],
+        left_pending={},
+    )
+    return SimpleNamespace(**{**base, **kw})
+
+
+def test_dropped_enrichments_are_counted_in_the_publish_record():
+    # open-data-store 0.6.0: a re-emitted row whose volume_exact the store could not add over a
+    # published NULL; report only, the run's outcome is not changed by it
+    rec = run_module._Record()
+    rep = _publish_report(
+        dropped_enrichments=[
+            {"batch_id": "b1", "contract": "prices", "rows": 4, "columns": ["volume_exact"]},
+            {"batch_id": "b2", "contract": "prices", "rows": 1, "columns": ["volume_exact"]},
+        ]
+    )
+    rec.published(rep)
+    rec.published(rep)
+    assert rec.publish["dropped_volume_exact"] == 10
+    assert rec.publish["skipped_rows"] == 4
+
+
+def test_no_dropped_enrichment_adds_no_count():
+    rec = run_module._Record()
+    rec.published(_publish_report())  # open-data-store 0.5: no such field
+    rec.published(_publish_report(dropped_enrichments=[]))
+    assert not any(k.startswith("dropped_") for k in rec.publish)
+
+
+def test_report_carries_dropped_enrichment_counts(daily_world, monkeypatch):
+    # what open-data-store 0.6.0 adds to a publish reaches the daily report, which validates
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+    real = run_module._Record.published
+    drop = _publish_report(
+        published=[],
+        skipped_rows=0,
+        dropped_enrichments=[
+            {"batch_id": "b", "contract": "prices", "rows": 1, "columns": ["volume_exact"]}
+        ],
+    )
+
+    def with_drop(self, rep):
+        real(self, rep)
+        real(self, drop)
+
+    monkeypatch.setattr(run_module._Record, "published", with_drop)
+    result = w.run()
+    assert (result.outcome, result.exit_code) == ("ok", 0)
+    assert _report(w)["publish"]["dropped_volume_exact"] >= 1

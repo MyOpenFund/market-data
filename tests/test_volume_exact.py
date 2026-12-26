@@ -226,3 +226,28 @@ def test_reading_a_store_without_a_required_column_is_a_clear_error():
     old = PRICES_1_1.schema.empty_table().drop_columns(["close"])
     with pytest.raises(ValueError, match="close"):
         api._read(_Store(old), PRICES_1_2, datetime(2026, 12, 1, tzinfo=UTC))
+
+
+@pytest.mark.parametrize("stated", [-1.0, float("nan"), float("inf"), float("-inf")])
+def test_an_impossible_exact_volume_from_an_adapter_becomes_null(arc, contract, stated):  # noqa: F811
+    # a third-party adapter's value the store's volume_exact_range would refuse, batch and all
+    put(
+        arc,
+        [
+            bar("AAA", "2026-01-05", 10.0, volume=100, volume_exact=stated),
+            bar("BBB", "2026-01-05", 20.0, volume=200, volume_exact=200.5),
+        ],
+        utc(2026, 1, 6, 2),
+    )
+    res = build_prices(arc, FakeAdapter(), ["AAA", "BBB"])
+    assert sorted(res.table["source_symbol"].to_pylist()) == ["AAA", "BBB"]
+    assert sorted(res.table["volume"].to_pylist()) == [100, 200]
+    if contract is PRICES_1_2:
+        by = dict(
+            zip(
+                res.table["source_symbol"].to_pylist(),
+                res.table["volume_exact"].to_pylist(),
+                strict=True,
+            )
+        )
+        assert by == {"AAA": None, "BBB": 200.5}
