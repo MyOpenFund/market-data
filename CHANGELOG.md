@@ -2,6 +2,13 @@
 
 ## 0.3.0 (unreleased)
 
+- **`market-data repair`**: change wrong stored prices or actions, once. `repair draft` turns orders
+  (a price series, a range, a factor) into a private CSV of changed values and refuses a scale that
+  does not show on the price grid, a range a day off, a ticker without its instrument and series;
+  `repair apply --file F --sha256 H` checks every old value against the store, exactly, and lands
+  the new rows known from that instant (a read at an earlier date still gives the old value);
+  `repair verify` says the store holds them. A second application is refused. Removing a row is not
+  possible yet. See the README.
 - **`volume_exact` on every price row** once open-data-store's `prices` is 1.2.0: the volume as
   Massive or Tiingo sent it (fractional shares kept; a float, so an integer past 2**53 is the
   nearest one), a history file's whole shares (none for a negative volume); `volume` stays the
