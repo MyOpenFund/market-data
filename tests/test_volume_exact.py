@@ -236,12 +236,14 @@ def test_an_impossible_exact_volume_from_an_adapter_becomes_null(arc, contract, 
         [
             bar("AAA", "2026-01-05", 10.0, volume=100, volume_exact=stated),
             bar("BBB", "2026-01-05", 20.0, volume=200, volume_exact=200.5),
+            bar("CCC", "2026-01-05", 30.0, volume=300, volume_exact=None),
+            bar("DDD", "2026-01-05", 40.0, volume=400, volume_exact=1e30),
         ],
         utc(2026, 1, 6, 2),
     )
-    res = build_prices(arc, FakeAdapter(), ["AAA", "BBB"])
-    assert sorted(res.table["source_symbol"].to_pylist()) == ["AAA", "BBB"]
-    assert sorted(res.table["volume"].to_pylist()) == [100, 200]
+    res = build_prices(arc, FakeAdapter(), ["AAA", "BBB", "CCC", "DDD"])
+    assert sorted(res.table["source_symbol"].to_pylist()) == ["AAA", "BBB", "CCC", "DDD"]
+    assert sorted(res.table["volume"].to_pylist()) == [100, 200, 300, 400]
     if contract is PRICES_1_2:
         by = dict(
             zip(
@@ -250,4 +252,4 @@ def test_an_impossible_exact_volume_from_an_adapter_becomes_null(arc, contract, 
                 strict=True,
             )
         )
-        assert by == {"AAA": None, "BBB": 200.5}
+        assert by == {"AAA": None, "BBB": 200.5, "CCC": None, "DDD": 1e30}

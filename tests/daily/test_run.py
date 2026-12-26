@@ -1241,12 +1241,13 @@ def test_dropped_enrichments_are_counted_in_the_publish_record():
     rep = _publish_report(
         dropped_enrichments=[
             {"batch_id": "b1", "contract": "prices", "rows": 4, "columns": ["volume_exact"]},
-            {"batch_id": "b2", "contract": "prices", "rows": 1, "columns": ["volume_exact"]},
+            # rows lost any of the columns: the row total, never a count per column
+            {"batch_id": "b2", "contract": "prices", "rows": 1, "columns": ["volume_exact", "x"]},
         ]
     )
     rec.published(rep)
     rec.published(rep)
-    assert rec.publish["dropped_volume_exact"] == 10
+    assert rec.publish["dropped_enrichments"] == 10
     assert rec.publish["skipped_rows"] == 4
 
 
@@ -1254,7 +1255,7 @@ def test_no_dropped_enrichment_adds_no_count():
     rec = run_module._Record()
     rec.published(_publish_report())  # open-data-store 0.5: no such field
     rec.published(_publish_report(dropped_enrichments=[]))
-    assert not any(k.startswith("dropped_") for k in rec.publish)
+    assert "dropped_enrichments" not in rec.publish
 
 
 def test_report_carries_dropped_enrichment_counts(daily_world, monkeypatch):
@@ -1277,4 +1278,4 @@ def test_report_carries_dropped_enrichment_counts(daily_world, monkeypatch):
     monkeypatch.setattr(run_module._Record, "published", with_drop)
     result = w.run()
     assert (result.outcome, result.exit_code) == ("ok", 0)
-    assert _report(w)["publish"]["dropped_volume_exact"] >= 1
+    assert _report(w)["publish"]["dropped_enrichments"] >= 1

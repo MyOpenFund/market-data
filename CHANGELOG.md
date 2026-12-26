@@ -7,16 +7,15 @@
   nearest one), a history file's whole shares (none for a negative volume); `volume` stays the
   rounded integer. It rides with the row it came with and is never compared: decimals that move
   while the rounded volume stays the same make no correction row, no duplicate conflict and no
-  tie conflict. The
-  raw schema gains an optional `volume_exact` (an adapter may leave it out). `api` (notebooks, the
-  MCP) reads a store published before the column with it null. Release: together with the
+  tie conflict. The raw schema gains an optional `volume_exact` (an adapter may leave it out).
+  `api` (notebooks, the MCP) reads a store published before the column with it null. Release: together with the
   open-data-store release that carries `prices` 1.2.0, which an earlier market-data must not
   run against: on a store born at 1.2.0, its NULLs then this release's values for the same rows
   are a `conflicting_republish`. Cross-version batches are quarantined (open-data-store
   `docs/MIGRATION.md`); sessions published before do not gain the value (`dropped_enrichments`).
-  The daily report counts them under `publish` as `dropped_volume_exact` (shown, the night's
-  outcome unchanged). A negative or non-finite `volume_exact` stated by a third-party adapter
-  becomes null, so the store never refuses the whole batch for it.
+  The daily JSON report counts them under `publish` as `dropped_enrichments` (rows; the night's
+  outcome unchanged). A negative or non-finite `volume_exact` stated by an adapter becomes null,
+  so the store never refuses the whole batch for it.
 - **NAS recipe: the catalogue password goes through `PGPASSWORD`**, no longer in
   `OPEN_DATA_STORE_CATALOG` (as the store stack).
 - **`docs/PUBLIC_API.md` declares the whole public surface**: what myopenfund-mcp imports (the

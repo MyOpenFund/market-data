@@ -468,9 +468,8 @@ cells); the `gaps` (non-ok cells: instrument id, session, class, public ticker);
 degrading, reason `members_unresolved`); `calls` (fetches per provider, i.e. archived fetch
 results, plus `openfigi_jobs`, the OpenFIGI jobs sent; the map step line shows the same sent
 count as `openfigi_jobs` and the jobs offered as `openfigi_offered`); the publish counts (with
-`dropped_volume_exact`, the re-emitted rows whose `volume_exact` the store kept NULL over a
-published row, when there are any: shown, not degrading), the
-compositions, the precedence, the fallback plan, the notes, the step lines, `run` (wall-clock
+`dropped_enrichments` when there are any: re-emitted rows whose `volume_exact` the store kept
+NULL over a published row; in the JSON report only, not degrading), the compositions, the precedence, the fallback plan, the notes, the step lines, `run` (wall-clock
 `seconds` and the process's `peak_rss_mib`), and `composition_status` and `composition_changes`
 (per index, empty while `MOF_DAILY_COMPOSITIONS` is `off`).
 
@@ -686,15 +685,16 @@ class, region, legal form, issuer, index tracked, futures-based), never a price.
   it (fractional shares kept; a history file's whole shares; null without a volume, for a
   negative export volume, or for a negative or non-finite value an adapter states). It rides with
   the row it came with: decimals alone never make a correction row or a duplicate conflict. An
-  adapter's `parse` may leave the raw `volume_exact` column out
-  (nulls), but should not start filling it later for payloads already published on a store
+  adapter's `parse` may leave the raw `volume_exact` column out (nulls), but should not start filling it later for payloads already published on a store
   first approved at 1.2.0: the same rows with a value over a published NULL are refused there
   (`conflicting_republish`). "The row it came with" is the first sighting in the raw archive's
   order, so the archive must only grow forward in time: a fetch stamped earlier than one already
   built, or a kept-out rule relaxed for payloads already published, can change it, which the store
-  refuses as a `conflicting_republish`. The whole `prices` batch then waits in quarantine every
-  night the session is in the window. Way out: put the rule back as it was, or take the
-  earlier-stamped fetch out of the archive, so the first sighting is the published one again.
+  refuses as a `conflicting_republish`. The whole `prices` batch it is in is then quarantined
+  and the night ends in error, every night the session is rebuilt (the night's new sessions
+  included). Way out: put the rule back as it was, or move the earlier-stamped fetch out of the
+  archive (both of its files, `<stamp>-<sha12>.bin` and `.json`), so the first sighting is the
+  published one again; not if part of a split batch was already published from that fetch.
 
 ## History-file format
 
