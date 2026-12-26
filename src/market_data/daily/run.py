@@ -311,6 +311,14 @@ class _Record:
         for key, items in (("quarantined", rep.quarantined), ("errors", rep.errors)):
             if items:
                 self.publish[key] = self.publish.get(key, 0) + len(items)
+        # open-data-store 0.6.0: re-emitted rows that filled an added column (volume_exact) the
+        # store kept NULL over a published row. An entry's rows are those that lost any of its
+        # columns, so only the row total is exact. Report only: the outcome is unchanged.
+        dropped = sum(int(d.get("rows", 0)) for d in getattr(rep, "dropped_enrichments", ()))
+        if dropped:
+            self.publish["dropped_enrichments"] = (
+                self.publish.get("dropped_enrichments", 0) + dropped
+            )
         self.foreign_pending = sum(rep.left_pending.values())
 
 

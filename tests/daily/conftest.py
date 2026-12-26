@@ -93,10 +93,12 @@ def close(symbol: str, day: date) -> float:
 
 
 class Calendar:
-    """XNYS sessions whose close plus the default publication delay is already past."""
+    """XNYS sessions whose close plus the default publication delay is already past at ``now``
+    (default: the real time; a test pins it to stay off the real date)."""
 
-    def __init__(self) -> None:
-        now = datetime.now(UTC)
+    def __init__(self, now: datetime | None = None) -> None:
+        now = datetime.now(UTC) if now is None else now
+        self.now = now
         cal = sessions("XNYS", now.date() - timedelta(days=130), now.date())
         self.due: list[date] = [
             d
@@ -116,7 +118,7 @@ class Calendar:
 
     def delay_until(self, day: date) -> timedelta:
         """A publication delay making ``day`` the newest due session (whole minutes)."""
-        gap = datetime.now(UTC) - self.close_utc[day]
+        gap = self.now - self.close_utc[day]
         return timedelta(minutes=int(gap.total_seconds() // 60) - 1)
 
 
@@ -458,8 +460,10 @@ def publish(cfg: StoreConfig) -> int:
 
 
 @pytest.fixture
-def daily_world(tmp_path, monkeypatch) -> DailyWorld:
-    cal = Calendar()
+def daily_world(request, tmp_path, monkeypatch) -> DailyWorld:
+    """The daily world; parametrized indirectly with an aware datetime, its calendar's "now"
+    (default: the real time)."""
+    cal = Calendar(getattr(request, "param", None))
     paths = {k: tmp_path / k for k in ("archive", "reports", "store", "export")}
     cfg = StoreConfig(data_root=paths["store"], catalog=str(tmp_path / "meta.ducklake"))
     for c in (*MARKET_CONTRACTS, SOURCES):
