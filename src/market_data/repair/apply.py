@@ -23,6 +23,8 @@ from market_data.repair.file import (
 )
 
 Rows = dict[tuple, dict[str, Any]]
+# How a repair stamps its rows; no producer of prices or actions uses this basis
+REPAIR_BASIS = "load_time"
 
 
 def instruments_on(
@@ -112,7 +114,7 @@ def plan_repair(
                 **base,
                 "known_at": known_at,
                 "known_at_kind": "collected",
-                "known_at_basis": "load_time",
+                "known_at_basis": REPAIR_BASIS,
             }
         changed[line.row_key][line.field] = line.new_value
     if contract is TABLES["prices"]:

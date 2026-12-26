@@ -356,15 +356,19 @@ market-data repair verify --file my-repair.csv --sha256 HASH
 ```
 
 - **Kinds**: `scale` and `level` (prices × `factor`), `cash` and `spin` (an amount × `factor`, on a
-  `day`; `cash` also names its `action_type`), `basis` (an amount per old share), `split` (add a
-  missing one, `factor` new shares for one old). One table per file. A row cannot be removed.
+  `day`; `cash` also names its `action_type`), `basis` (an amount per old share, `action_type` named
+  too), `split` (add a missing one, `factor` new shares for one old). One table per file. A row
+  cannot be removed. `draft` needs `MOF_MARKET_REPORTS`, where it leaves its evidence.
 - **An order names its series and its instrument**, never a ticker alone: two companies can share
-  one. `as_of` is when you read the store: rows known since then refuse the order.
+  one. `as_of` is when you read the store: rows known since then refuse the order, and so does a row
+  a repair already wrote (`row_already_repaired`), unless the order says `"again": true`.
 - **A scale must show.** US closes are in 64ths, then in cents: they are off that grid before the
   repair and on it after, or the order is refused (`scale_not_shown`). The move across each end of the
-  range must shrink (`edge_not_closed`), and no day inside may look already right (`jump_inside`);
-  a day you have checked yourself goes in `reviewed_days`. The grid says nothing of a whole factor
-  (2, 8, 1/15), of another currency or of fewer than 30 closes (`grid_cannot_tell`): `evidence`, a
+  range must shrink, to about 25 % at most (`edge_not_closed`), and no day inside may look already
+  right (`jump_inside`); a split must show in the closes of its day (`split_not_shown`). A day you
+  have checked yourself goes in `reviewed_days`. The grid says nothing of a whole factor
+  (2, 8, 1/15), of another currency or of fewer than 30 closes (`grid_cannot_tell`), and a range that covers the
+  whole series has no end to judge (`no_edge`): `evidence`, a
   sentence kept as the reason of every line, takes its place. Another price series of the same
   instrument in the range must be named in `other_series` (`range_spans_series`).
 - **Applied once.** Refused as a whole when the file is not the one of the hash, when one old value is

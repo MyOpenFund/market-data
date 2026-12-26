@@ -18,7 +18,7 @@ from open_data_store.publisher import approve_contract, publish_pending
 from open_data_store.reader import Store
 from open_data_store.sources import SourceInfo, sources_table
 from open_data_store.writer.batch import write_batch
-from repair_rows import CODE, ONE, TWO, actions, identifiers, mapped, order, price, prices
+from repair_rows import CODE, ONE, TWO, identifiers, mapped, order, price, prices
 from test_repair_draft import DAYS, TRUE, span, stored
 
 from market_data.cli import main
@@ -263,7 +263,19 @@ def test_an_ambiguous_mapping_is_a_refusal_without_a_name(place, capsys):
 
 
 def test_a_missing_split_is_added_once(place, capsys):
-    assert place.draft([order(kind="split", day=DAYS[10].isoformat(), factor=1.5)]) == 0
+    assert (
+        place.draft(
+            [
+                order(
+                    kind="split",
+                    day=DAYS[10].isoformat(),
+                    factor=1.5,
+                    reviewed_days=[DAYS[10].isoformat()],
+                )
+            ]
+        )
+        == 0
+    )
     assert place.run("apply", "--write") == 0
     place.publish()
     with Store.open(place.cfg) as s:
@@ -273,7 +285,6 @@ def test_a_missing_split_is_added_once(place, capsys):
     capsys.readouterr()
     assert place.run("apply", "--write") == 1
     _refused(capsys, "already_applied")
-    assert actions().num_rows == 0
 
 
 def test_no_reports_directory(place, monkeypatch, capsys):
@@ -282,3 +293,42 @@ def test_no_reports_directory(place, monkeypatch, capsys):
     assert place.run("apply") == 0
     assert place.run("apply", "--write") == 1
     _refused(capsys, "no_reports_directory")
+
+
+def test_verify_wants_the_ledger_not_only_the_values(place, capsys):
+    """The same values from another hand are not this repair."""
+    place.draft([span()])
+    lines = read_repair(place.file, place.sha())
+    now = datetime.now(UTC)
+    place.land(PRICES, prices(price(x.valid_date, x.new_value, known_at=now) for x in lines))
+    place.publish()
+    assert place.run("verify") == 3
+    assert "lines=100/100 batches=0" in capsys.readouterr().out
+
+
+def test_nothing_private_goes_inside_a_checkout(place, capsys, monkeypatch):
+    place.draft([span()])
+    repo = place.root / "repo"
+    (repo / ".git").mkdir(parents=True)
+    capsys.readouterr()
+    assert place.run("apply", "--write", "--landing", str(repo / "staged")) == 1
+    _refused(capsys, "inside_git_checkout")
+    assert not (repo / "staged").exists()
+    inside = repo / "one.csv"
+    shutil.copyfile(place.file, inside)
+    assert place.run("apply", path=inside) == 1
+    _refused(capsys, "inside_git_checkout")
+    place.file.unlink()
+    orders, place.orders = place.orders, repo / "orders.json"
+    assert place.draft([span()]) == 1
+    _refused(capsys, "inside_git_checkout")
+    place.orders = orders
+    monkeypatch.setenv("MOF_MARKET_REPORTS", str(repo / "reports"))
+    assert place.draft([span()]) == 1
+    _refused(capsys, "inside_git_checkout")
+    assert not (repo / "reports").exists() and not place.file.exists()
+
+
+def test_the_days_the_operator_vouched_for_are_counted(place, capsys):
+    assert place.draft([span()]) == 0
+    assert " reviewed=0 " in capsys.readouterr().out

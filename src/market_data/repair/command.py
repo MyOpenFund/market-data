@@ -17,8 +17,9 @@ import argparse
 import contextlib
 import csv
 import fcntl
+import io
 import json
-import shutil
+import os
 import sys
 from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime
@@ -49,6 +50,7 @@ from market_data.repair.file import (
     checked_path,
     read_repair,
     refuse_git_checkout,
+    repair_bytes,
     write_repair,
 )
 
@@ -128,21 +130,25 @@ def _needed_reports(args: argparse.Namespace) -> Path:
     return path
 
 
-def _private(directory: Path, name: str, data: Any) -> None:
-    path = directory / name
-    path.write_text(json.dumps(data, indent=2, default=str) + "\n", encoding="utf-8")
-    path.chmod(0o600)
+def _private(directory: Path, name: str, raw: bytes) -> None:
+    with os.fdopen(
+        os.open(directory / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
+    ) as f:
+        f.write(raw)
+
+
+def _json(data: Any) -> bytes:
+    return (json.dumps(data, indent=2, default=str) + "\n").encode()
 
 
 def _save_refusals(reports: Path | None, run_id: str, refused: RepairRefused) -> None:
     if reports is None or not refused.lines:
         return
-    path = pipeline._run_dir(reports, run_id) / "refusals.csv"
-    with open(path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow(("line", "code", "detail"))
-        writer.writerows((n, refused.code, detail) for n, detail in refused.lines)
-    path.chmod(0o600)
+    out = io.StringIO(newline="")
+    writer = csv.writer(out)
+    writer.writerow(("line", "code", "detail"))
+    writer.writerows((n, refused.code, detail) for n, detail in refused.lines)
+    _private(pipeline._run_dir(reports, run_id), "refusals.csv", out.getvalue().encode())
 
 
 def _check(lines: list[RepairLine], sha256: str, cfg: StoreConfig, known_at: datetime) -> pa.Table:
@@ -159,7 +165,8 @@ def _check(lines: list[RepairLine], sha256: str, cfg: StoreConfig, known_at: dat
 def _apply(args: argparse.Namespace, run_id: str, reports: Path | None) -> str:
     cfg = StoreConfig.from_env()
     lines = read_repair(args.file, args.sha256)
-    landing = pipeline.landing_root(args.landing)
+    landing = refuse_git_checkout(pipeline.landing_root(args.landing))
+    refuse_git_checkout(cfg.landing)
     # a staged landing is pushed later: the store's own must be quiet too
     landings = list(dict.fromkeys((landing.resolve(), cfg.landing.resolve())))
 
@@ -181,8 +188,7 @@ def _apply(args: argparse.Namespace, run_id: str, reports: Path | None) -> str:
             held.enter_context(_locked(x / PUBLISHER_LOCK, "publisher_running"))
         batch = checked()
         run_dir = pipeline._run_dir(reports, run_id)
-        shutil.copyfile(args.file, run_dir / "repair.csv")
-        (run_dir / "repair.csv").chmod(0o600)
+        _private(run_dir, "repair.csv", repair_bytes(lines))
         ref = write_batch(
             TABLES[lines[0].table],
             batch,
@@ -199,7 +205,7 @@ def _apply(args: argparse.Namespace, run_id: str, reports: Path | None) -> str:
             "batch_id": ref.batch_id,
             "run_id": run_id,
         }
-        _private(run_dir, "record.json", record)
+        _private(run_dir, "record.json", _json(record))
     return f"landed table={lines[0].table} rows={ref.rows} lines={len(lines)} batch={ref.batch_id}"
 
 
@@ -242,12 +248,18 @@ def _draft(args: argparse.Namespace, run_id: str, reports: Path | None) -> tuple
             prices = _read(store, PRICES, wanted)
             actions = _read(store, CORPORATE_ACTIONS, wanted)
     result = draft(orders, prices, actions, identifiers)
-    _private(pipeline._run_dir(reports, run_id), "draft.json", result.evidence)
+    _private(pipeline._run_dir(reports, run_id), "draft.json", _json(result.evidence))
     if result.refused:
         codes = " ".join(f"{n}:{code}" for n, code in sorted(result.refused.items()))
         return f"refused orders={len(result.refused)}/{len(orders)} {codes}", EXIT_ERROR
     sha256 = write_repair(args.out, result.lines)
-    return f"written orders={len(orders)} lines={len(result.lines)} sha256={sha256}", EXIT_OK
+    looked = sum(
+        x["reviewed"]
+        for note in result.evidence
+        for x in (*note.get("edges", ()), *note.get("right_inside", ()))
+    )
+    text = f"written orders={len(orders)} lines={len(result.lines)} reviewed={looked}"
+    return f"{text} sha256={sha256}", EXIT_OK
 
 
 def run(args: argparse.Namespace) -> int:

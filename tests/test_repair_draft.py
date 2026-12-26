@@ -1,4 +1,4 @@
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from repair_rows import (
@@ -112,15 +112,51 @@ def test_right_days_forgotten_inside_the_range(factor, n):
     assert code(span(factor=factor, evidence="read by hand"), rows) == "jump_inside"
 
 
-def test_a_real_crash_inside_the_range_can_be_reviewed():
+@pytest.mark.parametrize("n", [1, 2])
+@pytest.mark.parametrize("factor", [1.07, 1.3, 1.62217, 0.61661, 0.8959])
+def test_right_days_forgotten_under_a_small_factor(factor, n):
+    """The right days multiplied can land on the grid by chance: the move in and out tells."""
+    for at in range(60, 140, 7):
+        rows = stored(factor)
+        for i in range(at, at + n):
+            rows[i] = price(DAYS[i], TRUE[i])
+        assert code(span(factor=factor), rows) == "jump_inside", at
+
+
+@pytest.mark.parametrize("factor", [F, 0.125])
+def test_a_real_crash_inside_the_range_is_the_shares_own(factor):
     rows = [
-        {**r, "close": round(TRUE[i] / 2, 2) / (F if i < HI else 1)} if i >= 100 else r
-        for i, r in enumerate(stored())
+        {**r, "close": round(round(TRUE[i] / 3, 2) / (factor if i < HI else 1), 4)}
+        if i >= 100
+        else r
+        for i, r in enumerate(stored(factor))
     ]
-    assert code(span(), rows) == "jump_inside"
-    assert run(span(reviewed_days=[DAYS[100].isoformat()]), rows).refused == {}
-    split = [action(DAYS[100], "split", ratio_old=1.0, ratio_new=2.0)]
-    assert run(span(), rows, split).refused == {}
+    assert run(span(factor=factor, evidence="read by hand"), rows).refused == {}
+
+
+def test_a_day_really_far_from_its_neighbours_is_for_the_operator():
+    """A whole factor: the grid cannot tell a real spike from a day already right."""
+    rows = stored(8.0)
+    rows[100] = price(DAYS[100], round(TRUE[100] * 4 / 8, 4))
+    o = span(factor=8.0, evidence="read by hand")
+    assert code(o, rows) == "jump_inside"
+    out = run({**o, "reviewed_days": [DAYS[100].isoformat()]}, rows)
+    assert out.refused == {}
+    day = DAYS[100].isoformat()
+    assert out.evidence[0]["right_inside"] == [{"first": day, "last": day, "reviewed": True}]
+
+
+@pytest.mark.parametrize("given, true", [(2 * F, F), (F / 2, F), (16.0, 8.0), (1 / 5, 1 / 15)])
+def test_a_wrong_multiple_of_the_right_factor(given, true):
+    o = span(factor=given, evidence="read by hand")
+    assert code(o, stored(true, digits=6)) in ("edge_not_closed", "scale_not_shown")
+
+
+def test_a_whole_series_has_no_edge_to_judge_the_factor():
+    rows = stored(F, 0, 200)
+    o = order(to=DAYS[-1].isoformat())
+    assert code(o, rows) == "no_edge"
+    assert run({**o, "evidence": "another source agrees"}, rows).refused == {}
 
 
 def test_a_split_on_the_edge_is_the_stores_own():
@@ -274,7 +310,7 @@ def test_actions_that_are_refused():
 
 
 def test_a_missing_split():
-    o = order(kind="split", day=DAY, factor=1.5)
+    o = order(kind="split", day=DAY, factor=1.5, reviewed_days=[DAY])
     assert [(x.change, x.field, x.new_value) for x in run(o).lines] == [
         ("add", "ratio_old", 1.0),
         ("add", "ratio_new", 1.5),
@@ -283,8 +319,68 @@ def test_a_missing_split():
     assert code(o, acts=there) == "row_exists"
 
 
+def test_a_split_must_show_in_the_closes():
+    day = DAYS[LO]
+    o = order(kind="split", day=day.isoformat(), factor=2.0)
+    fell = [price(d, c if i < LO else round(c / 2, 2)) for i, (d, c) in
+            enumerate(zip(DAYS, TRUE, strict=True))]  # fmt: skip
+    assert run(o, fell).refused == {}
+    assert code({**o, "factor": 0.5}, fell) == "split_not_shown"
+    assert code({**o, "day": DAYS[LO + 1].isoformat()}, fell) == "split_not_shown"
+    assert code({**o, "day": "2004-03-14"}, fell) == "split_not_shown"  # a Sunday
+    assert code({**o, "day": DAYS[0].isoformat()}, fell) == "split_not_shown"  # nothing before
+    assert code(o, stored(1.0)) == "split_not_shown"
+    assert run({**o, "reviewed_days": [day.isoformat()]}, stored(1.0)).refused == {}
+
+
+def test_an_as_of_to_come_is_refused():
+    late = (datetime.now(UTC) + timedelta(days=2)).isoformat()
+    assert code(span(as_of=late)) == "malformed_order"
+
+
+def test_a_repaired_row_is_not_repaired_again_by_a_later_scan():
+    """``as_of`` is typed by hand: what a repair wrote says so itself."""
+    scan = datetime(2026, 12, 20, tzinfo=UTC).isoformat()
+    again = {"known_at": datetime(2026, 12, 1, tzinfo=UTC), "known_at_basis": "load_time"}
+    o = order(kind="cash", day=DAY, factor=2.0, action_type="cash_dividend_regular", as_of=scan)
+    assert code(o, acts=[cash(0.8, **again)]) == "row_already_repaired"
+    assert run({**o, "again": True}, acts=[cash(0.8, **again)]).lines[0].new_value == 1.6
+    rows = [{**r, **again} for r in stored(8.0, 0, 200)]
+    o = order(to=DAYS[-1].isoformat(), factor=8.0, evidence="read by hand", as_of=scan)
+    assert code(o, rows) == "row_already_repaired"
+
+
+def test_the_same_action_twice_in_a_file():
+    o = order(kind="cash", day=DAY, factor=2.0, action_type="cash_dividend_regular")
+    assert run([o, o], acts=[cash()]).refused == {1: "overlapping_orders"}
+
+
+@pytest.mark.parametrize("key", ["except_", "reviewed_days"])
+def test_a_day_the_series_does_not_hold(key):
+    assert code(span(**{key: ["2004-03-14"]})) == "day_not_stored"
+
+
+def test_a_dividend_on_the_edge_day_explains_its_part():
+    """The share loses a third in cash the day the wrong scale ends."""
+    rows = [
+        price(d, round(c / F, 4) if i < 100 else round(c * 2 / 3, 2))
+        for i, (d, c) in enumerate(zip(DAYS, TRUE, strict=True))
+    ]
+    o = order(to=DAYS[99].isoformat())
+    paid = action(DAYS[100], "cash_dividend_special", amount=round(TRUE[99] / 3, 2), currency="USD",
+                  per_share_basis="old_share")  # fmt: skip
+    assert code(o, rows) == "edge_not_closed"
+    assert run(o, rows, [paid]).refused == {}
+
+
+def test_a_series_that_belongs_to_another_company_those_days_does_not_count():
+    ids = [mapped(), mapped(ONE, "S2", end=DAYS[10]), mapped(TWO, "S2", start=DAYS[10])]
+    rows = stored() + [price(d, 12.34, "S2") for d in DAYS[60:64]]
+    assert run(span(), rows, ids=ids).refused == {}
+
+
 def test_one_table_per_file():
-    out = run([span(), order(kind="split", day=DAY, factor=1.5)])
+    out = run([span(), order(kind="split", day=DAY, factor=1.5, reviewed_days=[DAY])])
     assert out.refused == {1: "second_table"} and out.lines == []
 
 

@@ -21,9 +21,9 @@ from open_data_store.contracts.standard.market import CORPORATE_ACTIONS, INSTRUM
 from open_data_store.contracts.standard.market import PRICES as PRICES_CONTRACT
 from open_data_store.market.asof import latest
 
-from market_data.repair.apply import instruments_on
+from market_data.repair.apply import REPAIR_BASIS, instruments_on
 from market_data.repair.file import ADD, PRICE_FIELDS, SET, SPLIT, SPLIT_FIELDS, RepairLine
-from market_data.repair.grid import GridRules, is_whole, shares, snap, was_right
+from market_data.repair.grid import GridRules, is_whole, may_be_right, shares, snap
 
 SCALES = ("scale", "level")
 ACTIONS = ("cash", "spin", "basis", "split")
@@ -61,6 +61,7 @@ class Order:
     evidence: str | None = None
     action_type: str | None = None
     action_seq: int | None = None
+    again: bool = False  # the stored row is a repair's, and is to be repaired once more
 
     @property
     def token(self) -> str:
@@ -74,10 +75,11 @@ class Order:
 _KEYS = {
     "ticker", "cls", "kind", "why", "series", "from", "to", "day", "except", "factor", "count",
     *_IDENTITY, "fields", "other_series", "reviewed_days", "evidence", "action_type", "action_seq",
+    "again",
 }  # fmt: skip
 
 
-def parse_order(raw: Any) -> Order:
+def parse_order(raw: Any, now: datetime) -> Order:
     """``OrderRefused``: ``malformed_order``, ``identity_missing``, or a kind that is no repair."""
     if not isinstance(raw, Mapping) or raw.get("kind") not in KINDS:
         raise OrderRefused("malformed_order", "kind")
@@ -94,6 +96,8 @@ def parse_order(raw: Any) -> Order:
         as_of = datetime.fromisoformat(raw["as_of"])
         if as_of.utcoffset() is None:
             raise ValueError("as_of needs a time zone")
+        if as_of > now:
+            raise ValueError("as_of is to come")
         if raw.get("series") not in (None, raw["source_symbol"]):
             raise ValueError("series and source_symbol differ")
         if not str(raw.get("why") or "").strip():
@@ -132,6 +136,7 @@ def parse_order(raw: Any) -> Order:
             evidence=str(raw["evidence"]).strip() if raw.get("evidence") else None,
             action_type=raw.get("action_type"),
             action_seq=raw.get("action_seq"),
+            again=raw.get("again") is True,
         )
         if kind in ACTIONS and order.day is None:
             raise ValueError("day")
@@ -201,7 +206,9 @@ def _new_prices(
     order: Order, row: Mapping[str, Any], rules: GridRules
 ) -> tuple[dict[str, float], bool]:
     """The row's prices repaired, and whether they were put on the grid: all of them or none."""
-    raw = {f: row[f] * order.factor for f in order.fields if row[f] is not None}
+    raw = {
+        f: round(row[f] * order.factor, rules.decimals) for f in order.fields if row[f] is not None
+    }
     if row["currency"] != rules.currency:
         return raw, False
     snapped = {f: snap(v, row["valid_date"], rules) for f, v in raw.items()}
@@ -257,26 +264,36 @@ def _move(
     return math.log((after * ratio + cash) / before)
 
 
-def _jumps_inside(
+def _right_inside(
     order: Order,
-    pair: tuple[Mapping[str, Any], Mapping[str, Any]],
+    mine: Sequence[Mapping[str, Any]],
     actions: Sequence[Mapping[str, Any]],
     rules: GridRules,
-) -> bool:
-    """Two days of the range one of which may already be right: the move between them is closer to
-    the factor than to nothing. Alone for a large factor; for a small one, whose size an ordinary
-    move can have, only with a day the grid finds right as stored."""
-    size = abs(math.log(order.factor))
-    days = [r["valid_date"] for r in pair]
-    if order.reviewed_days.intersection(days):
-        return False
-    if abs(_move(pair[0]["close"], pair[1]["close"], actions, *days)) <= size / 2:
-        return False
-    return size >= rules.clear_jump_log or any(
-        r["currency"] == rules.currency
-        and was_right(r["close"], r["close"] * order.factor, r["valid_date"], rules)
-        for r in pair
-    )
+) -> list[tuple[date, date]]:
+    """Stretches of ``mine`` (days of the range next to each other in the series) that may already
+    be right: as stored, the price moves by about the factor going in and back coming out, and the
+    grid does not find it wrong in between. One that touches an end of ``mine`` shows on its edge.
+    Nothing to find for a factor so near 1 that an ordinary move hides it."""
+    size, sign = abs(math.log(order.factor)), math.copysign(1, math.log(order.factor))
+    if size < rules.min_edge_log:
+        return []
+    days = [r["valid_date"] for r in mine]
+    moves = [
+        sign * _move(a["close"], b["close"], actions, a["valid_date"], b["valid_date"])
+        for a, b in zip(mine, mine[1:], strict=False)
+    ]  # moves[k]: from day k to day k + 1
+    right = [may_be_right(r["close"], r["valid_date"], rules, r["currency"]) for r in mine]
+    found = []
+    for k in range(1, len(mine) - 1):
+        if moves[k - 1] <= size / 2:
+            continue
+        for end in range(k, len(mine) - 1):
+            if not right[end]:
+                break
+            if -moves[end] > size / 2:
+                found.append((days[k], days[end]))
+                break
+    return found
 
 
 def _check_edges(
@@ -289,17 +306,25 @@ def _check_edges(
     note: dict[str, Any],
 ) -> None:
     """Wherever a repaired close meets one of another scale, the repair must shrink the move."""
-    note["edges"], note["jumps"] = [], []
+    note["edges"], note["right_inside"] = [], []
     open_edge = False
+    stretch: list[Mapping[str, Any]] = []
+    for row in (*rows, None):  # days of this order next to each other in the series
+        owner = repaired.get((order.token, row["valid_date"])) if row is not None else None
+        if owner is not None and owner[0] == number:
+            stretch.append(row)
+        elif stretch:
+            for first, last in _right_inside(order, stretch, actions, rules):
+                seen = any(first <= d <= last for d in order.reviewed_days)
+                note["right_inside"].append(
+                    {"first": first.isoformat(), "last": last.isoformat(), "reviewed": seen}
+                )
+            stretch = []
     for left, right in zip(rows, rows[1:], strict=False):
         days = (left["valid_date"], right["valid_date"])
         done = [repaired.get((order.token, d)) for d in days]
         owners = [None if x is None else x[0] for x in done]
-        if number not in owners:
-            continue
-        if owners[0] == owners[1]:
-            if _jumps_inside(order, (left, right), actions, rules):
-                note["jumps"].append([d.isoformat() for d in days])
+        if number not in owners or owners[0] == owners[1]:
             continue
         closes = [
             r["close"] if x is None else x[1] for r, x in zip((left, right), done, strict=True)
@@ -309,7 +334,7 @@ def _check_edges(
         new = abs(_move(*closes, actions, *days))
         mine = days[0] if owners[0] == number else days[1]
         visible = abs(math.log(factors[0] / factors[1])) >= rules.min_edge_log
-        closed = visible and new < old
+        closed = visible and new < old and new <= rules.max_edge_left
         reviewed = mine in order.reviewed_days
         note["edges"].append(
             {
@@ -324,8 +349,10 @@ def _check_edges(
         open_edge |= not (closed or reviewed)
     if open_edge:
         raise OrderRefused("edge_not_closed")
-    if note["jumps"]:
+    if any(not x["reviewed"] for x in note["right_inside"]):
         raise OrderRefused("jump_inside")
+    if not note["edges"] and order.evidence is None:
+        raise OrderRefused("no_edge")
 
 
 def _line(order: Order, change: str, table: str, day: date, name: str, old, new, action=None):
@@ -348,6 +375,9 @@ def _line(order: Order, change: str, table: str, day: date, name: str, old, new,
 def _check_store(order: Order, touched: Sequence[Mapping[str, Any]], identifiers) -> None:
     if any(r["known_at"] > order.as_of for r in touched):
         raise OrderRefused("changed_since_scan")
+    # only a repair stamps a price or an action so; ``as_of`` is typed by hand and proves nothing
+    if not order.again and any(r["known_at_basis"] == REPAIR_BASIS for r in touched):
+        raise OrderRefused("row_already_repaired")
     days = [r["valid_date"] for r in touched] or [order.day]
     found = instruments_on(identifiers, [(order.token, d) for d in days])
     if any(i != order.instrument_id for i in found.values()):
@@ -372,8 +402,26 @@ def _check_other_series(
         raise OrderRefused("range_spans_series", others)
 
 
+def _split_shows(
+    order: Order, rows: Sequence[Mapping[str, Any]], actions: Sequence[Mapping[str, Any]]
+) -> bool:
+    """The close of the day and the one before it differ by about the split, not by nothing."""
+    days = [r["valid_date"] for r in rows]
+    at = bisect_left(days, order.day)
+    if not 0 < at < len(days) or days[at] != order.day:
+        return False
+    before, after = rows[at - 1], rows[at]
+    move = _move(before["close"], after["close"], actions, days[at - 1], days[at])
+    split = -math.log(order.factor)
+    return abs(move - split) < abs(move)
+
+
 def _action_lines(
-    order: Order, actions: Sequence[Mapping[str, Any]], identifiers: pa.Table
+    order: Order,
+    actions: Sequence[Mapping[str, Any]],
+    rows: Sequence[Mapping[str, Any]],
+    identifiers: pa.Table,
+    rules: GridRules,
 ) -> list[RepairLine]:
     table = CORPORATE_ACTIONS.name
     today = [r for r in actions if r["valid_date"] == order.day]
@@ -381,6 +429,8 @@ def _action_lines(
         if any(r["action_type"] == SPLIT for r in today):
             raise OrderRefused("row_exists")
         _check_store(order, [], identifiers)
+        if order.day not in order.reviewed_days and not _split_shows(order, rows, actions):
+            raise OrderRefused("split_not_shown")
         key = (SPLIT, 0)
         ratios = dict(zip(SPLIT_FIELDS, (1.0, order.factor), strict=True))
         return [_line(order, ADD, table, order.day, f, None, v, key) for f, v in ratios.items()]
@@ -402,7 +452,7 @@ def _action_lines(
     old = row[name]
     if old is None:
         raise OrderRefused("no_stored_value")
-    new = "old_share" if order.kind == "basis" else old * order.factor
+    new = "old_share" if order.kind == "basis" else round(old * order.factor, rules.decimals)
     if old == new:
         raise OrderRefused("already_right")
     key = (row["action_type"], row["action_seq"])
@@ -431,12 +481,13 @@ def draft(
     actions: pa.Table,
     identifiers: pa.Table,
     rules: GridRules | None = None,
+    now: datetime | None = None,
 ) -> DraftResult:
     """Lines for every order, or the code each refused one got (then nothing may be written).
 
     ``prices`` and ``actions``: the latest stored rows of every series of the instruments concerned,
     in their contract's schema."""
-    rules = rules or GridRules()
+    rules, now = rules or GridRules(), now or datetime.now(UTC)
     out = DraftResult()
     by_series, acts = _by_series(prices), _by_series(actions)
     orders: dict[int, Order] = {}
@@ -444,7 +495,7 @@ def draft(
         note: dict[str, Any] = {"order": n}
         out.evidence.append(note)
         try:
-            orders[n] = parse_order(raw)
+            orders[n] = parse_order(raw, now)
         except OrderRefused as exc:
             _refused(out, n, exc)
             if exc.code == "identity_missing" and raw.get("ticker"):
@@ -472,16 +523,26 @@ def draft(
             repaired[(o.token, row["valid_date"])] = (n, new["close"], o.factor)
         out.evidence[n].update(rows=len(touched[n]), not_rounded=off_grid)
 
+    cells: set[tuple] = set()  # (stored row, field) of the action lines so far
     for n, o in orders.items():
         note = out.evidence[n]
         try:
             if n in out.refused:
                 raise OrderRefused(out.refused[n])
             if o.kind not in SCALES:
-                out.lines += _action_lines(o, acts.get(o.token, ()), identifiers)
+                lines = _action_lines(
+                    o, acts.get(o.token, ()), by_series.get(o.token, ()), identifiers, rules
+                )
+                if cells.intersection((x.row_key, x.field) for x in lines):
+                    raise OrderRefused("overlapping_orders")
+                cells.update((x.row_key, x.field) for x in lines)
+                out.lines += lines
                 continue
             if not touched[n]:
                 raise OrderRefused("row_missing")
+            held = {r["valid_date"] for r in by_series[o.token]}
+            if not (o.excluded | o.reviewed_days) <= held:
+                raise OrderRefused("day_not_stored")
             _check_store(o, touched[n], identifiers)
             _check_other_series(
                 o, by_series, identifiers, ordered[(o.source_code, o.instrument_id)]

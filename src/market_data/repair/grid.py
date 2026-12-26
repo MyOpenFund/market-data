@@ -25,7 +25,8 @@ class GridRules:
     min_informative: int = 30
     whole_tolerance: float = 1e-4
     min_edge_log: float = 0.05
-    clear_jump_log: float = 0.5  # from this log factor on, a jump inside the range speaks alone
+    max_edge_left: float = 0.25  # log move a repaired edge may keep
+    decimals: int = 10  # of what the grid does not round
 
     def step(self, day: date) -> float | None:
         if day < self.decimals_begin:
@@ -66,14 +67,11 @@ def shares(pairs: Iterable[tuple[date, float, float]], rules: GridRules) -> Shar
     return Shares(n, sum(b for b, _ in judged) / n, sum(a for _, a in judged) / n)
 
 
-def was_right(old: float, new: float, day: date, rules: GridRules) -> bool:
-    """On the grid as stored and off it once multiplied: the day may not need the repair."""
-    return (
-        rules.step(day) is not None
-        and min(old, new) >= rules.min_price
-        and snap(old, day, rules) is not None
-        and snap(new, day, rules) is None
-    )
+def may_be_right(price: float, day: date, rules: GridRules, currency: str) -> bool:
+    """On the grid as stored, or nothing to judge it by: the day may not need the repair."""
+    if currency != rules.currency or rules.step(day) is None or price < rules.min_price:
+        return True
+    return snap(price, day, rules) is not None
 
 
 def is_whole(factor: float, rules: GridRules) -> bool:

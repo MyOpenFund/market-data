@@ -205,14 +205,18 @@ def _text(value: object) -> str:
     return repr(value) if isinstance(value, float) else str(value)
 
 
-def write_repair(path: Path | str, lines: Sequence[RepairLine]) -> str:
-    """Write a new private file (mode 0600, never over an existing one); returns its SHA-256."""
-    resolved = checked_path(path)
+def repair_bytes(lines: Sequence[RepairLine]) -> bytes:
+    """The file of these lines."""
     out = io.StringIO(newline="")
     writer = csv.writer(out, lineterminator="\n")
     writer.writerow(COLUMNS)
     writer.writerows([_text(v) for v in astuple(line)] for line in lines)
-    raw = out.getvalue().encode("utf-8")
+    return out.getvalue().encode("utf-8")
+
+
+def write_repair(path: Path | str, lines: Sequence[RepairLine]) -> str:
+    """Write a new private file (mode 0600, never over an existing one); returns its SHA-256."""
+    resolved, raw = checked_path(path), repair_bytes(lines)
     try:
         fd = os.open(resolved, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
