@@ -332,6 +332,57 @@ rebalances on its review sessions.
 See `market-data <command> --help` and the docstrings of `market_data.cli` and
 `market_data.pipeline`.
 
+## Repairing a stored price
+
+A source can be wrong: a stretch of closes on another scale, a missing split, a dividend counted per
+the wrong share. `market-data repair` changes such values in the store, once, from a file you have
+read. The old values stay: a read as of a date before the repair still gives them.
+
+An order says what is wrong. `orders.json`, a list, kept private like the prices:
+
+```json
+[{"kind": "scale", "why": "closes off the price grid until the spin-off",
+  "source_code": "my_export", "source_symbol": "t_0123", "instrument_id": "mof:0123",
+  "as_of": "2026-11-01T00:00:00+00:00",
+  "from": "2004-03-15", "to": "2004-08-02", "except": ["2004-05-03"], "factor": 2.71828}]
+```
+
+```bash
+market-data repair draft --orders orders.json --out my-repair.csv    # prints the file's hash
+market-data repair apply --file my-repair.csv --sha256 HASH          # a dry run
+market-data repair apply --file my-repair.csv --sha256 HASH --write
+open-data-store publish --tables prices_v1
+market-data repair verify --file my-repair.csv --sha256 HASH
+```
+
+- **Kinds**: `scale` and `level` (prices × `factor`), `cash` and `spin` (an amount × `factor`, on a
+  `day`; `cash` also names its `action_type`), `basis` (an amount per old share, `action_type` named
+  too), `split` (add a missing one, `factor` new shares for one old). One table per file. A row
+  cannot be removed. `draft` needs `MOF_MARKET_REPORTS`, where it leaves its evidence.
+- **An order names its series and its instrument**, never a ticker alone: two companies can share
+  one. `as_of` is when you read the store: rows known since then refuse the order, and so does a row
+  a repair already wrote (`row_already_repaired`), unless the order says `"again": true`.
+- **A scale must show.** US closes are in 64ths, then in cents: they are off that grid before the
+  repair and on it after, or the order is refused (`scale_not_shown`). The move across each end of the
+  range must shrink, to about 25 % at most (`edge_not_closed`), and no day inside may look already
+  right (`jump_inside`); a split must show in the closes of its day (`split_not_shown`). A day you
+  have checked yourself goes in `reviewed_days`. The grid says nothing of a whole factor
+  (2, 8, 1/15), of another currency or of fewer than 30 closes (`grid_cannot_tell`), and a range over
+  the whole series has no end to judge (`no_edge`): `evidence`, a sentence kept as the reason of
+  every line, takes its place. A factor near 1 on a volatile share can leave twenty days to look at:
+  they are listed in the run's `draft.json`. Another price series of the same
+  instrument in the range must be named in `other_series` (`range_spans_series`).
+- **Applied once.** Refused as a whole when the file is not the one of the hash, when one old value is
+  not exactly the one stored, when it is already applied, when the series is another instrument that
+  day, or while a `prices` or `corporate_actions` batch waits in a landing. `--write` holds the daily
+  job's and the publisher's locks. The store keeps the log (`lake.ref.batches`, producer
+  `market-data-repair`, a run id ending with the hash).
+- **Undo**: the same file with `old_value` and `new_value` swapped. An added split cannot be undone.
+- **Private**: what is printed holds counts and codes. The evidence, the refused lines and a copy of
+  the file go to the run's directory under `MOF_MARKET_REPORTS`.
+- `volume` is not repaired. A correction the source sent before the repair, but built after it, is
+  older than the repair and stays hidden behind it.
+
 ## Daily job
 
 `market-data daily` runs the whole daily cycle in one command, for a cron or a container. Like

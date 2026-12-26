@@ -158,6 +158,7 @@ COMMANDS = {
     "compositions",
     "report",
     "daily",
+    "repair",
 }
 ENTRY_POINTS = {
     "market_data.adapters": {"massive": "market_data.adapters.massive:adapter",

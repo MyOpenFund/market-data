@@ -87,7 +87,7 @@ The MCP pins `myopenfund-market-data>=0.1.1,<0.2` today: to read 0.3.0 it must l
 ## Command line
 
 `market-data`, with the commands `load-history`, `declare`, `fetch`, `map`, `build`,
-`index-reference`, `profiles`, `compositions`, `report` and `daily`. `daily` is the nightly job of
+`index-reference`, `profiles`, `compositions`, `report`, `repair` and `daily`. `daily` is the nightly job of
 the NAS stack: the image started without arguments runs `market-data daily --write` at
 `DAILY_CRON`; with arguments it runs them as given (`market-data daily --check`). Their options are in the README.
 Adding an option is compatible; removing or renaming one is not.
