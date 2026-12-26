@@ -172,6 +172,8 @@ def _parse(adapter: Adapter, result: FetchResult) -> pa.Table:
     for f in schema:
         if not f.nullable and table[f.name].null_count:
             raise ValueError(f"adapter {adapter.source_code!r} parse has nulls in {f.name!r}")
+    if "volume_exact" in table.column_names:
+        table = _possible_exact_volume(table)
     if "source_code" in table.column_names and table.num_rows:
         codes = set(table["source_code"].to_pylist())
         if codes != {adapter.source_code}:
@@ -179,6 +181,17 @@ def _parse(adapter: Adapter, result: FetchResult) -> pa.Table:
                 f"rows of source_code {sorted(codes)} in a fetch of {adapter.source_code!r}"
             )
     return table
+
+
+def _possible_exact_volume(table: pa.Table) -> pa.Table:
+    """A stated ``volume_exact`` that is negative or not finite becomes null (as a history file's
+    negative volume): the store's ``volume_exact_range`` check would refuse the whole batch."""
+    col = table["volume_exact"]
+    ok = pc.and_(pc.is_finite(col), pc.greater_equal(col, 0))
+    i = table.schema.get_field_index("volume_exact")
+    return table.set_column(
+        i, table.schema.field(i), pc.if_else(ok, col, pa.scalar(None, pa.float64()))
+    )
 
 
 def _rows(

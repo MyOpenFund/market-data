@@ -141,6 +141,13 @@ def test_catalog_string_mirrors_the_store_publish_service() -> None:
     assert "OPEN_DATA_STORE_CATALOG_DB" in ENV_EXAMPLE.read_text()
 
 
+def test_catalog_password_goes_through_pgpassword_only() -> None:
+    # as the store stack: libpq reads PGPASSWORD, so no password sits in the catalogue string
+    env = _compose()["services"]["daily"]["environment"]
+    assert "password" not in env["OPEN_DATA_STORE_CATALOG"].lower()
+    assert env["PGPASSWORD"] == "${OPEN_DATA_STORE_PUBLISHER_PASSWORD:?set}"
+
+
 def test_compose_mounts_and_tmpfs() -> None:
     svc = _compose()["services"]["daily"]
     assert svc["tmpfs"] == ["/tmp:exec"]

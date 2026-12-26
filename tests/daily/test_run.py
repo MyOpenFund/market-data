@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import csv
 from collections import Counter
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import httpx
 import pyarrow.compute as pc
 import pytest
-from conftest import FIGI
+from conftest import FIGI, PUBLICATION_DELAY
 
 from market_data.daily import run as run_module
 from market_data.daily.publish import PublishError
@@ -1005,16 +1007,48 @@ def test_session_not_published_yet_degrades_and_is_asked_again(daily_world):
     assert w.massive.grouped()[asked:][-1].endswith(newest.isoformat())
 
 
+def _new_york(day: date, hour: int, minute: int = 0) -> datetime:
+    return datetime.combine(day, time(hour, minute), ZoneInfo("America/New_York")).astimezone(UTC)
+
+
+# Massive's trade date turns at 21:00 ET whatever the close: 2026-12-23 closes at 16:00 ET,
+# 2026-12-24 at 13:00 ET (early close). The world's calendar and the night's clock are pinned to
+# that evening, so the real date never decides the outcome.
+_TURNED = [_new_york(date(2026, 12, 23), 22), _new_york(date(2026, 12, 24), 22)]
+_NOT_TURNED = [_new_york(date(2026, 12, 23), 20, 59), _new_york(date(2026, 12, 24), 20, 59)]
+
+
+def _night_refused_today(w, now: datetime):
+    """The night at ``now`` whose newest due session Massive refuses as "today's data"."""
+    newest = w.cal.due[-1]
+    assert newest == now.astimezone(ZoneInfo("America/New_York")).date()
+    # the catch-up on a pinned clock too (Massive's plan window is measured from it), earlier
+    # than the night's: one archive stamp per fetch
+    w.massive.now = _new_york(newest, 9)
+    w.catch_up(w.cal.due[-2])
+    w.massive.today_refused = {newest}
+    w.massive.now = now
+    # the world's own delay (two hours), so the session is due on both sides of the turn
+    return w.run(publication_delay=PUBLICATION_DELAY, deps=w.deps(now=lambda: now))
+
+
+@pytest.mark.parametrize("daily_world", _TURNED, indirect=True, ids=["normal", "early_close"])
 def test_today_refused_after_the_trade_date_turned_stays_an_error(daily_world):
     w = daily_world
-    w.catch_up(w.cal.due[-2])
-    newest = w.cal.due[-1]
-    w.massive.today_refused = {newest}
-    w.massive.now = w.cal.close_utc[newest] + timedelta(hours=6)  # 22:00 ET: next trade date
-    result = w.run()
+    result = _night_refused_today(w, w.cal.now)
     assert (result.outcome, result.exit_code) == ("error", 1)
     assert _report(w)["error"] == "MassiveKeyError"
     assert w.ntfy.sent[-1]["priority"] == "urgent"
+
+
+@pytest.mark.parametrize("daily_world", _NOT_TURNED, indirect=True, ids=["normal", "early_close"])
+def test_today_refused_before_the_trade_date_turned_is_not_published(daily_world):
+    # one minute before the turn, even six hours after an early close: degraded, not an error
+    w = daily_world
+    result = _night_refused_today(w, w.cal.now)
+    assert (result.outcome, result.exit_code) == ("degraded", 3), result.line
+    assert _report(w)["error"] is None
+    assert "session_not_published" in _report(w)["reasons"]
 
 
 def test_daily_key_refused_stays_an_error(daily_world):
@@ -1218,3 +1252,63 @@ def test_renamed_catalogue_etf_stays_in_the_verdict(daily_world, monkeypatch, re
         assert gaps == [(instrument, last.isoformat(), "unmapped")]
     else:
         assert (result.outcome, gaps) == ("ok", [])
+
+
+def _publish_report(**kw):
+    """A publisher report's counted fields (the record reads attributes only)."""
+    base = dict(
+        published=[{"rows": 3}],
+        skipped_duplicates=[],
+        skipped_rows=2,
+        quarantined=[],
+        errors=[],
+        left_pending={},
+    )
+    return SimpleNamespace(**{**base, **kw})
+
+
+def test_dropped_enrichments_are_counted_in_the_publish_record():
+    # open-data-store 0.6.0: a re-emitted row whose volume_exact the store could not add over a
+    # published NULL; report only, the run's outcome is not changed by it
+    rec = run_module._Record()
+    rep = _publish_report(
+        dropped_enrichments=[
+            {"batch_id": "b1", "contract": "prices", "rows": 4, "columns": ["volume_exact"]},
+            # rows lost any of the columns: the row total, never a count per column
+            {"batch_id": "b2", "contract": "prices", "rows": 1, "columns": ["volume_exact", "x"]},
+        ]
+    )
+    rec.published(rep)
+    rec.published(rep)
+    assert rec.publish["dropped_enrichments"] == 10
+    assert rec.publish["skipped_rows"] == 4
+
+
+def test_no_dropped_enrichment_adds_no_count():
+    rec = run_module._Record()
+    rec.published(_publish_report())  # open-data-store 0.5: no such field
+    rec.published(_publish_report(dropped_enrichments=[]))
+    assert "dropped_enrichments" not in rec.publish
+
+
+def test_report_carries_dropped_enrichment_counts(daily_world, monkeypatch):
+    # what open-data-store 0.6.0 adds to a publish reaches the daily report, which validates
+    w = daily_world
+    w.catch_up(w.cal.due[-2])
+    real = run_module._Record.published
+    drop = _publish_report(
+        published=[],
+        skipped_rows=0,
+        dropped_enrichments=[
+            {"batch_id": "b", "contract": "prices", "rows": 1, "columns": ["volume_exact"]}
+        ],
+    )
+
+    def with_drop(self, rep):
+        real(self, rep)
+        real(self, drop)
+
+    monkeypatch.setattr(run_module._Record, "published", with_drop)
+    result = w.run()
+    assert (result.outcome, result.exit_code) == ("ok", 0)
+    assert _report(w)["publish"]["dropped_enrichments"] >= 1
