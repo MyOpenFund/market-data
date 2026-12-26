@@ -74,6 +74,17 @@ def may_be_right(price: float, day: date, rules: GridRules, currency: str) -> bo
     return snap(price, day, rules) is not None
 
 
+def was_right(old: float, new: float, day: date, rules: GridRules, currency: str) -> bool:
+    """On the grid as stored and off it once multiplied, both judged."""
+    return (
+        currency == rules.currency
+        and rules.step(day) is not None
+        and min(old, new) >= rules.min_price
+        and snap(old, day, rules) is not None
+        and snap(new, day, rules) is None
+    )
+
+
 def is_whole(factor: float, rules: GridRules) -> bool:
     """n or 1/n, n from 2: the grid cannot confirm such a factor."""
     for x in (factor, 1 / factor):

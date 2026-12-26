@@ -367,9 +367,10 @@ market-data repair verify --file my-repair.csv --sha256 HASH
   range must shrink, to about 25 % at most (`edge_not_closed`), and no day inside may look already
   right (`jump_inside`); a split must show in the closes of its day (`split_not_shown`). A day you
   have checked yourself goes in `reviewed_days`. The grid says nothing of a whole factor
-  (2, 8, 1/15), of another currency or of fewer than 30 closes (`grid_cannot_tell`), and a range that covers the
-  whole series has no end to judge (`no_edge`): `evidence`, a
-  sentence kept as the reason of every line, takes its place. Another price series of the same
+  (2, 8, 1/15), of another currency or of fewer than 30 closes (`grid_cannot_tell`), and a range over
+  the whole series has no end to judge (`no_edge`): `evidence`, a sentence kept as the reason of
+  every line, takes its place. A factor near 1 on a volatile share can leave twenty days to look at:
+  they are listed in the run's `draft.json`. Another price series of the same
   instrument in the range must be named in `other_series` (`range_spans_series`).
 - **Applied once.** Refused as a whole when the file is not the one of the hash, when one old value is
   not exactly the one stored, when it is already applied, when the series is another instrument that

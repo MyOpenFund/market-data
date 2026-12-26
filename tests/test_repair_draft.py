@@ -38,6 +38,10 @@ def span(lo=LO, hi=HI, **over):
     return order(from_=DAYS[lo].isoformat(), to=DAYS[hi - 1].isoformat(), **over)
 
 
+def code_or_none(*a):
+    return run(*a).refused.get(0)
+
+
 def run(orders, rows=None, acts=(), ids=None):
     orders = orders if isinstance(orders, list) else [orders]
     return draft(orders, prices(rows or stored()), actions(acts), identifiers(ids))
@@ -121,6 +125,47 @@ def test_right_days_forgotten_under_a_small_factor(factor, n):
         for i in range(at, at + n):
             rows[i] = price(DAYS[i], TRUE[i])
         assert code(span(factor=factor), rows) == "jump_inside", at
+
+
+@pytest.mark.parametrize("n", [1, 3])
+@pytest.mark.parametrize("factor", [0.99554, 1.02134, 1.00462])
+def test_right_days_forgotten_under_a_factor_near_one(factor, n):
+    """No move shows it: a day right as stored and off the grid once multiplied does."""
+    ends = [DAYS[LO].isoformat(), DAYS[HI - 1].isoformat()]
+    o = span(factor=factor, reviewed_days=ends)
+    assert run(o, stored(factor, digits=6)).refused == {}
+    missed = 0
+    for at in range(60, 140, 4):
+        rows = stored(factor, digits=6)
+        for i in range(at, at + n):
+            rows[i] = price(DAYS[i], TRUE[i])
+        missed += code_or_none(o, rows) != "jump_inside"
+    assert missed <= 10  # of 20: chance puts some days back on the grid
+
+
+def test_a_day_whose_own_move_hides_the_factor():
+    """The share falls that day by about the factor and stays there: no jump going in, the grid and
+    the way out still tell."""
+    f, at = 1.07, 100
+    level = [c * 0.955 if i >= at else c for i, c in enumerate(TRUE)]
+    rows = [
+        price(d, round(round(c, 2) / f, 4) if LO <= i < HI else round(c, 2))
+        for i, (d, c) in enumerate(zip(DAYS, level, strict=True))
+    ]
+    assert run(span(factor=f), rows).refused == {}
+    right = next(
+        c
+        for c in (round(level[at] + k / 100, 2) for k in range(20))
+        if abs(c * f * 100 - round(c * f * 100)) > 0.3
+    )
+    rows[at] = price(DAYS[at], right)
+    assert code(span(factor=f), rows) == "jump_inside"
+
+
+def test_a_spike_the_grid_finds_wrong_as_stored_is_the_shares_own():
+    rows = stored()
+    rows[100] = price(DAYS[100], round(round(TRUE[100] * 2.5, 2) / F, 4))
+    assert run(span(), rows).refused == {}
 
 
 @pytest.mark.parametrize("factor", [F, 0.125])
@@ -295,6 +340,11 @@ def test_an_amount_a_spin_off_and_a_basis():
     assert [(x.action_type, x.new_value) for x in spin.lines] == [("spin_off", 1.5)]
     o = order(kind="basis", day=DAY, factor=None, action_type="spin_off")
     assert [x.new_value for x in run(o, acts=acts).lines] == ["old_share"]
+
+
+def test_an_amount_is_rounded_to_what_a_person_would_write():
+    o = order(kind="cash", day=DAY, factor=3.0, action_type="cash_dividend_regular")
+    assert run(o, acts=[cash(0.1)]).lines[0].new_value == 0.3  # not 0.30000000000000004
 
 
 def test_actions_that_are_refused():

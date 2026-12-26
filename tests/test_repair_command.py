@@ -314,6 +314,10 @@ def test_nothing_private_goes_inside_a_checkout(place, capsys, monkeypatch):
     assert place.run("apply", "--write", "--landing", str(repo / "staged")) == 1
     _refused(capsys, "inside_git_checkout")
     assert not (repo / "staged").exists()
+    (place.cfg.data_root / ".git").mkdir()  # the store's own landing, the batch staged elsewhere
+    assert place.run("apply", "--landing", str(place.root / "staged")) == 1
+    _refused(capsys, "inside_git_checkout")
+    (place.cfg.data_root / ".git").rmdir()
     inside = repo / "one.csv"
     shutil.copyfile(place.file, inside)
     assert place.run("apply", path=inside) == 1

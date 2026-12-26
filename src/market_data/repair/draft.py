@@ -23,7 +23,14 @@ from open_data_store.market.asof import latest
 
 from market_data.repair.apply import REPAIR_BASIS, instruments_on
 from market_data.repair.file import ADD, PRICE_FIELDS, SET, SPLIT, SPLIT_FIELDS, RepairLine
-from market_data.repair.grid import GridRules, is_whole, may_be_right, shares, snap
+from market_data.repair.grid import (
+    GridRules,
+    is_whole,
+    may_be_right,
+    shares,
+    snap,
+    was_right,
+)
 
 SCALES = ("scale", "level")
 ACTIONS = ("cash", "spin", "basis", "split")
@@ -273,27 +280,34 @@ def _right_inside(
     """Stretches of ``mine`` (days of the range next to each other in the series) that may already
     be right: as stored, the price moves by about the factor going in and back coming out, and the
     grid does not find it wrong in between. One that touches an end of ``mine`` shows on its edge.
-    Nothing to find for a factor so near 1 that an ordinary move hides it."""
+    Also a single day the grid finds right as stored and wrong once multiplied, when the price moves
+    by half the factor beside it: its own move may hide one side. Next to 1, where any move hides
+    the factor, the grid alone."""
     size, sign = abs(math.log(order.factor)), math.copysign(1, math.log(order.factor))
-    if size < rules.min_edge_log:
-        return []
     days = [r["valid_date"] for r in mine]
     moves = [
         sign * _move(a["close"], b["close"], actions, a["valid_date"], b["valid_date"])
         for a, b in zip(mine, mine[1:], strict=False)
     ]  # moves[k]: from day k to day k + 1
     right = [may_be_right(r["close"], r["valid_date"], rules, r["currency"]) for r in mine]
-    found = []
+    hidden = size < rules.min_edge_log
+    found = [
+        (days[k], days[k])
+        for k, r in enumerate(mine)
+        if (hidden or any(abs(m) > size / 2 for m in moves[max(k - 1, 0) : k + 1]))
+        and was_right(r["close"], r["close"] * order.factor, r["valid_date"], rules, r["currency"])
+    ]
     for k in range(1, len(mine) - 1):
-        if moves[k - 1] <= size / 2:
+        if hidden or moves[k - 1] <= size / 2:
             continue
         for end in range(k, len(mine) - 1):
             if not right[end]:
                 break
             if -moves[end] > size / 2:
-                found.append((days[k], days[end]))
+                if (days[k], days[end]) not in found:
+                    found.append((days[k], days[end]))
                 break
-    return found
+    return sorted(found)
 
 
 def _check_edges(
