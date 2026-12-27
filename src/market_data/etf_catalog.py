@@ -133,7 +133,9 @@ def _read_csv(name: str, columns: tuple[str, ...]) -> list[dict[str, str]]:
 
 
 def load_catalog(code: str = CATALOG_CODE) -> list[CatalogEntry]:
-    """The entries of catalogue ``code``, validated (``ValueError`` names the bad row)."""
+    """The entries of catalogue ``code``, validated (``ValueError`` names the bad row, or an
+    unknown ``code``)."""
+    catalog_info(code)  # refused here, before the code is part of a path
     rows = _read_csv(code, _COLUMNS)
     entries = [_entry(row, i) for i, row in enumerate(rows, start=2)]
     validate_catalog(entries)
@@ -159,6 +161,7 @@ def validate_catalog(entries: Sequence[CatalogEntry]) -> None:
 def load_exposure_groups(code: str = CATALOG_CODE) -> dict[str, ExposureGroup]:
     """Group code -> its plain words, one for each group of catalogue ``code`` and no other
     (``ValueError`` names the groups that do not match)."""
+    catalog_info(code)
     groups = {
         r["exposure_group"]: ExposureGroup(r["exposure_group"], r["label"], r["keywords"])
         for r in _read_csv(EXPOSURE_FILE, _EXPOSURE_COLUMNS)
@@ -230,8 +233,8 @@ def search_catalog(
     leaves out ("ex US", "outside the US") does not count, and in a query asks for the ETFs that
     leave it out. Those matched by label, class or ticker alone come first, then the catalogue's
     order. ETFs removed from the catalogue on or before today (UTC) are left out. No match: an
-    empty list, never the nearest one. ``ValueError``: an unknown class, a query without a word
-    to search."""
+    empty list, never the nearest one. ``ValueError``: an unknown class or catalogue, a query
+    without a word to search."""
     if asset_class is not None and asset_class not in ASSET_CLASSES:
         raise ValueError(f"asset_class {asset_class!r} not in {ASSET_CLASSES}")
     today = datetime.now(UTC).date()

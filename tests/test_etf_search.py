@@ -164,3 +164,11 @@ def test_catalog_info_states_the_choice_and_its_bias():
     assert "after the fact" in info.selection_note and "backtest" in info.selection_note
     with pytest.raises(ValueError, match="nope"):
         catalog_info("nope")
+
+
+@pytest.mark.parametrize("code", ["../etf_catalog/mof_etf_v1", "../../../../etc/passwd", "nope"])
+def test_an_unknown_catalogue_is_refused_before_any_file_is_read(code, monkeypatch):
+    monkeypatch.setattr(etf_catalog, "_read_csv", lambda *a: pytest.fail("a file was read"))
+    for call in (load_catalog, load_exposure_groups, lambda c: search_catalog("gold", code=c)):
+        with pytest.raises(ValueError, match="unknown catalogue"):
+            call(code)

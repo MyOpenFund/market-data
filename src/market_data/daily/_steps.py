@@ -358,14 +358,15 @@ def _inception_anchors(profiles: pa.Table) -> pa.Table:
 
 def catalog_sizes(config: DailyConfig) -> dict[str, int]:
     """Catalogue code → entries not removed, for the catalogues packaged with market-data."""
-    from market_data.etf_catalog import load_catalog
+    from market_data.etf_catalog import catalog_info, load_catalog
 
     out = {}
     for code in config.verdict_catalogs:
         try:
-            out[code] = sum(1 for e in load_catalog(code) if e.removed is None)
-        except FileNotFoundError:
+            catalog_info(code)
+        except ValueError:  # not packaged; a bad row in a packaged one still raises below
             continue
+        out[code] = sum(1 for e in load_catalog(code) if e.removed is None)
     return out
 
 
