@@ -478,6 +478,24 @@ def test_a_value_from_the_store_is_per_old_share():
     assert spin_run(value(), parted(7.0), alone).refused == {}
 
 
+def test_two_spin_offs_and_a_reverse_split_the_same_day():
+    """One row holds the other's value, and the empty one does not say per which share."""
+    split = action(DAYS[AT], "split", ratio_old=1.0, ratio_new=0.5)
+    rows = [price(d, c if i < AT else round((c - 8.0) * 2, 2))
+            for i, (d, c) in enumerate(zip(DAYS, TRUE, strict=True))]  # fmt: skip
+    rows += [price(DAYS[AT], 14.0, "N1")]
+    acts = [split, spin(4.5), spin(seq=1, per_share_basis=None)]
+    out = spin_run([typed(1.0), value(seq=1)], rows, acts)
+    assert cells(out) == [
+        (0, "amount", 4.5, 1.0),
+        (1, "amount", None, 7.0),
+        (1, "per_share_basis", None, "old_share"),
+    ]
+    assert abs(out.evidence[0]["move_after"]) < 0.02
+    unknown = spin_run([typed(None), value(seq=1)], rows, acts)
+    assert unknown.refused == {} and unknown.evidence[0]["without_value"] == [0]
+
+
 def test_only_what_a_reader_credits_counts_that_day():
     rows = parted(7.0)
     only_currency = spin_run(typed(7.0), rows, [spin(7.0, currency=None)])

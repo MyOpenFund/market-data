@@ -364,7 +364,7 @@ market-data repair verify --file my-repair.csv --sha256 HASH
   "source_symbol", "instrument_id"}` with `"shares_per_old"`, 0.05 for one share for twenty: its
   first stored close within 7 days × that), or an `"amount"` with the `evidence` it comes from;
   `"amount": null` says the value is unknown, and readers get the flag `spin_off_unvalued`. A missing
-  currency is filled. To move a value, put both rows' orders in one file. Together they must make the
+  currency is filled, and so is a missing basis for a value from the store. To move a value, put both rows' orders in one file. Together they must make the
   share move less that day (`value_not_shown`), unless the day is in `reviewed_days`: a weak test,
   so read `move_before` and `move_after` in `draft.json`, and check that each value is on its own row.
   Also refused: no close of the new share in time (`no_first_close`), a stored ratio that differs

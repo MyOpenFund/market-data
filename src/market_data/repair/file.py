@@ -117,12 +117,12 @@ def _parse(row: dict[str, str]) -> RepairLine:
     elif row["action_type"] or row["action_seq"]:
         raise ValueError("a price has no action")
 
-    # A spin-off may have no value: its amount can be given, or taken back as unknown. Its currency
-    # is only filled with it (or emptied by an undo), never changed.
+    # A spin-off may have no value: its amount can be given, or taken back as unknown. The currency
+    # and the basis are filled with it (or emptied by an undo); the currency is never changed.
     spin_off = change == SET and row["action_type"] == SPIN_OFF
     if field == "currency" and not (spin_off and bool(row["old_value"]) != bool(row["new_value"])):
         raise ValueError("a currency is only filled or emptied, on a spin-off")
-    may_be_empty = spin_off and field in ("amount", "currency")
+    may_be_empty = spin_off and field in ACTION_FIELDS
 
     def value(text: str) -> Value:
         if may_be_empty and not text:

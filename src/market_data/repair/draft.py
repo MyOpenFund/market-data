@@ -612,6 +612,8 @@ def _spin_value_lines(
     changes = {"amount": (row["amount"], new)}
     if new is not None:  # without a currency, a reader leaves the amount out
         changes["currency"] = (row["currency"], row["currency"] or currency)
+    if order.spun_off is not None and row["per_share_basis"] is None:  # what was just computed
+        changes["per_share_basis"] = (None, "old_share")
     table = CORPORATE_ACTIONS.name
     lines = [
         _line(order, SET, table, order.day, name, old, value, key)
