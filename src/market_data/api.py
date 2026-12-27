@@ -35,8 +35,9 @@ Profile ``server``
     identifier rows open at ``end``, else at ``start``, else today, else those open on any day
     between ``start`` and ``end`` (one instrument, or an ``AmbiguousInstrumentError``).
     ``source`` reads that one source only. Otherwise the first source with a row wins per
-    instrument and session, in ``effective_precedence`` order: the codes of ``precedence`` first, then the file sources
-    (``origin == "file"`` in the store's ``sources`` declarations: the long history), then the
+    instrument and session, in ``effective_precedence`` order: the codes of ``precedence``
+    first, then the file sources (``origin == "file"`` in the store's ``sources`` declarations:
+    the long history), then the
     adapters in ``MOF_MARKET_ADAPTERS`` order (the daily provider continuing it), then the rest
     alphabetically (sources a ``precedence`` leaves out rank last, never ignored; codes with
     rows but no declaration, from before declarations, are read too). Two file sources left
@@ -485,8 +486,8 @@ def price_history(
         row keeps the date it had just before (its session's close, or the source's last
         correction), and an action a repair added has the date of one first seen late, the ex-date's
         open on ``mic``. So a backtest that honours ``known_at`` uses the repaired value from that
-        day on: say so, with ``PriceHistory.repaired``. An ``as_of`` before ``repaired_at`` gives the old
-        value. A source's correction that follows a repair is a change like any other.
+        day on: say so, with ``PriceHistory.repaired``. An ``as_of`` before ``repaired_at``
+        gives the old value. A source's correction that follows a repair is a change like any other.
 
     ``actions``, one row per action (one ex-date may have several)
         ``split`` (splits, stock dividends): ``value`` is new shares per old share, 2.0 for a 2:1
