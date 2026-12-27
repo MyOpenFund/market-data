@@ -14,12 +14,13 @@ from open_data_store.contracts.standard.market import (
     PRICES,
 )
 from open_data_store.contracts.standard.sources import SOURCES
+from open_data_store.market.returns import resolve_actions, resolve_prices, total_return
 from open_data_store.publisher import approve_contract, publish_pending
 from open_data_store.reader import Store
 from open_data_store.sources import SourceInfo, sources_table
 from open_data_store.writer.batch import write_batch
-from repair_rows import CODE, ONE, TWO, identifiers, mapped, order, price, prices
-from test_repair_draft import DAYS, TRUE, span, stored
+from repair_rows import CODE, ONE, TWO, actions, identifiers, mapped, order, price, prices
+from test_repair_draft import AT, DAYS, TRUE, parted, span, spin, stored, typed, value
 
 from market_data.cli import main
 from market_data.repair import command
@@ -285,6 +286,68 @@ def test_a_missing_split_is_added_once(place, capsys):
     capsys.readouterr()
     assert place.run("apply", "--write") == 1
     _refused(capsys, "already_applied")
+
+
+THREE = "mof:" + "3" * 32
+
+
+def _spun_off(place, *acts):
+    """S3 loses 7.0 the day it spins N3 off; N3 first closes at 14.0."""
+    names = {"S1": "S3", "N1": "N3"}
+    rows = [{**r, "source_symbol": names[r["source_symbol"]]} for r in parted(7.0)]
+    four = "mof:" + "4" * 32
+    place.land(INSTRUMENT_IDENTIFIERS, identifiers([mapped(THREE, "S3"), mapped(four, "N3")]), "r2")
+    place.land(PRICES, prices(rows), "r2")
+    place.land(CORPORATE_ACTIONS, actions([{**a, "source_symbol": "S3"} for a in acts]), "r2")
+    place.publish()
+    return {"source_symbol": "S3", "instrument_id": THREE}, {
+        "source_code": CODE, "source_symbol": "N3", "instrument_id": four}  # fmt: skip
+
+
+def _that_day(place, as_of=None):
+    """The return of the day and its flags, as a reader gets them."""
+    as_of = as_of or datetime.now(UTC)
+    with Store.open(place.cfg) as s:
+        p, a, i = (s.read_asof(t, as_of) for t in
+                   ("prices", "corporate_actions", "instrument_identifiers"))  # fmt: skip
+    p = resolve_prices(p, i, as_of=as_of, precedence=[])
+    a = resolve_actions(a, i, as_of=as_of, precedence=[])
+    rows = total_return(p, a, p.select(["session_date"])).to_pylist()
+    index = {r["session_date"]: r for r in rows if r["instrument_id"] == THREE}
+    now, before = index[DAYS[AT]], index[DAYS[AT - 1]]
+    return now["tr_index"] / before["tr_index"] - 1, now["flags"]
+
+
+def test_a_spin_off_value_reaches_the_reader_and_comes_back(place, capsys):
+    own, new = _spun_off(place, spin(currency=None))
+    lost, flags = _that_day(place)
+    assert lost < -0.15 and flags == "spin_off_unvalued"
+    before = datetime.now(UTC)
+    assert place.draft([value(spun_off=new, **own)]) == 0
+    assert place.run("apply", "--write") == 0
+    place.publish()
+    assert place.run("verify") == 0
+    kept, flags = _that_day(place)
+    assert abs(kept) < 0.02 and flags is None
+    assert _that_day(place, before) == (lost, "spin_off_unvalued")
+    out = capsys.readouterr()
+    assert not [x for x in (*PRIVATE, "S3", "N3", "14.0", "7.0") if x in out.out + out.err]
+    undo = place.root / "undo.csv"
+    lines = read_repair(place.file, place.sha())
+    write_repair(undo, [replace(x, old_value=x.new_value, new_value=x.old_value) for x in lines])
+    assert place.run("apply", "--write", path=undo) == 0
+    place.publish()
+    assert _that_day(place) == (lost, "spin_off_unvalued")
+
+
+def test_an_unknown_value_is_flagged_for_the_reader(place):
+    own, _ = _spun_off(place, spin(3.0), spin(7.0, seq=1))
+    assert _that_day(place)[1] is None
+    assert place.draft([typed(None, **own)]) == 0
+    assert place.run("apply", "--write") == 0
+    place.publish()
+    kept, flags = _that_day(place)
+    assert abs(kept) < 0.02 and flags == "spin_off_unvalued"
 
 
 def test_no_reports_directory(place, monkeypatch, capsys):

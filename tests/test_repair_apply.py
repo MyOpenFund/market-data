@@ -127,3 +127,21 @@ def test_an_amount_and_a_basis():
     basis = replace(one, field="per_share_basis", old_value="new_share", new_value="old_share")
     (row,) = plan_repair([one, basis], stored, identifiers(), NOW).to_pylist()
     assert (row["action_seq"], row["amount"], row["per_share_basis"]) == (1, 1.0, "old_share")
+
+
+def test_a_spin_off_value_filled_then_emptied():
+    """An empty value is compared like any other; the swapped file gives the first row back."""
+    first = action(D[0], "spin_off", action_seq=1, ratio_old=7.0, ratio_new=1.0)
+    amount = line(0, new=2.5, table="corporate_actions", action_type="spin_off", action_seq=1,
+                  field="amount", old_value=None)  # fmt: skip
+    fill = [amount, replace(amount, field="currency", new_value="USD")]
+    filled = plan_repair(fill, actions([first]), identifiers(), NOW)
+    known = {"known_at": NOW, "known_at_kind": "collected", "known_at_basis": "load_time"}
+    assert filled.to_pylist() == [{**first, **known, "amount": 2.5, "currency": "USD"}]
+    undo = [replace(x, old_value=x.new_value, new_value=x.old_value) for x in fill]
+    later = NOW.replace(hour=10)
+    (row,) = plan_repair(undo, filled, identifiers(), later).to_pylist()
+    assert row == {**first, **known, "known_at": later}
+    for lines, held in ((fill, 1.0), (undo, 3.0)):
+        with pytest.raises(RepairRefused, match="old_value_mismatch"):
+            plan_repair(lines, actions([{**first, "amount": held}]), identifiers(), later)

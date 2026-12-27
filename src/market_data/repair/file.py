@@ -23,12 +23,13 @@ from open_data_store.contracts.standard.market import CORPORATE_ACTIONS, PER_SHA
 
 SET, ADD = "set", "add"
 PRICE_FIELDS = ("open", "high", "low", "close")
-ACTION_FIELDS = ("amount", "per_share_basis")
-SPLIT = "split"
+ACTION_FIELDS = ("amount", "per_share_basis", "currency")
+SPLIT, SPIN_OFF = "split", "spin_off"
 SPLIT_FIELDS = ("ratio_old", "ratio_new")
 TABLES: dict[str, Contract] = {c.name: c for c in (PRICES, CORPORATE_ACTIONS)}
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}\.csv")
 SHA256 = re.compile(r"[0-9a-f]{64}")
+CURRENCY = re.compile(r"[A-Za-z]{3}")
 
 Value = float | str | None
 
@@ -116,7 +117,20 @@ def _parse(row: dict[str, str]) -> RepairLine:
     elif row["action_type"] or row["action_seq"]:
         raise ValueError("a price has no action")
 
+    # A spin-off may have no value: its amount can be given, or taken back as unknown. Its currency
+    # is only filled with it (or emptied by an undo), never changed.
+    spin_off = change == SET and row["action_type"] == SPIN_OFF
+    if field == "currency" and not (spin_off and bool(row["old_value"]) != bool(row["new_value"])):
+        raise ValueError("a currency is only filled or emptied, on a spin-off")
+    may_be_empty = spin_off and field in ("amount", "currency")
+
     def value(text: str) -> Value:
+        if may_be_empty and not text:
+            return None
+        if field == "currency":
+            if not CURRENCY.fullmatch(text):
+                raise ValueError("currency")
+            return text
         if field == "per_share_basis":
             if text not in PER_SHARE_BASES:
                 raise ValueError("per_share_basis")

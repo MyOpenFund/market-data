@@ -19,6 +19,10 @@ OLD = replace(
     field="ratio_old", old_value=None, new_value=1.0,
 )  # fmt: skip
 NEW = replace(OLD, field="ratio_new", new_value=1.5)
+FILLED = replace(AMOUNT, old_value=None, new_value=2.5)
+EMPTIED = replace(AMOUNT, old_value=2.5, new_value=None)
+CURRENCY = replace(AMOUNT, field="currency", old_value=None, new_value="USD")
+DIVIDEND = {"action_type": "cash_dividend_regular"}
 
 
 def _refused(path, sha):
@@ -27,7 +31,10 @@ def _refused(path, sha):
     return exc.value
 
 
-@pytest.mark.parametrize("lines", [[LINE], [AMOUNT], [OLD, NEW]])
+@pytest.mark.parametrize("lines", [
+    [LINE], [AMOUNT], [OLD, NEW], [FILLED, CURRENCY], [EMPTIED],
+    [replace(CURRENCY, old_value="USD", new_value=None)],
+])  # fmt: skip
 def test_a_file_reads_back_bit_identical(tmp_path, lines):
     path = tmp_path / "one.csv"
     sha = write_repair(path, lines)
@@ -87,6 +94,17 @@ BAD = {
     "removal": [replace(LINE, change="remove")],
     "unknown basis": [replace(AMOUNT, field="per_share_basis", old_value="old_share",
                               new_value="x")],
+    "a spin-off value from nothing to nothing": [replace(FILLED, new_value=None)],
+    "a price emptied": [replace(LINE, new_value=None)],
+    "a dividend without old value": [replace(FILLED, **DIVIDEND)],
+    "a dividend emptied": [replace(EMPTIED, **DIVIDEND)],
+    "a basis emptied": [replace(AMOUNT, field="per_share_basis", old_value="old_share",
+                                new_value=None)],
+    "a currency changed": [replace(CURRENCY, old_value="EUR")],
+    "a currency from nothing to nothing": [replace(CURRENCY, new_value=None)],
+    "not a currency": [replace(CURRENCY, new_value="dollars")],
+    "a dividend's currency": [replace(CURRENCY, **DIVIDEND)],
+    "a price's currency": [replace(LINE, field="currency", old_value=None, new_value="USD")],
     "two tables": [LINE, AMOUNT],
     "the same value twice": [LINE, replace(LINE, new_value=9.0)],
     "one row, two instruments": [LINE, replace(LINE, instrument_id=TWO, field="open")],
