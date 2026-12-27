@@ -58,6 +58,8 @@ Commands:
   tables, writes ``daily-<run_id>-report.json`` / ``.md`` and sends the ntfy alert, under the job
   lock ``<reports>/.daily.lock``; ``--check`` is the deploy preflight. Configuration from the
   environment (``daily.config``).
+- ``repair (draft --orders JSON --out CSV | apply --file CSV --sha256 HASH | verify ...)``: change
+  wrong stored prices or actions, once, from a private hashed file (``repair.command``).
 - ``report [--index CODE [--as-of T] [--precedence ...] [--snapshot-precedence ...]
   [--staleness-days N] [--max-missing-share X]
   [--min-delisting-gap-sessions N]]``: the newest pieces merged into ``<run_id>-report.json`` /
@@ -129,6 +131,7 @@ from market_data.compositions.timeline import Correction, load_corrections
 from market_data.etf_catalog import CATALOG_CODE, load_catalog
 from market_data.index_calendar import DEFAULT_HORIZON_YEARS
 from market_data.index_changes import PUBLIC_CHANGES_COLUMNS
+from market_data.repair import command as _repair
 from market_data.reports import REPORTS_ENV, write_report
 from market_data.resolve.mapping import load_manual_mapping
 
@@ -1070,6 +1073,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--min-delisting-gap-sessions", type=int, default=DEFAULT_MIN_DELISTING_GAP_SESSIONS
     )
+    _repair.add_parser(sub, common, landing)
     p = sub.add_parser("daily", help="the nightly job: prices, verdict, report and alert")
     p.add_argument("--write", action="store_true", help="fetch and publish (default: a dry run)")
     p.add_argument("--check", action="store_true", help="the deploy preflight only")
@@ -1143,6 +1147,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if args.command == "daily":
         return _daily(args)
+    if args.command == "repair":
+        return _repair.run(args)
     return _run(args.command, args)
 
 
