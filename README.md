@@ -966,8 +966,8 @@ batch written under another version, so this package (or its image) and the stor
      has been published, set it to `indices`, or every night is `degraded` (`catalog_empty`,
      `catalog_incomplete`). The daily job does not publish the profiles: `open-data-store publish` does.
    - `DAILY_CRON` defaults to `30 4 * * 2-6` and `MOF_DAILY_PUBLICATION_DELAY_MIN` to `360`. A `.env` that
-     sets them is unchanged; one that keeps `DAILY_CRON=30 3 * * 2-6` runs before the new delay is over
-     and takes each session a night late: move it to 04:30 or later.
+     sets them is unchanged; one that still runs the job at 03:30, the earlier default, runs before the
+     new delay is over and takes each session a night late: move it to 04:30 or later.
    - Keep `MOF_MARKET_VOLUME_ROUNDING` as it was: another rule conflicts with published rows.
 4. Exit codes are 0 `ok`, 3 `degraded`, 1 `error` (they were 0, 1 and 2): update what reads them.
 5. `market-data daily --check`, then `market-data daily` (a dry run), then start the job.
