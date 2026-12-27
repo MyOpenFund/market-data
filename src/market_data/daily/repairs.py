@@ -7,7 +7,8 @@ copy ``repair apply --write`` left in the reports directory (``runs/<run id>/rep
 
 - Only the ledger says a repair is applied: one drafted, or landed and not published yet, is not
   looked at. No repair in the ledger: nothing to check, no file is read.
-- A repair whose copy is absent or unreadable is ``unread``, never held to be fine.
+- A repair whose copy is absent, unreadable or of another number of rows than the ledger's batch is
+  ``unread``, never held to be fine.
 - A value that a later repair of the same field of the same row replaced is not counted, whatever
   the two values: the last repair alone says what must be stored. If that later repair is unread,
   the first one's values count as overwritten too.
@@ -62,8 +63,8 @@ class RepairCheck:
         }
 
     def step(self) -> str:
-        """The step line of the report."""
-        state = "degraded" if self.reasons() else "ok"
+        """The step line of the report and of the dry run: ``none`` when no repair is applied."""
+        state = "degraded" if self.reasons() else "ok" if self.checked else "none"
         if self.failed:
             return f"repairs: {state} error={self.failed}"
         return (
@@ -96,27 +97,27 @@ def repair_line(check: RepairCheck, reasons: Collection[str], max_names: int) ->
     return lines
 
 
-def _copy_of(reports: Path, run_id: str) -> list[RepairLine] | None:
+def _copy_of(reports: Path, run_id: str, rows: int) -> list[RepairLine] | None:
+    """The lines of the copy; None when it cannot be read or does not hold the batch's ``rows``."""
     path = reports / pipeline.RUNS_DIR / run_id / COPY
     try:
         # the ledger's hash is the original file's; the copy is the tool's own writing of its lines
-        return read_repair(path, hashlib.sha256(path.read_bytes()).hexdigest())
+        lines = read_repair(path, hashlib.sha256(path.read_bytes()).hexdigest())
     except (OSError, RepairRefused):
         return None
+    return lines if len({x.row_key for x in lines}) == rows else None
 
 
 def check_repairs(cfg: StoreConfig, reports: Path) -> RepairCheck:
     """Every published repair against what the store holds now."""
     with Store.open(cfg) as store:
-        applied = [
-            run_id
-            for (run_id,) in store.con.execute(
-                "SELECT run_id FROM lake.ref.batches WHERE producer = ? "
-                "ORDER BY published_at, run_id",
-                [PRODUCER],
-            ).fetchall()
-        ]
-        copies = {run_id: _copy_of(reports, run_id) for run_id in applied}
+        applied = store.con.execute(
+            # ``rows`` leaves out those the store already held
+            "SELECT run_id, rows + coalesce(rows_skipped, 0) FROM lake.ref.batches "
+            "WHERE producer = ? ORDER BY published_at, run_id",
+            [PRODUCER],
+        ).fetchall()
+        copies = {run_id: _copy_of(reports, run_id, rows) for run_id, rows in applied}
         last: dict[tuple, tuple[str, RepairLine]] = {}  # a cell -> its last repair
         for run_id, lines in copies.items():
             for x in lines or ():

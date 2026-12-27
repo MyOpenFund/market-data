@@ -478,13 +478,18 @@ apply repairs with the daily job's own reports directory, and keep these copies)
 `degraded`, each night until it is settled, with the reason
 - `repair_overwritten`: some repaired values are no longer in the store. Look at what the source sent;
   to put the values back, draft and apply a new repair: it takes the place of the first;
-- `repair_unread`: the copy of an applied repair is absent or unreadable, so nothing is known of it;
+- `repair_unread`: the copy of an applied repair is absent, unreadable or not of the number of rows the
+  ledger gives, so nothing is known of it;
 - `repair_check_failed`: the check itself failed.
 
 A repair is named by the first eight characters of its file's hash; symbols and values are never
 shown. A repair drafted, or landed and not published yet, is not looked at. A value that a later repair
 of the same field replaced is judged by the later one only. No repair in the store: nothing to check.
-The dry run checks them too.
+The dry run checks them too. Its line and the report's steps say how many repairs were checked:
+`repairs: ok checked=26 ...`, or `repairs: none checked=0 ...` when the ledger holds none.
+
+**When the source's later value is the right one**, there is no command yet to accept it: the run stays
+`degraded` every night until a new repair of that value is applied.
 
 **First watched night.** A member lacking a price before the junction (the export's last session
 to the daily source's first) may make the first dry run show `session_not_published` cells and

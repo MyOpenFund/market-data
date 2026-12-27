@@ -130,6 +130,26 @@ def test_a_repair_whose_file_cannot_be_read_is_not_ok(place, damage):  # noqa: F
     assert (found.checked, found.unread, found.reasons()) == (1, (name,), {UNREAD})
 
 
+def test_a_shortened_copy_is_not_ok(place):  # noqa: F811
+    """Still a well-formed file, but of fewer rows than the ledger says."""
+    assert place.draft([span()]) == 0
+    name = _apply(place)
+    (copy,) = place.private("repair.csv")
+    head, *lines = copy.read_text().splitlines(keepends=True)
+    per_row = len({x.field for x in read_repair(place.file, place.sha())})
+    copy.write_text("".join([head, *lines[:-per_row]]))
+    found = _check(place)
+    assert (found.checked, found.unread, found.reasons()) == (1, (name,), {UNREAD})
+
+
+def test_the_step_line_always_says_how_many():
+    assert RepairCheck().step() == "repairs: none checked=0 overwritten=0 unread=0"
+    assert RepairCheck(2).step() == "repairs: ok checked=2 overwritten=0 unread=0"
+    lost = RepairCheck(2, {"aaaaaaaa": 1})
+    assert lost.step() == "repairs: degraded checked=2 overwritten=1 unread=0"
+    assert RepairCheck(failed="OSError").step() == "repairs: degraded error=OSError"
+
+
 def test_the_lines_of_the_notification():
     lost = RepairCheck(3, {"aaaaaaaa": 2, "bbbbbbbb": 1}, ("cccccccc",))
     assert repair_line(RepairCheck(3), ["missing"], 5) == []
@@ -201,11 +221,15 @@ def _overwrite(world, row) -> None:
 def test_the_night_names_an_overwritten_repair(daily_world):
     w = daily_world
     w.catch_up(w.cal.due[-2])
+    assert "repairs: none checked=0" in w.run(write=False).line
     row, name = _wrong_close(w)
+    dry = w.run(write=False)
+    assert (dry.outcome, "repairs: ok checked=1 " in dry.line) == ("ok", True)
     assert (w.run().exit_code, w.reports()[-1]["repairs"]) == (
         0, {"checked": 1, "overwritten": {}, "unread": []}
     )  # fmt: skip
     assert w.ntfy.sent[-1]["body"] == "ok"
+    assert "repairs: ok checked=1 overwritten=0 unread=0" in w.reports()[-1]["steps"]
     _overwrite(w, row)
     dry = w.run(write=False)
     assert (dry.outcome, OVERWRITTEN in dry.line) == ("degraded", True)

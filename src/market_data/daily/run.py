@@ -860,7 +860,7 @@ def run_daily(config: DailyConfig, deps: DailyDeps, *, write: bool) -> DailyResu
             ev = _with_run_reasons(ev, rec)
             outcome = ev.verdict.outcome
             reasons = ",".join(ev.verdict.reasons)
-            line = f"daily: {outcome} (dry run) {plan_line}" + (
+            line = f"daily: {outcome} (dry run) {plan_line} {rec.repairs.step()}" + (
                 f" reasons={reasons}" if reasons else ""
             )
             dry = DailyResult(outcome, EXIT[outcome], (), line)
