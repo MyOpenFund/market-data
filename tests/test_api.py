@@ -1046,3 +1046,273 @@ def test_ambiguous_lists_candidates(tmp_path):
     assert cands[I1].first == date(2000, 1, 1) and cands[I1].last is None
     text = str(exc)
     assert "SAME LN" in text and "Second Co" in text and "qualified ticker" in text
+
+
+# --- price_history: closes with their dates, splits and dividends ------------------------------
+
+
+def _rebuilt(history: api.PriceHistory, label: str) -> dict[date, float]:
+    """The total-return index of one input worked from ``history`` alone, by the documented
+    meaning: one share, splits multiply it, a dividend is paid per share held after the splits of
+    its ex-date, all cash is reinvested at the close of the first valid price on or after it."""
+    closes = [
+        (r["session_date"], r["close"])
+        for r in history.prices.to_pylist()
+        if r["input"] == label and r["close"] > 0
+    ]
+    acts = [r for r in history.actions.to_pylist() if r["input"] == label]
+    level = {closes[0][0]: 1.0}
+    for (before, old), (day, new) in zip(closes, closes[1:], strict=False):
+        shares, cash = 1.0, 0.0
+        for ex in sorted({a["ex_date"] for a in acts if before < a["ex_date"] <= day}):
+            today = [a for a in acts if a["ex_date"] == ex]
+            for a in today:
+                shares *= a["value"] if a["kind"] == "split" else 1.0
+            cash += shares * sum(a["value"] for a in today if a["kind"] == "dividend")
+        level[day] = level[before] * (shares * new + cash) / old
+    return level
+
+
+def _levels(table: pa.Table, instrument: str) -> dict[date, float]:
+    return {
+        r["session_date"]: r["tr_index"]
+        for r in table.to_pylist()
+        if r["instrument_id"] == instrument
+    }
+
+
+def _close_to(got: dict, expected: dict) -> None:
+    assert got == pytest.approx(expected, rel=1e-12, abs=1e-12)
+
+
+def test_history_live_rebuilds_the_total_return():
+    history = api.price_history(["AAA", "BBB"], START, END, adapter=fake_tiingo(), as_of=NOW)
+    assert history.prices.schema.equals(api.HISTORY_PRICES_SCHEMA)
+    assert history.actions.schema.equals(api.HISTORY_ACTIONS_SCHEMA)
+    assert history.left_out.schema.equals(api.HISTORY_LEFT_OUT_SCHEMA)
+    assert history.left_out.num_rows == 0
+    raw = api.prices(["AAA", "BBB"], START, END, adapter=fake_tiingo(), as_of=NOW)
+    shared = ["instrument_id", "input", "session_date", "close", "currency", "source_code"]
+    assert history.prices.select(shared).to_pylist() == raw.select(shared).to_pylist()
+    assert [r["known_at"] for r in history.prices.to_pylist()] == [
+        CLOSES[d] for d in raw["session_date"].to_pylist()
+    ]
+    opens = datetime(2025, 6, 4, 13, 30, tzinfo=UTC), datetime(2025, 6, 5, 13, 30, tzinfo=UTC)
+    base = {"instrument_id": "live:tiingo:AAA", "input": "AAA", "source_code": "tiingo"}
+    assert history.actions.to_pylist() == [
+        {**base, "ex_date": date(2025, 6, 4), "kind": "dividend", "value": 0.5, "currency": "USD",
+         "known_at": opens[0]},
+        {**base, "ex_date": date(2025, 6, 5), "kind": "split", "value": 2.0, "currency": None,
+         "known_at": opens[1]},
+    ]  # fmt: skip
+    tr = api.prices(
+        ["AAA", "BBB"], START, END, adjust="total_return", adapter=fake_tiingo(), as_of=NOW
+    )
+    for s in ("AAA", "BBB"):
+        _close_to(_rebuilt(history, s), _levels(tr, f"live:tiingo:{s}"))
+
+
+def _action(symbol, day, source="tiingo", **changed):
+    return dict(_dividend(symbol, day, 1.0, source), **changed)
+
+
+def _ids_of(instrument, symbol, *, source="tiingo", **kw):
+    return [
+        _ident(instrument, "source_symbol", f"{source}:{symbol}", source, **kw),
+        _ident(instrument, "ticker", symbol, "openfigi"),
+    ]
+
+
+def test_history_store_rebuilds_the_total_return(tmp_path):
+    """A dividend, then on one later day a 2:1 split, a dividend per old share and a special one
+    per new share; and for BBB the actions the recipe refuses, each named with its flag."""
+    days = SESS["session_date"].to_pylist()
+    held = [100.0, 101.0, 100.0, 51.0, 52.0]
+    prices = [_price("AAA", d, c) for d, c in zip(days, held, strict=True)]
+    prices += [_price("BBB", d, 20.0 + i) for i, d in enumerate(days)]
+    split = _split("AAA", days[3], "tiingo")
+    ratios = dict(ratio_old=1.0, ratio_new=2.0, amount=None, currency=None, per_share_basis=None)
+    actions = [
+        _action("AAA", days[1], amount=0.5, per_share_basis=None),
+        split,
+        _action("AAA", days[3], amount=0.8, per_share_basis="old_share"),
+        _action("AAA", days[3], amount=0.3, action_type="cash_dividend_special"),
+        _action("BBB", days[1], amount=0.2, currency="EUR"),
+        _action("BBB", days[1], action_type="spin_off", amount=None),
+        _action("BBB", days[1], action_type="rights", amount=None),
+        _action("BBB", days[2], action_type="split", **{**ratios, "ratio_new": 0.0}),
+        _action("BBB", days[3], action_type="stock_dividend", **{**ratios, "ratio_new": 1.1}),
+        _action("BBB", days[3], amount=0.4, per_share_basis=None),
+        _action("BBB", days[4], amount=1.5, action_type="spin_off"),
+    ]
+    ids = _ids_of(I1, "AAA") + _ids_of(I2, "BBB")
+    with junction_store(tmp_path, prices, ids, actions) as s:
+        kw = dict(profile="server", store=s, as_of=AS_OF)
+        history = api.price_history(["AAA", "BBB"], START, END, **kw)
+        tr = api.prices(["AAA", "BBB"], START, END, adjust="total_return", **kw)
+    assert [
+        (r["input"], r["ex_date"], r["kind"], r["value"], r["currency"])
+        for r in history.actions.to_pylist()
+    ] == [
+        ("AAA", days[1], "dividend", 0.5, "USD"),
+        ("AAA", days[3], "dividend", 0.3, "USD"),
+        ("AAA", days[3], "dividend", 0.4, "USD"),  # 0.8 per old share, 0.4 per new one
+        ("AAA", days[3], "split", 2.0, None),
+        ("BBB", days[3], "split", 1.1, None),
+        ("BBB", days[4], "dividend", 1.5, "USD"),
+    ]
+    assert [
+        (r["input"], r["ex_date"], r["action_type"], r["reason"])
+        for r in history.left_out.to_pylist()
+    ] == [
+        ("BBB", days[1], "cash_dividend_regular", "currency_mismatch"),
+        ("BBB", days[1], "rights", "rights_unvalued"),
+        ("BBB", days[1], "spin_off", "spin_off_unvalued"),
+        ("BBB", days[2], "split", "action_invalid"),
+        ("BBB", days[3], "cash_dividend_regular", "action_invalid"),
+    ]
+    flags = {(r["instrument_id"], r["session_date"]): r["flags"] for r in tr.to_pylist()}
+    assert flags[I2, days[1]] == "currency_mismatch,rights_unvalued,spin_off_unvalued"
+    assert flags[I2, days[2]] == flags[I2, days[3]] == "action_invalid"
+    aaa = _levels(tr, I1)
+    assert aaa[days[3]] / aaa[days[2]] == pytest.approx((2 * 51.0 + 2 * 0.4 + 2 * 0.3) / 100.0)
+    _close_to(_rebuilt(history, "AAA"), aaa)
+    _close_to(_rebuilt(history, "BBB"), _levels(tr, I2))
+
+
+def test_history_actions_between_sessions_and_a_bad_close(tmp_path):
+    """A weekend ex-date keeps its date, known at Monday's open; a split and a dividend over a
+    session whose close is not a price still rebuild the total return."""
+    first, last = date(2025, 6, 5), date(2025, 6, 10)
+    cal = sessions("XNYS", first, last)
+    at = dict(zip(cal["session_date"].to_pylist(), cal["close_utc"].to_pylist(), strict=True))
+    closes = dict(zip(at, [100.0, 0.0, 50.0, 51.0], strict=True))
+    prices = [
+        dict(_price("AAA", START, c), valid_date=d, known_at=at[d]) for d, c in closes.items()
+    ]
+    monday = datetime(2025, 6, 9, 13, 30, tzinfo=UTC)
+    actions = [
+        _split("AAA", date(2025, 6, 6), "tiingo"),
+        _action("AAA", date(2025, 6, 7), amount=0.7, known_at=monday),
+    ]
+    with junction_store(tmp_path, prices, _ids_of(I1, "AAA"), actions) as s:
+        kw = dict(profile="server", store=s, as_of=datetime(2025, 6, 11, tzinfo=UTC))
+        history = api.price_history(["AAA"], first, last, **kw)
+        tr = api.prices(["AAA"], first, last, adjust="total_return", **kw)
+    assert history.prices["close"].to_pylist() == [100.0, 0.0, 50.0, 51.0]  # as adjust="raw"
+    assert history.actions["ex_date"].to_pylist() == [date(2025, 6, 6), date(2025, 6, 7)]
+    assert history.actions["known_at"].to_pylist()[1] == monday
+    _close_to(_rebuilt(history, "AAA"), _levels(tr, I1))
+
+
+def test_history_past_as_of_hides_a_later_correction(tmp_path):
+    days = SESS["session_date"].to_pylist()
+    fixed = datetime(2025, 6, 7, 9, 0, tzinfo=UTC)
+    prices = [_price("AAA", d, 100.0 + i) for i, d in enumerate(days)]
+    prices.append(dict(prices[1], close=111.0, known_at=fixed, known_at_kind="collected",
+                       known_at_basis="fetch_time"))  # fmt: skip
+    seen = CLOSES[days[1]]
+    actions = [
+        _action("AAA", days[2], amount=1.0, known_at=seen),
+        _action("AAA", days[2], amount=2.0, known_at=fixed, known_at_kind="collected"),
+    ]
+    with junction_store(tmp_path, prices, _ids_of(I1, "AAA"), actions) as s:
+
+        def read(as_of):
+            kw = dict(profile="server", store=s, as_of=as_of)
+            history = api.price_history(["AAA"], START, END, **kw)
+            tr = api.prices(["AAA"], START, END, adjust="total_return", **kw)
+            _close_to(_rebuilt(history, "AAA"), _levels(tr, I1))
+            (action,) = history.actions.to_pylist()
+            row = history.prices.to_pylist()[1]
+            return row["close"], row["known_at"], action["value"], action["known_at"]
+
+        assert read(fixed - (fixed - CLOSES[days[4]]) / 2) == (101.0, seen, 1.0, seen)
+        assert read(AS_OF) == (111.0, fixed, 2.0, fixed)
+        early = api.price_history(
+            ["AAA"], START, END, profile="server", store=s, as_of=datetime(2020, 1, 1, tzinfo=UTC)
+        )
+    assert (early.prices.num_rows, early.actions.num_rows, early.left_out.num_rows) == (0, 0, 0)
+    assert early.prices.schema.equals(api.HISTORY_PRICES_SCHEMA)
+
+
+def test_history_takes_each_source_on_its_sessions_and_names_the_rest(tmp_path):
+    """my_broker wins the first three sessions, massive the last two (known one minute later, so
+    a date taken from the wrong series would show)."""
+    days = SESS["session_date"].to_pylist()
+    prices, ids = _two_sources(range(3), range(5))
+    late = {d: CLOSES[d].replace(minute=1) for d in days}
+    for p in prices:
+        if p["source_code"] == "massive":
+            p["known_at"] = late[p["valid_date"]]
+    actions = [
+        _dividend("t_x", days[1], 1.0, "my_broker"),
+        _split("AAA", days[2], "massive"),
+        _dividend("AAA", days[3], 2.0, "massive"),
+    ]
+    with junction_store(tmp_path, prices, ids, actions) as s:
+        kw = dict(profile="server", store=s, as_of=AS_OF)
+        history = api.price_history(["AAA"], START, END, **kw)
+        tr = api.prices(["AAA"], START, END, adjust="total_return", **kw)
+        every = api.price_history(["AAA"], START, END, actions_from="any", **kw)
+        tr_any = api.prices(["AAA"], START, END, adjust="total_return", actions_from="any", **kw)
+    assert history.prices["source_code"].to_pylist() == ["my_broker"] * 3 + ["massive"] * 2
+    assert history.prices["known_at"].to_pylist() == [
+        *(CLOSES[d] for d in days[:3]),
+        *(late[d] for d in days[3:]),
+    ]
+    assert history.actions["value"].to_pylist() == [1.0, 2.0]
+    assert history.left_out.to_pylist() == [
+        {"instrument_id": I1, "input": "AAA", "ex_date": days[2], "action_type": "split",
+         "source_code": "massive", "reason": api.ACTION_OF_OTHER_SOURCE_DROPPED}
+    ]  # fmt: skip
+    _close_to(_rebuilt(history, "AAA"), _levels(tr, I1))
+    assert every.actions["value"].to_pylist() == [1.0, 2.0, 2.0] and every.left_out.num_rows == 0
+    _close_to(_rebuilt(every, "AAA"), _levels(tr_any, I1))
+
+
+def test_history_dates_follow_the_series_mapping(tmp_path):
+    """I1 traded as OLD then NEW, both held on the third session with one value: the earlier date
+    counts. OLD names I2 afterwards: its later rows never lend a date to I1."""
+    days = SESS["session_date"].to_pylist()
+    late = datetime(2025, 6, 7, tzinfo=UTC)
+    prices = [_price("OLD", d, 100.0 + i) for i, d in enumerate(days)]
+    prices += [
+        dict(_price("NEW", d, 100.0 + i), known_at=late) for i, d in enumerate(days) if i > 1
+    ]
+    ids = [
+        _ident(I1, "source_symbol", "tiingo:OLD", "tiingo", valid_to=days[3]),
+        _ident(I1, "source_symbol", "tiingo:NEW", "tiingo", valid=days[2]),
+        _ident(I2, "source_symbol", "tiingo:OLD", "tiingo", valid=days[3]),
+        _ident(I1, "ticker", "AAA", "openfigi"),
+        _ident(I1, "isin", "US0000000001", "openfigi"),
+    ]
+    with junction_store(tmp_path, prices, ids) as s:
+        kw = dict(profile="server", store=s, as_of=AS_OF)
+        history = api.price_history(["AAA", "US0000000001"], START, END, **kw)
+    rows = history.prices.to_pylist()
+    # two inputs for one instrument: each has its rows
+    assert [r["input"] for r in rows] == ["AAA"] * 5 + ["US0000000001"] * 5
+    assert {r["instrument_id"] for r in rows} == {I1}
+    want = [*(CLOSES[d] for d in days[:3]), late, late]
+    assert [r["known_at"] for r in rows] == want * 2
+
+
+def test_history_refuses_what_prices_refuses(store):
+    with pytest.raises(MissingKeyError):
+        api.price_history(["AAA"], START, END)
+    with pytest.raises(UnknownInstrumentError):
+        api.price_history(["AAA", "ZZZ"], START, END, adapter=fake_tiingo(), as_of=NOW)
+    with pytest.raises(ValueError, match="precedence"):
+        api.price_history(["AAA"], START, END, adapter=fake_tiingo(), precedence=["tiingo"])
+    with pytest.raises(ValueError, match="start"):
+        api.price_history(["AAA"], END, START, adapter=fake_tiingo())
+    with pytest.raises(ValueError, match="profile"):
+        api.price_history(["AAA"], START, END, profile="local")
+    kw = dict(profile="server", store=store, as_of=AS_OF)
+    with pytest.raises(ValueError, match="actions_from"):
+        api.price_history(["AAA"], START, END, actions_from="all", **kw)
+    with pytest.raises(UnknownSourceError):
+        api.price_history(["AAA"], START, END, source="nope", **kw)
+    with pytest.raises(api.NoDataError):
+        api.price_history(["AAA"], START, END, source="massive", **kw)

@@ -53,6 +53,11 @@ PUBLIC: list[tuple[str, str, list | None]] = [
             call(3, "source", "adjust", "profile", "adapter"),
         ],
     ),  # fmt: skip
+    (
+        "market_data.api",
+        "price_history",
+        [call(3, *(k for k in PRICES_KEYWORDS if k != "adjust"))],
+    ),  # fmt: skip
     ("market_data.api", "effective_precedence", [call(3)]),
     ("market_data.api", "ApiError", None),
     ("market_data.api", "MissingKeyError", None),  # built with one message (test below)
@@ -75,6 +80,10 @@ PUBLIC: list[tuple[str, str, list | None]] = [
     ("market_data.api", "RAW_SERVER_SCHEMA", None),
     ("market_data.api", "TOTAL_RETURN_LIVE_SCHEMA", None),
     ("market_data.api", "TOTAL_RETURN_SERVER_SCHEMA", None),
+    ("market_data.api", "PriceHistory", None),
+    ("market_data.api", "HISTORY_PRICES_SCHEMA", None),
+    ("market_data.api", "HISTORY_ACTIONS_SCHEMA", None),
+    ("market_data.api", "HISTORY_LEFT_OUT_SCHEMA", None),
     (
         "market_data.adapters.massive",
         "MassiveAdapter",

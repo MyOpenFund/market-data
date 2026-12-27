@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **`api.price_history(instruments, start, end, ...)`**: raw closes with the instant each became
+  known, and the splits and dividends to apply to them, from a store or a live source, read as
+  `api.prices` reads them. For a backtest that rebuilds its own returns: they equal
+  `prices(adjust="total_return")`. Actions it does not apply are listed in `left_out`, with the
+  reason. `prices` is unchanged. What each value means: `docs/PUBLIC_API.md`.
+
 ## 0.3.0 (2026-12-27)
 
 Upgrading a store and a job from 0.2.0: README, "From 0.2.0 to 0.3.0".
