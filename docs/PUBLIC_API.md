@@ -107,7 +107,9 @@ The messages the MCP matches, both tested: a `MassiveKeyError` on HTTP 403 start
   split of its ex-date, which converts it.
 - `repaired_at` (both tables): when `market-data repair` wrote the value returned, null when it is the
   source's own. A repair moves no `known_at`: the value counts from the day of the one it replaces, and
-  an action it added from its ex-date's open on `mic`. `PriceHistory.repaired` counts these rows, for a
+  an action it added from its ex-date's open on the calendar of `mic` (the store does not say the
+  exchange; from the repair itself when that calendar does not reach the ex-date). A source that sends
+  its old value again after a repair corrects nothing: the value has its first date. `PriceHistory.repaired` counts these rows, for a
   backtest to say that it used repaired values. An `as_of` before `repaired_at` gives the old value.
 - A source that moves an ex-date leaves both the old action and the new one, as in the total return of
   `api.prices`.

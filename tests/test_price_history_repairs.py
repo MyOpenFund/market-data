@@ -132,23 +132,37 @@ def test_a_repaired_close_counts_from_the_close_it_replaces(tmp_path):
 
 
 def test_a_source_after_a_repair(tmp_path):
-    """The old close sent again is a change, dated when fetched, and a repair of it takes that
-    date. The repaired close sent by the source itself changes nothing."""
+    """The old close sent again (another volume) corrects nothing: it is back with its first date,
+    and a second repair opens no hole. Only a close the source had not just sent moves the date."""
     base = [_price("AAA", d, 100.0) for d in DAYS]
-    repairs = [repaired(base[i], at(1), close=800.0) for i in range(3)]
-    repairs.append(repaired(base[1], at(3), close=800.0))
+    repairs = [
+        repaired(base[0], at(1), close=800.0),
+        repaired(base[0], at(3), close=800.0),
+        *(repaired(base[i], at(1), close=800.0) for i in (1, 2)),
+        repaired(base[3], at(2), close=800.0),
+        repaired(base[4], at(1), close=800.0),
+        repaired(base[4], at(3), close=900.0),
+    ]
     prices = [
         *base,
         fetched(base[0], at(2), volume=99),
-        fetched(base[1], at(2), volume=99),
-        fetched(base[2], at(2), close=800.0),
+        fetched(base[1], at(2), close=800.0),
+        fetched(base[2], at(2), close=120.0),
+        fetched(base[3], at(1), close=120.0),
+        fetched(base[3], at(3)),
+        fetched(base[4], at(2), close=800.0),
+        fetched(base[4], at(4), close=800.0, volume=99),
     ]
+    c = [CLOSES[d] for d in DAYS]
     with store_of(tmp_path, prices, repairs=repairs) as s:
-        got = closes(read(s))[:3]
-    assert got == [
-        (100.0, at(2), None),
-        (800.0, at(2), at(3)),
-        (800.0, CLOSES[DAYS[2]], at(1)),
+        now, between = closes(read(s)), closes(read(s, at(2)))
+    assert between[0] == (100.0, c[0], None)  # shown at the close: no look-ahead
+    assert now == [
+        (800.0, c[0], at(3)),
+        (800.0, c[1], at(1)),
+        (120.0, at(2), None),
+        (100.0, at(3), None),  # 100, 120, repaired, 100: two corrections
+        (800.0, c[4], at(1)),  # 800 counts from the close by the first repair, not by the source
     ]
 
 
@@ -218,6 +232,27 @@ def test_an_action_added_on_a_day_off_is_known_at_the_next_open(tmp_path):
     assert acts(history) == [("split", 2.0, datetime(2025, 6, 9, 13, 30, tzinfo=UTC), late)]
 
 
+def test_an_added_split_the_calendar_cannot_date_is_known_from_the_repair(tmp_path):
+    """Shanghai's calendar starts in 1990: an older ex-date has no open there. The call answers,
+    with the repair's own instant, and the other split keeps its open."""
+    old = date(1980, 1, 3)
+    prices = [_price("AAA", d, 100.0) for d in DAYS]
+    fixes = [repaired(_split("AAA", d, "tiingo"), at(1)) for d in (old, DAYS[2])]
+    ids = _ids_of(I1, "AAA", valid=date(1970, 1, 1))
+    with store_of(tmp_path, prices, repaired_actions=fixes, ids=ids) as s:
+        kw = dict(profile="server", store=s, as_of=AS_OF)
+        shanghai = api.price_history(["AAA"], old, END, mic="XSHG", **kw)
+        unknown = api.price_history(["AAA"], old, END, mic="NOPE", **kw)
+        new_york = api.price_history(["AAA"], old, END, **kw)
+    opened = datetime(2025, 6, 4, 1, 30, tzinfo=UTC)
+    assert acts(shanghai) == [("split", 2.0, at(1), at(1)), ("split", 2.0, opened, at(1))]
+    assert acts(unknown) == [("split", 2.0, at(1), at(1))] * 2
+    assert acts(new_york) == [
+        ("split", 2.0, datetime(1980, 1, 3, 14, 30, tzinfo=UTC), at(1)),
+        ("split", 2.0, OPENS[DAYS[2]], at(1)),
+    ]
+
+
 def _versions(rng, first, content, changes):
     """Up to five later versions of ``first``, by the source or a repair, one per instant."""
     out = [(first, False)]
@@ -231,18 +266,54 @@ def _versions(rng, first, content, changes):
 def _expected(versions, column, as_of):
     """(value, known_at, repaired_at) by the documented rule, one version at a time."""
     value = since = mark = None
+    source = None  # (value, mark) as the source's previous version left them
     for row, repair in versions:
         if row["known_at"] > as_of:
             break
         if since is None:
             value, since = row[column], row["known_at"]
         elif row[column] != value:
-            value, mark = row[column], row["known_at"] if repair else None
-            since = since if repair else row["known_at"]
+            if repair:
+                value, mark = row[column], row["known_at"]
+            elif row[column] == source[0]:
+                value, mark = source
+            else:
+                value, since, mark = row[column], row["known_at"], None
+        if not repair:
+            source = value, mark
     return value, since, mark
 
 
-@pytest.mark.parametrize("seed", range(4))
+def _without_repairs(versions, column, as_of):
+    """The rule for a source alone: the start of the last unbroken run of one value."""
+    known = [row for row, _ in versions if row["known_at"] <= as_of]
+    since = known[0]["known_at"]
+    for before, row in zip(known, known[1:], strict=False):
+        if row[column] != before[column]:
+            since = row["known_at"]
+    return known[-1][column], since, None
+
+
+def test_the_rule_worked_by_hand_on_the_cases_that_matter():
+    c, day = CLOSES[DAYS[0]], DAYS[0]
+    for sent, want in {
+        "S100 R800 S100": (100.0, c, None),
+        "S100 R800 S100 R800": (800.0, c, at(3)),
+        "S100 R800 S800": (800.0, c, at(1)),
+        "S100 R800 S120": (120.0, at(2), None),
+        "S100 S120 R800 S100": (100.0, at(3), None),
+        "S100 S120 R800 S120": (120.0, at(1), None),
+        "S100 R800 S800 R900 S800": (800.0, c, at(1)),
+    }.items():
+        versions = [
+            (dict(_price("AAA", day, float(x[1:])), **({"known_at": at(n)} if n else {})),
+             x[0] == "R")
+            for n, x in enumerate(sent.split())
+        ]  # fmt: skip
+        assert _expected(versions, "close", AS_OF) == want, sent
+
+
+@pytest.mark.parametrize("seed", range(6))
 def test_every_instant_of_random_histories(tmp_path, seed):
     """At each instant where something becomes known and one second before: the closes of
     ``prices``, the dates of the rule worked by hand, nothing dated after ``as_of``, and a repair
@@ -281,6 +352,15 @@ def test_every_instant_of_random_histories(tmp_path, seed):
                 (d, *_expected(vs, "amount", as_of))
                 for d, vs in paid.items() if vs[0][0]["known_at"] <= as_of
             ]  # fmt: skip
+            for table, column, got in (
+                (priced, "close", history.prices), (paid, "amount", history.actions)
+            ):  # fmt: skip
+                day, value = ("session_date", "close") if table is priced else ("ex_date", "value")
+                by_day = {r[0]: r[1:] for r in rows(got, day, value, "known_at", "repaired_at")}
+                for d, versions in table.items():
+                    repairs = [row["known_at"] for row, repair in versions if repair]
+                    if d in by_day and as_of < min(repairs, default=AS_OF):
+                        assert by_day[d] == _without_repairs(versions, column, as_of)
             for table in (history.prices, history.actions):
                 assert not table.num_rows or pc.max(table["known_at"]).as_py() <= as_of
             if raw.num_rows:

@@ -484,10 +484,13 @@ def price_history(
     ``repaired_at`` (UTC, null when the source's own value is returned)
         When ``market-data repair`` wrote the value returned. A repair moves no ``known_at``: the
         row keeps the date it had just before (its session's close, or the source's last
-        correction), and an action a repair added has the date of one first seen late, the ex-date's
-        open on ``mic``. So a backtest that honours ``known_at`` uses the repaired value from that
-        day on: say so, with ``PriceHistory.repaired``. An ``as_of`` before ``repaired_at``
-        gives the old value. A source's correction that follows a repair is a change like any other.
+        correction). An action a repair added has the date of one first seen late, the ex-date's
+        open on the calendar of ``mic``: the store does not say the exchange, so pass the right one
+        for shares listed elsewhere; when that calendar does not reach the ex-date, the instant of
+        the repair. So a backtest that honours ``known_at`` uses the repaired value from that day
+        on: say so, with ``PriceHistory.repaired``. An ``as_of`` before ``repaired_at`` gives the
+        old value. After a repair, a value the source had not sent just before is its correction,
+        dated when collected; its old value sent again corrects nothing, and has its first date.
 
     ``actions``, one row per action (one ex-date may have several)
         ``split`` (splits, stock dividends): ``value`` is new shares per old share, 2.0 for a 2:1
@@ -1304,12 +1307,13 @@ def _known_since(
 ) -> pa.Table:
     """One row per ``natural_key`` of ``facts`` (every version), with
 
-    - ``known_at``: that of the last version known at ``as_of`` that changed the ``content`` and is
-      no repair, or of the first version: 100, 101, 100 is known from the last change (nulls and NaN
-      are values). A repair moves no date, whatever it replaces; one that comes first added its
-      action, dated as one seen late (``_added_known_at``).
-    - ``repaired_at``: that of the last version that changed the content when it is a repair, else
-      null."""
+    - ``known_at``: that of the last version known at ``as_of`` that corrects the ``content``, or of
+      the first version: 100, 101, 100 is known from the last change (nulls and NaN are values). A
+      correction differs from the version before it and from the source's own version before it: a
+      repair is none, nor is the old value the source sends again after one. A repair that comes
+      first added its action, dated as one seen late (``_added_known_at``).
+    - ``repaired_at``: that of the repair that wrote the content, null when the source did. The
+      source's old value sent again after a repair is what it was before."""
     bound = pa.scalar(as_of.astimezone(UTC), facts.schema.field("known_at").type)
     marked = _REPAIRED in facts.column_names  # a live read holds no repair
     announced = ["announce_date"] if "announce_date" in facts.column_names else []
@@ -1321,32 +1325,45 @@ def _known_since(
     n = rows.num_rows
     repaired = rows[_REPAIRED].to_numpy() if marked else np.zeros(n, bool)
 
-    def changes(columns: Sequence[str]) -> np.ndarray:
-        """Whether each row differs from the one before it (True for the first)."""
-        out = np.zeros(n, bool)
-        out[:1] = True
+    at = np.arange(n)
+
+    def differs(columns: Sequence[str], other: np.ndarray) -> np.ndarray:
+        """Whether each row differs from the row ``other`` gives for it (True for -1, none)."""
+        out = other < 0
         for c in columns:
             encoded = pc.dictionary_encode(rows[c].combine_chunks(), null_encoding="encode")
             codes = encoded.indices.to_numpy(zero_copy_only=False)
-            out[1:] |= codes[1:] != codes[:-1]
+            out |= codes != codes[other]
         return out
 
-    new_key = changes(natural_key)
-    changed = new_key | changes(content)
+    new_key = differs(natural_key, at - 1)
+    changed = new_key | differs(content, at - 1)
+    # the source's own version before each row, -1 when the key has none
+    source = np.maximum.accumulate(np.where(repaired, -1, at))
+    source = np.append(-1, source[:-1])[:n]
+    source[source < np.maximum.accumulate(np.where(new_key, at, 0))] = -1
+    resent = changed & ~repaired & ~differs(content, source)
     last = np.flatnonzero(np.append(new_key[1:], True)[:n])
 
     def latest_of(mask: np.ndarray) -> np.ndarray:
         """For the last version of each key, the row of the latest version where ``mask``."""
-        return np.maximum.accumulate(np.where(mask, np.arange(n), 0))[last]
+        return np.maximum.accumulate(np.where(mask, at, 0))[last]
 
-    dated, written = latest_of(new_key | (changed & ~repaired)), latest_of(changed)
+    dated = latest_of(new_key | (changed & ~repaired & ~resent))
+    # who wrote the content; for a value sent again, who had written it the first time
+    writer = np.maximum.accumulate(np.where(changed, at, 0))
+    first_time: dict[int, int] = {}
+    for i in np.flatnonzero(resent).tolist():
+        before = int(writer[source[i]])
+        first_time[i] = first_time.get(before, before)
+    written = np.array([first_time.get(i, i) for i in writer[last].tolist()], np.int64)
     since = rows["known_at"].take(pa.array(dated, pa.int64()))
     added = np.flatnonzero(repaired[dated])  # only a first version can be a repair there
     if added.size:
         first = rows.take(pa.array(dated[added], pa.int64())).to_pylist()
         instants = since.to_pylist()
-        for i, at in zip(added, _added_known_at(first, mic), strict=True):
-            instants[i] = at
+        for i, instant in zip(added, _added_known_at(first, mic), strict=True):
+            instants[i] = instant
         since = pa.array(instants, since.type)
     repairs = pc.if_else(
         pa.array(repaired[written], pa.bool_()),
@@ -1359,12 +1376,23 @@ def _known_since(
 
 def _added_known_at(rows: Sequence[Mapping[str, Any]], mic: str) -> list[datetime]:
     """The ``known_at`` of rows a repair added, by the rule of an action first seen that day: at the
-    latest the open of its ex-date (the next session's when it is none) on ``mic``."""
-    cal = actions_calendar(mic, [r["valid_date"] for r in rows], NEXT_SESSION_MARGIN)
-    return [
-        action_known_at(cal, mic, r["valid_date"], r.get("announce_date"), r["known_at"])[0]
-        for r in rows
-    ]
+    latest the open of its ex-date (the next session's when it is none) on ``mic``. An ex-date that
+    calendar cannot answer for: the repair's own instant, which that rule never goes beyond."""
+    from exchange_calendars.errors import CalendarError
+
+    def dated(rows: Sequence[Mapping[str, Any]]) -> list[datetime]:
+        cal = actions_calendar(mic, [r["valid_date"] for r in rows], NEXT_SESSION_MARGIN)
+        return [
+            action_known_at(cal, mic, r["valid_date"], r.get("announce_date"), r["known_at"])[0]
+            for r in rows
+        ]
+
+    try:
+        return dated(rows)
+    except (ValueError, CalendarError):  # out of its range, or no such calendar
+        if len(rows) == 1:
+            return [rows[0]["known_at"]]
+        return [instant for r in rows for instant in _added_known_at([r], mic)]
 
 
 def _action_values(
