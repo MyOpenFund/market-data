@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- **`price_history` dates a repaired value like the one it replaces**, no longer from the instant of
+  the repair, so a backtest that honours `known_at` has no hole there. New column `repaired_at` in
+  `prices` and `actions` (null: the source's own value), counted by `PriceHistory.repaired`. An action a
+  repair added is known from its ex-date's open. A source's own late correction keeps the date it was
+  collected, and an `as_of` before the repair still gives the old value. `api.prices` is unchanged.
+- **A ticker that lived only inside the asked range is found** by `prices` and `price_history` (a
+  company listed after `start` and delisted before `end` was "unknown"). When the range's end, its
+  start and today name nothing, the days in between decide: one instrument is taken, several raise
+  `AmbiguousInstrumentError`.
+
 ## 0.4.1 (2026-12-27)
 
 Nothing to do when upgrading from 0.4.0: no setting, contract or default changes.

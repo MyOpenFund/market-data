@@ -70,7 +70,7 @@ PUBLIC: list[tuple[str, str, list | None]] = [
     ("market_data.api", "AmbiguousInstrumentError", [call(2)]),
     ("market_data.api", "Candidate", [call(7)]),
     # private helpers the MCP calls for an input's instrument_id (the API exports no resolver)
-    ("market_data.api", "_resolve_inputs", [call(3)]),
+    ("market_data.api", "_resolve_inputs", [call(3), call(4)]),
     ("market_data.api", "_read", [call(3)]),
     ("market_data.api", "DEFAULT_LIVE_SOURCE", None),
     ("market_data.api", "LIVE_SOURCES", None),
@@ -301,10 +301,11 @@ def test_price_history_fields_and_columns():
     ]
     key = ["instrument_id", "input"]
     assert api.HISTORY_PRICES_SCHEMA.names == [
-        *key, "session_date", "close", "currency", "source_code", "known_at",
+        *key, "session_date", "close", "currency", "source_code", "known_at", "repaired_at",
     ]  # fmt: skip
     assert api.HISTORY_ACTIONS_SCHEMA.names == [
         *key, "ex_date", "kind", "value", "currency", "source_code", "known_at", "amount_basis",
+        "repaired_at",
     ]  # fmt: skip
     assert api.HISTORY_LEFT_OUT_SCHEMA.names == [
         *key, "ex_date", "action_type", "source_code", "reason",

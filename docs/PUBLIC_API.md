@@ -59,7 +59,7 @@ it to both this table and the test.
 | `market_data.api` | `RAW_SERVER_SCHEMA` | constant | the output schema of a raw store read |  |
 | `market_data.api` | `TOTAL_RETURN_LIVE_SCHEMA` | constant | the output schema of a total-return live read |  |
 | `market_data.api` | `TOTAL_RETURN_SERVER_SCHEMA` | constant | the output schema of a total-return store read |  |
-| `market_data.api` | `PriceHistory` | class | what `price_history` returns: the tables `prices`, `actions` and `left_out`, and `missing` |  |
+| `market_data.api` | `PriceHistory` | class | what `price_history` returns: the tables `prices`, `actions` and `left_out`, `missing`, and `repaired` (how many rows of `prices` and `actions` a repair wrote) |  |
 | `market_data.api` | `HISTORY_PRICES_SCHEMA` | constant | the schema of `PriceHistory.prices` |  |
 | `market_data.api` | `HISTORY_ACTIONS_SCHEMA` | constant | the schema of `PriceHistory.actions` |  |
 | `market_data.api` | `HISTORY_LEFT_OUT_SCHEMA` | constant | the schema of `PriceHistory.left_out` |  |
@@ -105,6 +105,10 @@ The messages the MCP matches, both tested: a `MassiveKeyError` on HTTP 403 start
   that open, never after the fetch that first saw it; for a changed action, the instant of the change
   (a change of pay date alone is none). A dividend filed per old share is known no earlier than the
   split of its ex-date, which converts it.
+- `repaired_at` (both tables): when `market-data repair` wrote the value returned, null when it is the
+  source's own. A repair moves no `known_at`: the value counts from the day of the one it replaces, and
+  an action it added from its ex-date's open on `mic`. `PriceHistory.repaired` counts these rows, for a
+  backtest to say that it used repaired values. An `as_of` before `repaired_at` gives the old value.
 - A source that moves an ex-date leaves both the old action and the new one, as in the total return of
   `api.prices`.
 - An action on or before the first valid close of the range, or after its last one, is listed but
