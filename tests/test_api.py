@@ -1297,6 +1297,37 @@ def test_history_dates_a_row_from_the_start_of_its_last_unchanged_run(tmp_path):
     assert before[1] == [(1.0, first)] * 4
 
 
+def test_history_dates_a_converted_dividend_no_earlier_than_its_split(tmp_path):
+    """A dividend per old share is stated per new one: known once the split's ratio is. One
+    already per new share keeps its own date."""
+    days = SESS["session_date"].to_pylist()
+    first, fixed = CLOSES[days[0]], datetime(2025, 6, 7, 9, 0, tzinfo=UTC)
+    split = dict(_split("AAA", days[2], "tiingo"), known_at=first)
+    actions = [
+        split,
+        dict(split, ratio_new=4.0, known_at=fixed, known_at_kind="collected"),
+        _action("AAA", days[2], amount=0.8, per_share_basis="old_share", known_at=first),
+        _action("AAA", days[2], amount=0.3, action_type="cash_dividend_special", known_at=first),
+    ]
+    prices = [_price("AAA", d, 100.0) for d in days]
+    with junction_store(tmp_path, prices, _ids_of(I1, "AAA"), actions) as s:
+
+        def read(as_of):
+            h = api.price_history(["AAA"], START, END, profile="server", store=s, as_of=as_of)
+            return [(r["kind"], r["value"], r["known_at"]) for r in h.actions.to_pylist()]
+
+        assert read(AS_OF) == [
+            ("dividend", 0.2, fixed),
+            ("dividend", 0.3, first),
+            ("split", 4.0, fixed),
+        ]
+        assert read(fixed.replace(hour=0)) == [
+            ("dividend", 0.3, first),
+            ("dividend", 0.4, first),
+            ("split", 2.0, first),
+        ]
+
+
 def test_history_names_the_inputs_without_a_price(tmp_path):
     """BBB's only price is before the range: no error, as ``prices``, but it is said."""
     days = SESS["session_date"].to_pylist()

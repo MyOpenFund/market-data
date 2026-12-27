@@ -444,7 +444,7 @@ def price_history(
     """The raw closes of ``instruments`` from ``start`` to ``end`` (inclusive) with the instant each
     became known, and the splits and dividends to apply to them. Same arguments, same sources in the
     same order and same errors as ``prices`` (which says nothing of a stored instrument without a
-    price in the range: here it is in ``missing``); the total-return recipe on ``prices`` and
+    row in the range: here it is in ``missing``); the total-return recipe on ``prices`` and
     ``actions`` gives ``prices(adjust="total_return")`` (unlike it, ``prices`` here keeps a close
     that is not finite and positive, as ``adjust="raw"`` does).
 
@@ -459,11 +459,13 @@ def price_history(
         than the fetch that first saw it; a changed one, the instant the change was collected. Only
         what a return uses counts as a change (close and currency; amount, currency, ratios and
         share basis): a revised volume or pay date moves no date, and a value changed then changed
-        back is known from the last change. There is one row per session, the latest known at
-        ``as_of``: a close corrected years later carries the date of the correction, and only an
-        earlier ``as_of`` gives the value it replaced. With ``profile="none"`` everything is fetched
-        now: the rows are today's version of the past, dated by these rules, and past corrections do
-        not show. When two series of one source hold the same value, the earliest date.
+        back is known from the last change. A dividend filed per old share is stated per new one, so
+        it is known no earlier than the split of its ex-date. There is one row per session, the
+        latest known at ``as_of``: a close corrected years later carries the date of the correction,
+        and only an earlier ``as_of`` gives the value it replaced. With ``profile="none"``
+        everything is fetched now: the rows are today's version of the past, dated by these rules,
+        and past corrections do not show. When two series of one source hold the same value, the
+        earliest date.
 
     ``actions``, one row per action (one ex-date may have several)
         ``split`` (splits, stock dividends): ``value`` is new shares per old share, 2.0 for a 2:1
@@ -476,7 +478,9 @@ def price_history(
         of one date add up; splits multiply. An action on or before the first valid close of the
         range, or after its last one, is listed but enters no return. (With
         ``actions_from="winning_source"``, one after the instrument's last known price is in no
-        table: no source holds a price there.)
+        table: no source holds a price there.) A source
+        that moves an ex-date leaves both the old action and the new one, as in the total return of
+        ``prices``.
 
     Two sources need care. Tiingo's split is its price factor, which may include distributions: it
     is given as is. Massive's actions are whole-market lists: a live call pages through every
@@ -1205,10 +1209,12 @@ def _action_values(
         sessions_.sort()
     rows = actions.to_pylist()
     ratio: dict[tuple[str, date], float] = {}  # new shares per old one, over the ex-date's splits
+    ratio_known: dict[tuple[str, date], datetime] = {}  # since when that ratio is known
     for r in rows:
         if r["action_type"] in _SPLIT_TYPES and _positive(r["ratio_old"], r["ratio_new"]):
             key = r["instrument_id"], r["ex_date"]
             ratio[key] = ratio.get(key, 1.0) * r["ratio_new"] / r["ratio_old"]
+            ratio_known[key] = max(ratio_known.get(key, r["known_at"]), r["known_at"])
     applied, left_out = [], []
     for r in rows:
         kind, value, reason = "dividend", r["amount"], None
@@ -1232,7 +1238,8 @@ def _action_values(
         elif split is not None and r["per_share_basis"] is None:
             reason = "action_invalid"  # per old or per new share: never guessed
         elif split is not None and r["per_share_basis"] == "old_share":
-            value /= split
+            value /= split  # stated per new share: known once the ratio is
+            r["known_at"] = max(r["known_at"], ratio_known[r["instrument_id"], r["ex_date"]])
         if reason is not None:
             left_out.append({**r, "reason": reason})
         else:

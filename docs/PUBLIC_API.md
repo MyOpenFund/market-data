@@ -20,7 +20,9 @@ underscore does not make it public.
   keyword names, read from their call sites);
 - the constants keep their values, the error classes their bases, and the attributes the MCP reads
   (`inputs`, `codes`, `candidates`, `Candidate.describe()`, `max_history_days`, `max_wait_s`) stay;
-- the output columns the MCP reads are in the four schemas;
+- the output columns the MCP reads are in the four schemas of `prices`, and `PriceHistory` keeps its
+  fields and the exact columns of `HISTORY_PRICES_SCHEMA`, `HISTORY_ACTIONS_SCHEMA` and
+  `HISTORY_LEFT_OUT_SCHEMA`;
 - the messages the MCP matches stay as they are: driven through `api.prices` with a live adapter
   whose source answers HTTP 403 or 429;
 - the commands, the entry-point groups (each target loads) and the environment names below still
@@ -94,12 +96,15 @@ The messages the MCP matches, both tested: a `MassiveKeyError` on HTTP 403 start
   factor, which may include distributions.
 - `actions.known_at`: the end of the announcement day when it comes before the ex-date's open, else
   that open, never after the fetch that first saw it; for a changed action, the instant of the change
-  (a change of pay date alone is none).
+  (a change of pay date alone is none). A dividend filed per old share is known no earlier than the
+  split of its ex-date, which converts it.
+- A source that moves an ex-date leaves both the old action and the new one, as in the total return of
+  `api.prices`.
 - An action on or before the first valid close of the range, or after its last one, is listed but
   enters no return.
 - `left_out`: the actions of the range that were not applied, with the reason (the flags of
   `prices(adjust="total_return")`). A split left out leaves a false jump in the closes.
-- `missing`: the inputs without a price in the range (from a store: no error, as for `prices`).
+- `missing`: the inputs without a row in `prices` (from a store: no error, as for `api.prices`).
 - Live from Massive, the call pages through every dividend and split of the whole market over the
   range.
 
