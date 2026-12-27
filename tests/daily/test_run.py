@@ -17,6 +17,7 @@ import pytest
 from conftest import FIGI, PUBLICATION_DELAY
 
 from market_data.daily import run as run_module
+from market_data.daily.config import DailyConfig
 from market_data.daily.publish import PublishError
 from market_data.daily.report import write_daily_report
 from market_data.daily.run import run_daily
@@ -644,7 +645,7 @@ def test_symbols_due_when_one_list_is_old(daily_world):
         if b'"active": "false"' in sidecar.with_suffix(".bin").read_bytes():
             meta = _json.loads(sidecar.read_text())
             sidecar.write_text(_json.dumps({**meta, "fetched_at": old}))
-    assert w.run().exit_code == 0  # the active list is fresh, the inactive one 10 days old
+    assert w.run().exit_code == 0  # the active list is fresh, the inactive one two weeks old
     assert len(_symbol_requests(w)) == 2
 
 
@@ -1050,6 +1051,29 @@ def test_today_refused_before_the_trade_date_turned_is_not_published(daily_world
     assert (result.outcome, result.exit_code) == ("degraded", 3), result.line
     assert _report(w)["error"] is None
     assert "session_not_published" in _report(w)["reasons"]
+
+
+# 2026-12-23 closes at 16:00 ET: with the product's own delay (six hours) it is due at 22:00 ET
+_DELAY_OVER = [_new_york(date(2026, 12, 23), 22), _new_york(date(2026, 12, 23), 21, 59)]
+
+
+@pytest.mark.parametrize("daily_world", _DELAY_OVER, indirect=True, ids=["due", "a_minute_early"])
+def test_the_product_s_own_delay_decides_the_night(daily_world):
+    """A whole night under the default delay, not the world's: the session is fetched and priced
+    from the minute it is due, and not asked before."""
+    w, newest = daily_world, date(2026, 12, 23)
+    assert w.cal.due[-1] == newest
+    w.massive.now = _new_york(newest, 9)
+    w.catch_up(w.cal.due[-2])
+    w.massive.now = now = w.cal.now
+    default = DailyConfig.from_env({}).publication_delay
+    result = w.run(publication_delay=default, deps=w.deps(now=lambda: now))
+    due = now == _DELAY_OVER[0]
+    assert (result.outcome, result.exit_code) == ("ok", 0), result.line
+    assert _report(w)["sessions_done"] == ([newest.isoformat()] if due else [])
+    assert len(w.massive.grouped()) == (1 if due else 0)
+    prices = w.read("prices")
+    assert prices.filter(pc.equal(prices["valid_date"], newest)).num_rows == (4 if due else 0)
 
 
 def test_daily_key_refused_stays_an_error(daily_world):
