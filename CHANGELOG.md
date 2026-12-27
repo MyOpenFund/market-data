@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2026-12-27)
+
+Nothing to do when upgrading from 0.3.0: no setting, contract or default changes.
 
 - **`api.price_history(instruments, start, end, ...)`**: raw closes with the instant each became
   known, and the splits and dividends to apply to them, from a store or a live source, read as
