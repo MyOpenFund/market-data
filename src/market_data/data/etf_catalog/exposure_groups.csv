@@ -1,0 +1,97 @@
+exposure_group,label,keywords
+us_large_cap_blend,US large companies,cap largecap
+us_broad_value,US value stocks across company sizes,cheap factor
+us_sector_health_care,US health care stocks,sector healthcare pharma medical
+us_sector_energy,US energy stocks,sector oil gas
+em_equity,Emerging markets stocks,em developing
+china_equity,China stocks,emerging market em country chinese asia
+ust_7_10y,"US Treasury bonds, 7 to 10 years",intermediate medium government duration rate
+ust_20y_plus,"US Treasury bonds, 20 years and more",long term government duration rate
+usd_index_long,"US dollar against a basket of major currencies, gains when the dollar rises",usd dxy forex fx
+gold,Gold,precious metal bullion
+broad_commodities,Broad basket of commodities,raw material energy metal agriculture
+ust_bills_short,"US Treasury bills, under one year",short term government cash money market rate
+us_large_cap_growth_nasdaq,Nasdaq-100 large growth companies,technology tech cap largecap nasdaq us
+us_small_cap,US small companies,cap smallcap
+developed_ex_us_equity,Developed markets stocks outside the US,international foreign world eafe
+europe_equity,Developed Europe stocks,european international
+japan_equity,Japan stocks,japanese country asia international
+ust_tips,US inflation-linked Treasury bonds (TIPS),government real yield protected
+us_aggregate_bonds,US investment-grade bond market as a whole,aggregate broad core total government corporate
+us_ig_corporate,US investment-grade corporate bonds,credit company ig
+us_high_yield,US high-yield corporate bonds,junk credit hy company
+em_usd_sovereign,Emerging markets government bonds in dollars,em sovereign developing hard currency usd
+intl_bonds_usd_hedged,"Bonds outside the US, hedged to the dollar",international foreign global aggregate
+silver,Silver,precious metal bullion
+us_reits,US listed real estate (REITs),property
+eur_vs_usd,Euro against the US dollar,eur forex fx
+jpy_vs_usd,Japanese yen against the US dollar,jpy japan forex fx
+us_sector_technology,US technology stocks,sector tech software
+us_sector_financials,US financial stocks,sector bank insurance finance
+us_sector_utilities,US utilities stocks,sector electricity power
+us_sector_consumer_staples,US consumer staples stocks,sector defensive food household
+us_sector_consumer_discretionary,US consumer discretionary stocks,sector cyclical retail
+us_sector_industrials,US industrial stocks,sector industry
+us_sector_materials,US materials stocks,sector chemical mining
+global_equity,"World stocks, all countries",global world acwi
+developed_equity,"Developed markets stocks, all regions",world global
+us_total_market,"US stocks of all sizes, total market",total whole broad market
+us_large_cap_equal_weight,"US large companies, equal weights",equally weighted cap largecap
+us_large_cap_dow,"US large companies, the 30 of the Dow Jones",djia cap largecap
+us_mid_cap,US medium-size companies,midcap middle cap mid
+us_large_cap_value,US large value companies,cheap factor cap largecap
+us_large_cap_growth,US large growth companies,factor cap largecap
+us_factor_momentum,US stocks with strong momentum,factor
+us_factor_min_volatility,US stocks chosen for low volatility,factor minimum min vol defensive
+us_factor_quality,US stocks of high quality,factor profitable
+us_factor_value,US value stocks (factor),cheap
+us_dividend_growth,US companies with growing dividends,income growth
+us_dividend_yield,US companies with high dividends,income yield
+us_dividend_quality,US companies with solid dividends,income quality
+us_sector_real_estate,US real estate stocks,sector reit property
+us_sector_communication,US communication services stocks,sector telecom media
+us_industry_semiconductors,Semiconductor stocks listed in the US,chip sector industry tech technology
+us_industry_biotech,US biotechnology stocks,biotech sector industry health care
+us_industry_regional_banks,US regional banks,bank financial sector industry
+eurozone_equity,Eurozone stocks,euro area emu europe european
+germany_equity,Germany stocks,german europe european country
+uk_equity,United Kingdom stocks,uk britain british europe european country
+canada_equity,Canada stocks,canadian country
+australia_equity,Australia stocks,australian pacific country
+switzerland_equity,Switzerland stocks,swiss europe european country
+hong_kong_equity,Hong Kong stocks,asia country
+brazil_equity,Brazil stocks,emerging market em country brazilian latin america
+india_equity,India stocks,emerging market em country indian asia
+taiwan_equity,Taiwan stocks,emerging market em country taiwanese asia
+korea_equity,South Korea stocks,em country korean asia emerging market
+mexico_equity,Mexico stocks,emerging market em country mexican latin america
+ust_1_3y,"US Treasury bonds, 1 to 3 years",short term government duration rate
+ust_3_7y,"US Treasury bonds, 3 to 7 years",intermediate medium government duration rate
+ust_broad,US Treasury bonds of all maturities,government broad rate
+ust_long,"US Treasury bonds, 10 years and more",long term government duration rate
+ust_tips_short,"US inflation-linked Treasury bonds (TIPS), under 5 years",short term government real yield protected
+us_ig_corporate_intermediate,"US investment-grade corporate bonds, 5 to 10 years",credit company ig intermediate medium
+us_ig_corporate_short,"US investment-grade corporate bonds, 1 to 5 years",credit company ig short term
+us_mbs,US mortgage-backed bonds,mbs agency securitised securitized
+us_municipal,"US municipal bonds, tax-exempt",muni state city government
+us_senior_loans,US senior loans to companies (floating rate),leveraged loans bank credit
+intl_treasuries_unhedged,"Government bonds of developed countries outside the US, unhedged",international foreign sovereign treasury
+em_local_currency_sovereign,Emerging markets government bonds in local currencies,em sovereign developing
+agriculture,Agriculture commodities,farm crop grain food
+crude_oil_wti,US crude oil (WTI),energy petroleum
+intl_reits,Listed real estate outside the US (REITs),international foreign global property
+global_infrastructure,Listed infrastructure companies worldwide,global world utility transport
+chf_vs_usd,Swiss franc against the US dollar,chf switzerland forex fx
+gbp_vs_usd,British pound against the US dollar,gbp sterling uk forex fx
+cad_vs_usd,Canadian dollar against the US dollar,cad canada forex fx
+aud_vs_usd,Australian dollar against the US dollar,aud australia forex fx
+allocation_60_40,"Mixed portfolio, about 60% stocks and 40% bonds",balanced allocation multi asset 60/40
+allocation_30_70,"Mixed portfolio, about 30% stocks and 70% bonds",conservative allocation multi asset 30/70
+allocation_40_60,"Mixed portfolio, about 40% stocks and 60% bonds",moderate allocation multi asset 40/60
+allocation_80_20,"Mixed portfolio, about 80% stocks and 20% bonds",aggressive allocation multi asset 80/20
+global_ex_us_equity,World stocks outside the US,global international foreign all country
+france_equity,France stocks,french europe european country
+italy_equity,Italy stocks,italian europe european country
+spain_equity,Spain stocks,spanish europe european country
+latam_equity,Latin America stocks,emerging market em latam
+pacific_ex_japan_equity,Developed Pacific stocks without Japan,asia australia hong kong singapore international

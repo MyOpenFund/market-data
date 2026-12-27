@@ -1889,7 +1889,9 @@ def test_declare_refuses_two_declarations_of_one_code(tmp_path):
 @pytest.fixture
 def wiki(env, monkeypatch) -> Wikipedia:
     """A fake Wikipedia behind the command: two small indices, one entry two weeks ago. The
-    corrections of the package are about the real ones: only the operator's file counts."""
+    corrections of the package are about the real ones: only the operator's file counts. ``ago``
+    counts from the day of the test, not of the import: a run may pass midnight in between."""
+    monkeypatch.setitem(globals(), "TODAY", datetime.now(UTC).date())
     shipped = load_corrections()
     monkeypatch.setattr(
         cli,
@@ -2089,7 +2091,9 @@ def test_compositions_compared_with_a_file_source(env, run, wiki, monkeypatch, c
     # after the last composition filed, and before the last session whatever weekend or holiday
     assert run("compositions", "--compare", "--since", str(ago(5))) == EXIT_DEGRADED
     assert "reasons=nothing_compared" in capsys.readouterr().out
-    # refused
+    # refused: no session opened on or after the first date, whatever today is
+    assert run("compositions", "--compare", "--since", str(ago(-1))) == EXIT_ERROR
+    assert "is after the last session opened" in capsys.readouterr().err
     assert run("compositions", "--compare", "--rebuild") == EXIT_ERROR
     assert "--rebuild has no use with it" in capsys.readouterr().err
     monkeypatch.delenv("MOF_MARKET_REPORTS")

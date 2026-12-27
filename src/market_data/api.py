@@ -124,9 +124,11 @@ __all__ = [
     "ApiError",
     "MissingKeyError",
     "NoDataError",
+    "PRICE_SPANS_SCHEMA",
     "UnknownInstrumentError",
     "UnknownSourceError",
     "effective_precedence",
+    "price_spans",
     "prices",
     "price_history",
 ]
@@ -1010,6 +1012,87 @@ def _of_series(table: pa.Table, tokens: set[str]) -> pa.Table:
     """The rows of ``table`` (source_code, source_symbol) belonging to ``tokens``."""
     token = pc.binary_join_element_wise(table["source_code"], table["source_symbol"], ":")
     return table.filter(pc.is_in(token, value_set=pa.array(sorted(tokens), pa.string())))
+
+
+# --- what a store holds ------------------------------------------------------------------------
+
+PRICE_SPANS_SCHEMA = pa.schema(
+    [
+        ("input", pa.string()),
+        ("instrument_id", pa.string()),
+        ("source_code", pa.string()),
+        ("first_session", pa.date32()),
+        ("last_session", pa.date32()),
+    ]
+)
+
+
+def price_spans(
+    instruments: Sequence[str], *, store: Any, as_of: datetime | None = None
+) -> pa.Table:
+    """Which sources of ``store`` hold prices of each input, and their first and last session
+    (``PRICE_SPANS_SCHEMA``, in the order of the inputs, then of the source codes).
+
+    ``first_session`` is the first session *with a price in that source*, known at ``as_of``
+    (tz-aware, default now): not the instrument's launch. Inputs are named as for ``prices``, on
+    today's mapping; one that names nothing, or several instruments, has no row. The rows are
+    read as ``prices`` reads them (a reused symbol counts only on the dates it names the
+    instrument); a source whose own series disagree on a session, which ``prices`` refuses, has a
+    row without dates."""
+    labels, at, now = _inputs(instruments), _aware(as_of), datetime.now(UTC)
+    identifiers = _read(store, INSTRUMENT_IDENTIFIERS, now)
+    named: dict[str, str] = {}
+    pending = labels
+    while pending and not named:
+        try:
+            named = _resolve_inputs(pending, identifiers, now.date())
+        except (UnknownInstrumentError, AmbiguousInstrumentError) as exc:
+            pending = [label for label in pending if label not in exc.inputs]
+    series = _series_of(identifiers, set(named.values()))
+    by_source: dict[str, dict[str, set[str]]] = {}  # source -> instrument -> its series
+    for inst, tokens in series.items():
+        for token in tokens:
+            by_source.setdefault(_code(token), {}).setdefault(inst, set()).add(token)
+    spans: dict[tuple[str, str], tuple[date | None, date | None]] = {}
+    for source, held in by_source.items():
+        tokens = set().union(*held.values())
+        symbols = sorted(t.partition(":")[2] for t in tokens)
+        filters = {"source_code": [source], "source_symbol": symbols}
+        rows = _facts(store, PRICES, at, filters, tokens)
+
+        def span(tokens: set[str], rows=rows, source=source) -> dict[str, tuple[date, date]]:
+            resolved = resolve_prices(
+                _of_series(rows, tokens), identifiers, as_of=at, precedence=(source,)
+            )
+            ends = resolved.group_by("instrument_id").aggregate(
+                [("session_date", "min"), ("session_date", "max")]
+            )
+            return {
+                r["instrument_id"]: (r["session_date_min"], r["session_date_max"])
+                for r in ends.to_pylist()
+            }
+
+        try:
+            found = span(tokens)
+            spans.update({(i, source): found[i] for i in held if i in found})
+        except ValueError:  # some series disagree: find whose, the others keep their dates
+            for inst, own in held.items():
+                try:
+                    if inst in (found := span(own)):
+                        spans[inst, source] = found[inst]
+                except ValueError:
+                    spans[inst, source] = (None, None)
+    out = [
+        (label, named[label], source, *spans[named[label], source])
+        for label in labels
+        if label in named
+        for source in sorted(by_source)
+        if (named[label], source) in spans
+    ]
+    return pa.Table.from_pylist(
+        [dict(zip(PRICE_SPANS_SCHEMA.names, r, strict=True)) for r in out],
+        schema=PRICE_SPANS_SCHEMA,
+    )
 
 
 # --- shared ------------------------------------------------------------------------------------

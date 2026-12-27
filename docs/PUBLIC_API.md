@@ -37,6 +37,8 @@ it to both this table and the test.
 | `market_data.api` | `prices` | function | daily prices from the store (`profile="server"`) or a live source (`profile="none"`, `adapter=`): the MCP's `market_prices` tool and notebooks (`prices(instruments, start, end, *, source, adjust, profile, store, api_key, as_of, mic, adapter, precedence, actions_from)`) |  |
 | `market_data.api` | `price_history` | function | raw closes with the instant each was known, and the splits and dividends to apply (`price_history(instruments, start, end, *, source, profile, store, api_key, as_of, mic, adapter, precedence, actions_from) -> PriceHistory`): a backtest that rebuilds its own returns |  |
 | `market_data.api` | `effective_precedence` | function | the source order of a store read (`effective_precedence(given, present, adapters_order)`) |  |
+| `market_data.api` | `price_spans` | function | which sources of a store hold prices of each input, first and last session (`price_spans(instruments, *, store, as_of)`): the MCP's `market_etfs` tool |  |
+| `market_data.api` | `PRICE_SPANS_SCHEMA` | constant | the output schema of `price_spans` |  |
 | `market_data.api` | `ApiError` | exception | base of the errors below (a `ValueError`); raised as itself when sources or series disagree on one session |  |
 | `market_data.api` | `MissingKeyError` | exception | no key for a live source |  |
 | `market_data.api` | `UnknownSourceError` | exception | a source code the store does not declare (`codes`) |  |
@@ -77,6 +79,11 @@ it to both this table and the test.
 | `market_data.etf_catalog` | `CATALOG_CODE` | constant | 0.3.0: the catalogue's code (`"mof_etf_v1"`) |  |
 | `market_data.etf_catalog` | `CatalogEntry` | class | 0.3.0: one catalogue row (frozen dataclass) |  |
 | `market_data.etf_catalog` | `load_catalog` | function | 0.3.0: `load_catalog(code=CATALOG_CODE) -> list[CatalogEntry]` |  |
+| `market_data.etf_catalog` | `CatalogInfo` | class | `code`, `chosen_on`, `selection_note` (the selection bias to state) |  |
+| `market_data.etf_catalog` | `catalog_info` | function | `catalog_info(code=CATALOG_CODE) -> CatalogInfo` |  |
+| `market_data.etf_catalog` | `ExposureGroup` | class | an exposure group in plain words (`code`, `label`, `keywords`) |  |
+| `market_data.etf_catalog` | `load_exposure_groups` | function | `load_exposure_groups(code=CATALOG_CODE) -> dict[str, ExposureGroup]` |  |
+| `market_data.etf_catalog` | `search_catalog` | function | the ETFs a few words describe (`search_catalog(query=None, *, asset_class=None, code=CATALOG_CODE) -> list[CatalogEntry]`): the MCP's `market_etfs` tool |  |
 | `market_data.profiles` | `build_profiles` | function | 0.3.0: the pure profile builder (`build_profiles(entries, *, identifiers, ncen, series_classes, company_ciks, forms_by_cik, figi_types, first_sessions, load_time)`) |  |
 | `market_data.profiles` | `ProfileBuild` | class | 0.3.0: what `build_profiles` returns |  |
 | `market_data.acceptance` | `compare_distributions` | function | 0.3.0: two sources' distributions per ex-date (`compare_distributions(actions_a, actions_b, *, tolerance)`) |  |

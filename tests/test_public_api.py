@@ -59,6 +59,8 @@ PUBLIC: list[tuple[str, str, list | None]] = [
         [call(3, *(k for k in PRICES_KEYWORDS if k != "adjust"))],
     ),  # fmt: skip
     ("market_data.api", "effective_precedence", [call(3)]),
+    ("market_data.api", "price_spans", [call(1, "store"), call(1, "store", "as_of")]),
+    ("market_data.api", "PRICE_SPANS_SCHEMA", None),
     ("market_data.api", "ApiError", None),
     ("market_data.api", "MissingKeyError", None),  # built with one message (test below)
     ("market_data.api", "UnknownSourceError", None),
@@ -108,6 +110,15 @@ PUBLIC: list[tuple[str, str, list | None]] = [
     ("market_data.etf_catalog", "CATALOG_CODE", None),
     ("market_data.etf_catalog", "CatalogEntry", None),
     ("market_data.etf_catalog", "load_catalog", [call(0), call(1), call(0, "code")]),
+    ("market_data.etf_catalog", "CatalogInfo", None),
+    ("market_data.etf_catalog", "catalog_info", [call(0), call(1)]),
+    ("market_data.etf_catalog", "ExposureGroup", None),
+    ("market_data.etf_catalog", "load_exposure_groups", [call(0), call(1)]),
+    (
+        "market_data.etf_catalog",
+        "search_catalog",
+        [call(0), call(1), call(1, "asset_class", "code")],
+    ),
     (
         "market_data.profiles",
         "build_profiles",
