@@ -6,7 +6,8 @@
   known, and the splits and dividends to apply to them, from a store or a live source, read as
   `api.prices` reads them. For a backtest that rebuilds its own returns: they equal
   `prices(adjust="total_return")`. Actions it does not apply are listed in `left_out`, with the
-  reason. `prices` is unchanged. What each value means: `docs/PUBLIC_API.md`.
+  reason, and inputs without a price in the range in `missing`. `prices` is unchanged. What each
+  value means: `docs/PUBLIC_API.md`.
 
 ## 0.3.0 (2026-12-27)
 

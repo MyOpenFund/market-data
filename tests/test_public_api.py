@@ -277,6 +277,29 @@ def test_output_columns_the_mcp_reads():
         assert "input" in schema.names
 
 
+def test_price_history_fields_and_columns():
+    from dataclasses import fields
+
+    from market_data import api
+
+    assert [f.name for f in fields(api.PriceHistory)] == [
+        "prices",
+        "actions",
+        "left_out",
+        "missing",
+    ]
+    key = ["instrument_id", "input"]
+    assert api.HISTORY_PRICES_SCHEMA.names == [
+        *key, "session_date", "close", "currency", "source_code", "known_at",
+    ]  # fmt: skip
+    assert api.HISTORY_ACTIONS_SCHEMA.names == [
+        *key, "ex_date", "kind", "value", "currency", "source_code", "known_at", "amount_basis",
+    ]  # fmt: skip
+    assert api.HISTORY_LEFT_OUT_SCHEMA.names == [
+        *key, "ex_date", "action_type", "source_code", "reason",
+    ]  # fmt: skip
+
+
 def _live(code: str, status: int, headers: dict | None = None):
     """``api.prices`` through a live adapter whose source answers ``status`` (as the MCP calls)."""
     from datetime import UTC, date, datetime

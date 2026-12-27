@@ -1101,9 +1101,9 @@ def test_history_live_rebuilds_the_total_return():
     base = {"instrument_id": "live:tiingo:AAA", "input": "AAA", "source_code": "tiingo"}
     assert history.actions.to_pylist() == [
         {**base, "ex_date": date(2025, 6, 4), "kind": "dividend", "value": 0.5, "currency": "USD",
-         "known_at": opens[0]},
+         "known_at": opens[0], "amount_basis": None},
         {**base, "ex_date": date(2025, 6, 5), "kind": "split", "value": 2.0, "currency": None,
-         "known_at": opens[1]},
+         "known_at": opens[1], "amount_basis": None},
     ]  # fmt: skip
     tr = api.prices(
         ["AAA", "BBB"], START, END, adjust="total_return", adapter=fake_tiingo(), as_of=NOW
@@ -1234,6 +1234,81 @@ def test_history_past_as_of_hides_a_later_correction(tmp_path):
         )
     assert (early.prices.num_rows, early.actions.num_rows, early.left_out.num_rows) == (0, 0, 0)
     assert early.prices.schema.equals(api.HISTORY_PRICES_SCHEMA)
+
+
+def test_history_dates_a_row_from_the_start_of_its_last_unchanged_run(tmp_path):
+    """Two revisions, on 06-07 and 06-08. A revision that leaves the returned content as it was
+    moves no date; a value changed then changed back is known from the last change."""
+    days = SESS["session_date"].to_pylist()
+    one, two = datetime(2025, 6, 7, 9, 0, tzinfo=UTC), datetime(2025, 6, 8, 9, 0, tzinfo=UTC)
+
+    def revised(row, at, **changed):
+        kw = dict(known_at=at, known_at_kind="collected", known_at_basis="fetch_time")
+        return dict(row, **kw, **changed)
+
+    base = [_price("AAA", d, 100.0) for d in days]
+    prices = [
+        *base,
+        *(_price("BBB", d, 100.0) for d in days),
+        revised(base[0], one, volume=11),  # the volume alone, twice
+        revised(base[0], two, volume=12),
+        revised(base[1], one, close=101.0),  # 100, 101, 100
+        revised(base[1], two),
+        revised(base[2], one, close=102.0),  # corrected, then the volume alone
+        revised(base[2], two, close=102.0, volume=11),
+        revised(base[3], two, currency="EUR"),
+    ]
+    acts = [_action("BBB", d, known_at=CLOSES[days[0]], amount_basis="gross") for d in days[1:]]
+    pay = date(2025, 7, 1)
+    actions = [
+        *acts,
+        revised(acts[0], one, pay_date=pay),  # the pay date alone
+        revised(acts[1], one, amount=2.0),  # 1, 2, 1
+        revised(acts[1], two),
+        revised(acts[2], one, amount=3.0),  # corrected, then the pay date alone
+        revised(acts[2], two, amount=3.0, pay_date=pay),
+        revised(acts[3], two, per_share_basis="old_share"),
+    ]
+    first = CLOSES[days[0]]
+    with junction_store(tmp_path, prices, _ids_of(I1, "AAA") + _ids_of(I2, "BBB"), actions) as s:
+
+        def read(as_of):
+            h = api.price_history(
+                ["AAA", "BBB"], START, END, profile="server", store=s, as_of=as_of
+            )
+            aaa = h.prices.filter(pc.equal(h.prices["input"], "AAA"))
+            assert set(h.actions["amount_basis"].to_pylist()) == {"gross"}
+            return (
+                list(zip(aaa["close"].to_pylist(), aaa["known_at"].to_pylist(),
+                         strict=True)),
+                list(zip(h.actions["value"].to_pylist(), h.actions["known_at"].to_pylist(),
+                         strict=True)),
+            )  # fmt: skip
+
+        now, between, before = read(AS_OF), read(two.replace(hour=0)), read(one.replace(hour=0))
+    close = [CLOSES[d] for d in days]
+    assert now[0] == [(100.0, close[0]), (100.0, two), (102.0, one), (100.0, two),
+                      (100.0, close[4])]  # fmt: skip
+    assert now[1] == [(1.0, first), (1.0, two), (3.0, one), (1.0, two)]
+    assert between[0] == [(100.0, close[0]), (101.0, one), (102.0, one), (100.0, close[3]),
+                          (100.0, close[4])]  # fmt: skip
+    assert between[1] == [(1.0, first), (2.0, one), (3.0, one), (1.0, first)]
+    assert before[0] == [(100.0, c) for c in close]
+    assert before[1] == [(1.0, first)] * 4
+
+
+def test_history_names_the_inputs_without_a_price(tmp_path):
+    """BBB's only price is before the range: no error, as ``prices``, but it is said."""
+    days = SESS["session_date"].to_pylist()
+    prices = [_price("AAA", d, 100.0) for d in days] + [_price("BBB", days[0], 20.0)]
+    with junction_store(tmp_path, prices, _ids_of(I1, "AAA") + _ids_of(I2, "BBB")) as s:
+        kw = dict(profile="server", store=s, as_of=AS_OF)
+        late = api.price_history(["BBB", "AAA", I2], days[1], END, **kw)
+        assert api.prices(["BBB", "AAA"], days[1], END, **kw).num_rows == 4
+        full = api.price_history(["BBB", "AAA"], START, END, **kw)
+    assert set(late.prices["input"].to_pylist()) == {"AAA"}
+    assert late.missing == ("BBB", I2)  # in the order asked, each input as written
+    assert full.missing == ()
 
 
 def test_history_takes_each_source_on_its_sessions_and_names_the_rest(tmp_path):

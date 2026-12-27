@@ -55,7 +55,7 @@ it to both this table and the test.
 | `market_data.api` | `RAW_SERVER_SCHEMA` | constant | the output schema of a raw store read |  |
 | `market_data.api` | `TOTAL_RETURN_LIVE_SCHEMA` | constant | the output schema of a total-return live read |  |
 | `market_data.api` | `TOTAL_RETURN_SERVER_SCHEMA` | constant | the output schema of a total-return store read |  |
-| `market_data.api` | `PriceHistory` | class | what `price_history` returns: the tables `prices`, `actions` and `left_out` |  |
+| `market_data.api` | `PriceHistory` | class | what `price_history` returns: the tables `prices`, `actions` and `left_out`, and `missing` |  |
 | `market_data.api` | `HISTORY_PRICES_SCHEMA` | constant | the schema of `PriceHistory.prices` |  |
 | `market_data.api` | `HISTORY_ACTIONS_SCHEMA` | constant | the schema of `PriceHistory.actions` |  |
 | `market_data.api` | `HISTORY_LEFT_OUT_SCHEMA` | constant | the schema of `PriceHistory.left_out` |  |
@@ -84,15 +84,24 @@ The messages the MCP matches, both tested: a `MassiveKeyError` on HTTP 403 start
 `asked to wait <seconds> s, beyond max_wait_s`.
 
 **What `price_history` states.** One row per input and session, one row per action.
-- `prices.known_at`: the session's close, or the instant a replacing value was collected. One row per
-  session, the latest known at `as_of`: a price corrected later carries the date of the correction.
+- `prices.known_at`: since when the close was known: the session's close, or the instant a replacing
+  close was collected (a revised volume moves no date). One row per session, the latest known at
+  `as_of`: a price corrected later carries the date of the correction.
 - `actions.kind` is `split` or `dividend`. A split's `value` is new shares per old share (2.0 for a
   2:1, 0.1 for a 1:10 reverse split). A dividend's `value` is cash per share in `currency`, counted
   in the shares held after a split of the same ex-date; dividends of one date add up.
+  `amount_basis` says `gross` or `net`, null when the source does not. Tiingo's split is its price
+  factor, which may include distributions.
 - `actions.known_at`: the end of the announcement day when it comes before the ex-date's open, else
-  that open, never after the fetch that first saw it; for a changed action, the instant of the change.
+  that open, never after the fetch that first saw it; for a changed action, the instant of the change
+  (a change of pay date alone is none).
+- An action on or before the first valid close of the range, or after its last one, is listed but
+  enters no return.
 - `left_out`: the actions of the range that were not applied, with the reason (the flags of
   `prices(adjust="total_return")`). A split left out leaves a false jump in the closes.
+- `missing`: the inputs without a price in the range (from a store: no error, as for `prices`).
+- Live from Massive, the call pages through every dividend and split of the whole market over the
+  range.
 
 **Flag `private, used by the MCP`.** The MCP reads an input's `instrument_id` through two private
 helpers of the server profile, since the API exports no resolver. They are held to the same promise
