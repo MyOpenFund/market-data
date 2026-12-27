@@ -1,15 +1,19 @@
 # Changelog
 
-## Unreleased
+## 0.4.1 (2026-12-27)
+
+Nothing to do when upgrading from 0.4.0: no setting, contract or default changes.
 
 - **`market-data repair`, orders of kind `spin_value`**: give one spin-off row its own value, from the
   first stored close of the share spun off, from a source you cite, or none when it is unknown (a
-  reader then sees `spin_off_unvalued`). A missing currency is filled with it, and a missing
-  basis when the value comes from the store. All the orders of a
-  day are judged together: the share must move less that day with them (`value_not_shown`).
+  reader then sees `spin_off_unvalued`). A missing currency is filled with it, and a missing basis
+  when the value comes from the store. All the orders of a day are judged together: the share must
+  move less that day with them (`value_not_shown`).
 - **`repair draft` accepts a scale whose highs and lows are partly off the cent grid** (at least half
   on it, `min_on_after_extremes`) when its opens and closes are both on it: trades below the cent
   make highs and lows. Opens and closes still need 90 %.
+- The move `repair draft` reads across a day counts stock dividends, and takes several ex-dates
+  between two closes in order.
 
 ## 0.4.0 (2026-12-27)
 
