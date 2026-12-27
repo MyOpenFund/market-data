@@ -1,7 +1,9 @@
 """Python API: daily prices for a few instruments, raw or as a total-return index (spec §10).
 
 ``prices(instruments, start, end, ...)`` is the one code path the MCP tool ``market_prices`` and a
-notebook call; the profile is configuration.
+notebook call; the profile is configuration. ``price_history(instruments, start, end, ...)``
+reads the same rows the same way and returns what a backtest needs to rebuild them: raw closes with
+the instant each was known, and the splits and dividends themselves.
 
 Profile ``none`` (default: the README "Try it")
     A live fetch with the caller's own key (``api_key``, else ``TIINGO_API_KEY`` /
@@ -80,6 +82,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any, Literal
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 from open_data_store.contracts.base import Contract
@@ -112,6 +115,10 @@ __all__ = [
     "RAW_SERVER_SCHEMA",
     "TOTAL_RETURN_LIVE_SCHEMA",
     "TOTAL_RETURN_SERVER_SCHEMA",
+    "HISTORY_ACTIONS_SCHEMA",
+    "HISTORY_LEFT_OUT_SCHEMA",
+    "HISTORY_PRICES_SCHEMA",
+    "PriceHistory",
     "AmbiguousInstrumentError",
     "AmbiguousSourceError",
     "ApiError",
@@ -123,6 +130,7 @@ __all__ = [
     "effective_precedence",
     "price_spans",
     "prices",
+    "price_history",
 ]
 
 DEFAULT_LIVE_SOURCE = "tiingo"
@@ -156,6 +164,41 @@ RAW_LIVE_SCHEMA = pa.schema([_ID, _INPUT, *_RAW])
 RAW_SERVER_SCHEMA = pa.schema([_ID, *_RAW])
 TOTAL_RETURN_LIVE_SCHEMA = pa.schema([_ID, _INPUT, *_TR])
 TOTAL_RETURN_SERVER_SCHEMA = pa.schema([_ID, *_TR])
+_KNOWN_AT = pa.field("known_at", PRICES.schema.field("known_at").type)
+HISTORY_PRICES_SCHEMA = pa.schema(
+    [
+        _ID,
+        _INPUT,
+        pa.field("session_date", pa.date32()),
+        pa.field("close", pa.float64()),
+        pa.field("currency", pa.string()),
+        pa.field("source_code", pa.string()),
+        _KNOWN_AT,
+    ]
+)
+HISTORY_ACTIONS_SCHEMA = pa.schema(
+    [
+        _ID,
+        _INPUT,
+        pa.field("ex_date", pa.date32()),
+        pa.field("kind", pa.string()),
+        pa.field("value", pa.float64()),
+        pa.field("currency", pa.string()),
+        pa.field("source_code", pa.string()),
+        _KNOWN_AT,
+        pa.field("amount_basis", pa.string()),
+    ]
+)
+HISTORY_LEFT_OUT_SCHEMA = pa.schema(
+    [
+        _ID,
+        _INPUT,
+        pa.field("ex_date", pa.date32()),
+        pa.field("action_type", pa.string()),
+        pa.field("source_code", pa.string()),
+        pa.field("reason", pa.string()),
+    ]
+)
 
 
 class ApiError(ValueError):
@@ -352,6 +395,126 @@ def prices(
     passes an explicit ``precedence``."""
     if adjust not in _ADJUST:
         raise ValueError(f"adjust must be one of {_ADJUST}, got {adjust!r}")
+    labels, at, order = _request(instruments, start, end, profile, as_of, precedence, actions_from)
+    with_actions = adjust != "raw"
+    if profile == "none":
+        found = _live(labels, start, end, source, with_actions, at, mic, api_key, adapter)
+    else:
+        found = _server(
+            labels, start, end, source, with_actions, at, mic, store, order, actions_from
+        )
+    if found.actions is None:
+        out = _raw(found.prices, start, end)
+        schemas = (RAW_LIVE_SCHEMA, RAW_SERVER_SCHEMA)
+    else:
+        out = _total_return(found.prices, found.actions, start, end, mic, found.dropped)
+        schemas = (TOTAL_RETURN_LIVE_SCHEMA, TOTAL_RETURN_SERVER_SCHEMA)
+    if profile == "none":
+        return _with_input(out, {i: label for label, i in found.named.items()}, schemas[0])
+    return out.cast(schemas[1])
+
+
+@dataclass(frozen=True)
+class PriceHistory:
+    """What ``price_history`` returns. ``prices`` (``HISTORY_PRICES_SCHEMA``): one row per input
+    and session. ``actions`` (``HISTORY_ACTIONS_SCHEMA``): the splits and dividends to apply to
+    them. ``left_out`` (``HISTORY_LEFT_OUT_SCHEMA``): the actions of the range that are not in
+    ``actions``, and why; empty when nothing was left out. ``missing``: the inputs, as the caller
+    wrote them, without a row in ``prices``."""
+
+    prices: pa.Table
+    actions: pa.Table
+    left_out: pa.Table
+    missing: tuple[str, ...] = ()
+
+
+def price_history(
+    instruments: Sequence[str],
+    start: date,
+    end: date,
+    *,
+    source: str | None = None,
+    profile: Literal["none", "server"] = "none",
+    store: Any = None,
+    api_key: str | Secret | None = None,
+    as_of: datetime | None = None,
+    mic: str = DEFAULT_MIC,
+    adapter: Adapter | None = None,
+    precedence: Sequence[str] | None = None,
+    actions_from: Literal["winning_source", "any"] = "winning_source",
+) -> PriceHistory:
+    """The raw closes of ``instruments`` from ``start`` to ``end`` (inclusive) with the instant each
+    became known, and the splits and dividends to apply to them. Same arguments, same sources in the
+    same order and same errors as ``prices`` (which says nothing of a stored instrument without a
+    row in the range: here it is in ``missing``); the total-return recipe on ``prices`` and
+    ``actions`` gives ``prices(adjust="total_return")`` (unlike it, ``prices`` here keeps a close
+    that is not finite and positive, as ``adjust="raw"`` does).
+
+    Both profiles carry ``input``. Two inputs that name one instrument each have their rows: the key
+    is (``input``, ``session_date``). Rows are sorted by instrument, input and date.
+
+    ``known_at`` (UTC)
+        Since when the row's content was known without interruption, by market-data's dates. A
+        price: its session's close, or for a close that replaced an earlier one, the instant the new
+        one was collected. An action: the end of its announcement day when that is before the
+        ex-date's open, else that open (the next session's when the ex-date is none), never later
+        than the fetch that first saw it; a changed one, the instant the change was collected. Only
+        what a return uses counts as a change (close and currency; amount, currency, ratios and
+        share basis): a revised volume or pay date moves no date, and a value changed then changed
+        back is known from the last change. A dividend filed per old share is stated per new one, so
+        it is known no earlier than the split of its ex-date. There is one row per session, the
+        latest known at ``as_of``: a close corrected years later carries the date of the correction,
+        and only an earlier ``as_of`` gives the value it replaced. With ``profile="none"``
+        everything is fetched now: the rows are today's version of the past, dated by these rules,
+        and past corrections do not show. When two series of one source hold the same value, the
+        earliest date.
+
+    ``actions``, one row per action (one ex-date may have several)
+        ``split`` (splits, stock dividends): ``value`` is new shares per old share, 2.0 for a 2:1
+        split and 0.1 for a 1:10 reverse split; ``currency`` is null. ``dividend`` (regular and
+        special cash dividends, return of capital, the value of a spin-off): ``value`` is the cash
+        paid per share, gross or net as the source filed it (``amount_basis``, null when it does not
+        say), in ``currency``, counted in the shares held *after* a split of the same ex-date. So a
+        holder of one share on the day before has ``split`` shares and receives
+        ``split * dividend``. ``ex_date`` is the source's, not moved to a session. Dividends
+        of one date add up; splits multiply. An action on or before the first valid close of the
+        range, or after its last one, is listed but enters no return. (With
+        ``actions_from="winning_source"``, one after the instrument's last known price is in no
+        table: no source holds a price there.) A source
+        that moves an ex-date leaves both the old action and the new one, as in the total return of
+        ``prices``.
+
+    Two sources need care. Tiingo's split is its price factor, which may include distributions: it
+    is given as is. Massive's actions are whole-market lists: a live call pages through every
+    dividend and split of the range (slow at the free plan's 5 requests a minute).
+
+    ``left_out``
+        Actions the total return does not apply either, with its flag as ``reason``:
+        ``action_of_other_source_dropped`` (see ``actions_from``), ``action_invalid`` (no usable
+        ratio or amount, or a dividend on the day of a split whose share basis the source does not
+        say), ``currency_mismatch`` (with the price it falls on), ``spin_off_unvalued``,
+        ``rights_unvalued``. A split among them leaves a false jump in the closes: read this table
+        before trusting a return."""
+    labels, at, order = _request(instruments, start, end, profile, as_of, precedence, actions_from)
+    if profile == "none":
+        found = _live(labels, start, end, source, True, at, mic, api_key, adapter)
+    else:
+        found = _server(
+            labels, start, end, source, True, at, mic, store, order, actions_from, vintages=True
+        )
+    return _history(found, start, end, at)
+
+
+def _request(
+    instruments: Sequence[str],
+    start: date,
+    end: date,
+    profile: str,
+    as_of: datetime | None,
+    precedence: Sequence[str] | None,
+    actions_from: str,
+) -> tuple[list[str], datetime, tuple[str, ...]]:
+    """The checked arguments ``prices`` and ``price_history`` share: inputs, as-of, precedence."""
     if profile not in _PROFILES:
         raise ValueError(f"profile must be one of {_PROFILES}, got {profile!r}")
     if start > end:
@@ -361,11 +524,23 @@ def prices(
     labels = _inputs(instruments)
     at = _aware(as_of)
     order = _precedence(precedence)
-    if profile == "none":
-        if order:
-            raise ValueError("precedence applies to the server profile only (one live source)")
-        return _live(labels, start, end, source, adjust, at, mic, api_key, adapter)
-    return _server(labels, start, end, source, adjust, at, mic, store, order, actions_from)
+    if profile == "none" and order:
+        raise ValueError("precedence applies to the server profile only (one live source)")
+    return labels, at, order
+
+
+@dataclass(frozen=True)
+class _Found:
+    """The resolved tables of a request (before the range is cut) and the rows they come from."""
+
+    named: dict[str, str]  # input -> instrument_id
+    identifiers: pa.Table
+    price_facts: pa.Table  # every version of each row for a price history, else the latest
+    prices: pa.Table
+    action_facts: pa.Table | None = None  # None: actions not asked for
+    actions: pa.Table | None = None
+    others: pa.Table | None = None  # the actions of another source, left out
+    dropped: Sequence[tuple[str, date, date]] = ()  # theirs: (instrument_id, ex-date, session)
 
 
 def _precedence(precedence: Sequence[str] | None) -> tuple[str, ...]:
@@ -407,24 +582,24 @@ def _live(
     start: date,
     end: date,
     source: str | None,
-    adjust: str,
+    with_actions: bool,
     as_of: datetime,
     mic: str,
     api_key: str | Secret | None,
     adapter: Adapter | None,
-) -> pa.Table:
+) -> _Found:
     if adapter is None:
         code = source or DEFAULT_LIVE_SOURCE
         if code not in LIVE_SOURCES:
             raise ValueError(f"source must be one of {LIVE_SOURCES} in profile 'none'")
         live = _live_adapter(code, api_key)
         try:
-            return _live_with(live, symbols, start, end, adjust, as_of, mic)
+            return _live_with(live, symbols, start, end, with_actions, as_of, mic)
         finally:
             live.close()  # type: ignore[attr-defined]
     if source is not None and source != adapter.source_code:
         raise ValueError(f"source {source!r} does not match the adapter's {adapter.source_code!r}")
-    return _live_with(adapter, symbols, start, end, adjust, as_of, mic)
+    return _live_with(adapter, symbols, start, end, with_actions, as_of, mic)
 
 
 def _live_with(
@@ -432,15 +607,15 @@ def _live_with(
     symbols: list[str],
     start: date,
     end: date,
-    adjust: str,
+    with_actions: bool,
     as_of: datetime,
     mic: str,
-) -> pa.Table:
+) -> _Found:
     code = adapter.source_code
     memory = MemoryArchive()
     for result in adapter.fetch("prices", symbols, start, end):
         memory.put(result)
-    if adjust == "total_return" and getattr(adapter, "actions_fetch_kind", "actions") == "actions":
+    if with_actions and getattr(adapter, "actions_fetch_kind", "actions") == "actions":
         for result in adapter.fetch("actions", [], start, end):
             memory.put(result)
     missing = [
@@ -462,18 +637,12 @@ def _live_with(
         )
     identifiers = _identity(code, symbols, as_of)
     resolved = resolve_prices(built, identifiers, as_of=as_of, precedence=())
-    label = {f"{LIVE_PREFIX}{code}:{s}": s for s in symbols}
-    if adjust == "raw":
-        out = _raw(resolved, start, end)
-        return _with_input(out, label, RAW_LIVE_SCHEMA)
-    actions = resolve_actions(
-        build_actions(memory, adapter, symbols, mic=mic).table,  # type: ignore[arg-type]
-        identifiers,
-        as_of=as_of,
-        precedence=(),
-    )
-    out = _total_return(resolved, actions, start, end, mic)
-    return _with_input(out, label, TOTAL_RETURN_LIVE_SCHEMA)
+    named = {s: f"{LIVE_PREFIX}{code}:{s}" for s in symbols}
+    if not with_actions:
+        return _Found(named, identifiers, built, resolved)
+    facts = build_actions(memory, adapter, symbols, mic=mic).table  # type: ignore[arg-type]
+    actions = resolve_actions(facts, identifiers, as_of=as_of, precedence=())
+    return _Found(named, identifiers, built, resolved, facts, actions)
 
 
 def _with_input(table: pa.Table, label: dict[str, str], schema: pa.Schema) -> pa.Table:
@@ -611,8 +780,11 @@ def _read(
     contract: Contract,
     at: datetime,
     filters: dict[str, list[str]] | None = None,
+    *,
+    vintages: bool = False,
 ) -> pa.Table:
-    """``contract``'s rows as known at ``at`` (only those ``filters`` select), every source."""
+    """``contract``'s rows as known at ``at`` (only those ``filters`` select), every source; with
+    ``vintages``, every version known by then of each row instead of the latest."""
     from open_data_store.reader.api import UnknownDataset
 
     name = contract.table_name
@@ -622,7 +794,8 @@ def _read(
         published = False
     if not published:
         return contract.schema.empty_table()
-    table = store.read_asof(name, at, filters=filters)
+    more = {"vintages": True} if vintages else {}
+    table = store.read_asof(name, at, filters=filters, **more)
     # a table published under an earlier MINOR lacks the nullable columns appended since (prices
     # volume_exact before the first 1.2.0 row): null-filled, as open-data-store's reader does
     for col in contract.columns:
@@ -643,13 +816,15 @@ def _server(
     start: date,
     end: date,
     source: str | None,
-    adjust: str,
+    with_actions: bool,
     as_of: datetime,
     mic: str,
     store: Any,
     order: tuple[str, ...] = (),
     actions_from: str = "winning_source",
-) -> pa.Table:
+    *,
+    vintages: bool = False,
+) -> _Found:
     own = store is None
     if own:
         from open_data_store.reader import Store
@@ -682,10 +857,10 @@ def _server(
                 "source_code": sorted({p[0] for p in parts}),
                 "source_symbol": sorted({p[2] for p in parts}),
             }
-        prices_in = _facts(store, PRICES, as_of, filters, tokens)
+        prices_in = _facts(store, PRICES, as_of, filters, tokens, vintages=vintages)
         actions_in = None
-        if adjust != "raw":
-            actions_in = _facts(store, CORPORATE_ACTIONS, as_of, filters, tokens)
+        if with_actions:
+            actions_in = _facts(store, CORPORATE_ACTIONS, as_of, filters, tokens, vintages=vintages)
     finally:
         if own:
             store.close()
@@ -696,18 +871,18 @@ def _server(
         # only the requested instruments
         return table.filter(pc.is_in(table["instrument_id"], value_set=wanted))
 
-    Resolved = tuple[pa.Table, pa.Table | None, list[tuple[str, date, date]]]
+    Resolved = tuple[pa.Table, pa.Table | None, pa.Table | None, list[tuple[str, date, date]]]
 
     def resolved_for(tokens: set[str]) -> Resolved:
         rp = resolve_prices(
             _of_series(prices_in, tokens), identifiers, as_of=as_of, precedence=precedence
         )
         if actions_in is None:
-            return requested(rp), None, []
+            return requested(rp), None, None, []
         mine = _of_series(actions_in, tokens)
         if actions_from == "any":  # every source's actions, resolved in the same precedence
             ra = resolve_actions(mine, identifiers, as_of=as_of, precedence=precedence)
-            return requested(rp), requested(ra), []
+            return requested(rp), requested(ra), None, []
         held = set(mine["source_code"].to_pylist())
         # each source's actions resolved on their own, then kept on that source's sessions
         ra = [
@@ -721,7 +896,7 @@ def _server(
         return (rp, *_on_own_sessions(requested(pa.concat_tables(ra)), rp))
 
     try:
-        resolved, actions, dropped = resolved_for(set().union(*series.values()))
+        resolved, actions, others, dropped = resolved_for(set().union(*series.values()))
     except ValueError:
         # name the caller's inputs only: the recipe's message names other series
         clashing = []
@@ -744,11 +919,7 @@ def _server(
                 f"and {end.isoformat()}: try another source, or none to take every one in order",
                 empty,
             )
-    if adjust == "raw":
-        return _raw(resolved, start, end).cast(RAW_SERVER_SCHEMA)
-    assert actions is not None
-    out = _total_return(resolved, actions, start, end, mic, dropped)
-    return out.cast(TOTAL_RETURN_SERVER_SCHEMA)
+    return _Found(named, identifiers, prices_in, resolved, actions_in, actions, others, dropped)
 
 
 def _facts(
@@ -757,20 +928,23 @@ def _facts(
     as_of: datetime,
     filters: dict[str, list[str]] | None,
     tokens: set[str],
+    *,
+    vintages: bool = False,
 ) -> pa.Table:
-    """The rows of ``tokens``' series as known at ``as_of`` (none read without a series)."""
+    """The rows of ``tokens``' series as known at ``as_of`` (none read without a series); see
+    ``_read`` for ``vintages``."""
     if not tokens:
         return contract.schema.empty_table()
-    table = _read(store, contract, as_of, filters)
+    table = _read(store, contract, as_of, filters, vintages=vintages)
     return _of_series(table, tokens)
 
 
 def _on_own_sessions(
     actions: pa.Table, resolved: pa.Table
-) -> tuple[pa.Table, list[tuple[str, date, date]]]:
+) -> tuple[pa.Table, pa.Table, list[tuple[str, date, date]]]:
     """The ``actions`` whose source is that of the price row they are placed on (the first
-    valid price at or after the ex-date: ``total_return``'s placement), and the dropped
-    others' (instrument_id, ex_date, session they fell on); an action with no valid price at
+    valid price at or after the ex-date: ``total_return``'s placement), the dropped others, and
+    their (instrument_id, ex_date, session they fell on); an action with no valid price at
     or after it is dropped silently (it falls on no session). Sources differ in their
     corporate-action conventions (spec G5: ``factor_ex``, gross/net): a source's actions never
     adjust another source's closes."""
@@ -782,17 +956,19 @@ def _on_own_sessions(
             )
     for rows in sessions_of.values():
         rows.sort()
-    keep = []
+    keep, other = [], []
     dropped: list[tuple[str, date, date]] = []
     for r in actions.select(["instrument_id", "ex_date", "source_code"]).to_pylist():
         rows = sessions_of.get(r["instrument_id"], [])
         at = bisect.bisect_left(rows, (r["ex_date"], ""))
         keep.append(at < len(rows) and rows[at][1] == r["source_code"])
-        if at < len(rows) and not keep[-1]:
+        other.append(at < len(rows) and not keep[-1])
+        if other[-1]:
             dropped.append((r["instrument_id"], r["ex_date"], rows[at][0]))
     out = actions.filter(pa.array(keep, pa.bool_()))
     order = ("instrument_id", "ex_date", "action_type", "action_seq")
-    return out.sort_by([(c, "ascending") for c in order]), dropped
+    others = actions.filter(pa.array(other, pa.bool_()))
+    return out.sort_by([(c, "ascending") for c in order]), others, dropped
 
 
 def _code(token: str) -> str:
@@ -966,3 +1142,194 @@ def _total_return(
         flags.append(f)
     i = out.schema.get_field_index("flags")
     return out.set_column(i, out.schema.field(i), pa.array(flags, pa.string()))
+
+
+# --- price history -----------------------------------------------------------------------------
+
+_SPLIT_TYPES = ("split", "stock_dividend")
+# what a return is computed from: a version that differs only elsewhere (volume, pay date) keeps
+# the date its content was already known
+_PRICE_CONTENT = ("close", "currency")
+_ACTION_CONTENT = ("amount", "currency", "ratio_old", "ratio_new", "per_share_basis")
+
+
+def _history(found: _Found, start: date, end: date, as_of: datetime) -> PriceHistory:
+    """``PriceHistory`` over ``start``..``end`` from the tables a total return is computed on."""
+    assert found.actions is not None and found.action_facts is not None
+    closes = _dated(found.prices, found.price_facts, found, as_of, PRICES, _PRICE_CONTENT)
+    closes = _in_range(closes, "session_date", start, end)
+    actions = _dated(
+        found.actions, found.action_facts, found, as_of, CORPORATE_ACTIONS, _ACTION_CONTENT
+    )
+    applied, left_out = _action_values(_in_range(actions, "ex_date", start, end), closes)
+    if found.others is not None:
+        left_out += [
+            {**r, "reason": ACTION_OF_OTHER_SOURCE_DROPPED}
+            for r in _in_range(found.others, "ex_date", start, end).to_pylist()
+        ]
+    names = pa.table(
+        {"input": list(found.named), "instrument_id": list(found.named.values())},
+        schema=pa.schema([_INPUT, _ID]),
+    )
+
+    def labelled(table: pa.Table, schema: pa.Schema, order: Sequence[str]) -> pa.Table:
+        out = table.join(names, "instrument_id", join_type="inner")
+        return out.sort_by([(c, "ascending") for c in order]).select(schema.names).cast(schema)
+
+    def rows(values: list[dict[str, Any]], schema: pa.Schema) -> pa.Table:
+        plain = pa.schema([f for f in schema if f.name != "input"])
+        return pa.Table.from_pylist([{n: r[n] for n in plain.names} for r in values], schema=plain)
+
+    by = ("instrument_id", "input")
+    priced = set(closes["instrument_id"].to_pylist())
+    return PriceHistory(
+        missing=tuple(label for label, inst in found.named.items() if inst not in priced),
+        prices=labelled(closes, HISTORY_PRICES_SCHEMA, (*by, "session_date")),
+        actions=labelled(
+            rows(applied, HISTORY_ACTIONS_SCHEMA),
+            HISTORY_ACTIONS_SCHEMA,
+            (*by, "ex_date", "kind", "source_code", "value"),
+        ),
+        left_out=labelled(
+            rows(left_out, HISTORY_LEFT_OUT_SCHEMA),
+            HISTORY_LEFT_OUT_SCHEMA,
+            (*by, "ex_date", "action_type", "source_code", "reason"),
+        ),
+    )
+
+
+def _dated(
+    resolved: pa.Table,
+    facts: pa.Table,
+    found: _Found,
+    as_of: datetime,
+    contract: Contract,
+    content: Sequence[str],
+) -> pa.Table:
+    """``resolved`` (a recipe's output, which drops ``known_at``) with the instant since when each
+    of its rows, a version in ``facts``, had its ``content`` (``_known_since``).
+
+    The recipe is run once more with every (instrument, series) pair as an instrument of its own,
+    so its own mapping rules say which series stands behind each row. Two series of one source on
+    one date passed the recipe only because their rows are identical: the value was known from the
+    earlier ``known_at``."""
+    ids = found.identifiers
+    ids = ids.filter(pc.equal(ids["id_scheme"], "source_symbol"))
+    known = _known_since(facts, contract.natural_key, content, as_of)
+    token = pc.binary_join_element_wise(known["source_code"], known["source_symbol"], ":")
+    ids = ids.filter(pc.is_in(ids["id_value"], value_set=pc.unique(token)))
+    pair = pc.binary_join_element_wise(ids["instrument_id"], ids["id_value"], "\n")
+    pairs = pa.table({"pair": pair, "instrument": ids["instrument_id"], "token": ids["id_value"]})
+    pairs = pairs.group_by(["pair", "instrument", "token"]).aggregate([])
+    at = ids.schema.get_field_index("instrument_id")
+    resolve = resolve_prices if contract is PRICES else resolve_actions
+    alone = resolve(
+        facts, ids.set_column(at, ids.schema.field(at), pair), as_of=as_of, precedence=()
+    )
+    day = "session_date" if "session_date" in resolved.column_names else "ex_date"
+    extra = [c for c in ("action_type", "action_seq") if c in resolved.column_names]
+    alone = alone.select(["instrument_id", day, *extra, "source_code"]).rename_columns(
+        ["pair", day, *extra, "source_code"]
+    )
+    known = known.select(["valid_date", *extra, "known_at"]).rename_columns(
+        [day, *extra, "known_at"]
+    )
+    alone = alone.join(pairs, "pair", join_type="inner").join(
+        known.append_column("token", token), ["token", day, *extra], join_type="inner"
+    )
+    key = ["instrument", day, *extra, "source_code"]
+    first = alone.group_by(key).aggregate([("known_at", "min")])
+    first = first.rename_columns({"instrument": "instrument_id", "known_at_min": "known_at"})
+    out = resolved.join(
+        first, ["instrument_id", day, *extra, "source_code"], join_type="left outer"
+    )
+    if out["known_at"].null_count:
+        raise ApiError("a resolved row has no known_at: the store changed during the read")
+    return out
+
+
+def _known_since(
+    facts: pa.Table, natural_key: Sequence[str], content: Sequence[str], as_of: datetime
+) -> pa.Table:
+    """One row per ``natural_key`` of ``facts`` (every version), with ``known_at`` = the start of
+    the last unbroken run of versions known at ``as_of`` whose ``content`` is the same (nulls and
+    NaN are values): 100, 101, 100 is known from the last change."""
+    bound = pa.scalar(as_of.astimezone(UTC), facts.schema.field("known_at").type)
+    rows = facts.select([*natural_key, *content, "known_at"])
+    rows = rows.filter(pc.less_equal(rows["known_at"], bound))
+    rows = rows.sort_by([(c, "ascending") for c in (*natural_key, "known_at")])
+
+    def changes(columns: Sequence[str]) -> np.ndarray:
+        """Whether each row differs from the one before it (True for the first)."""
+        out = np.zeros(rows.num_rows, bool)
+        out[:1] = True
+        for c in columns:
+            encoded = pc.dictionary_encode(rows[c].combine_chunks(), null_encoding="encode")
+            codes = encoded.indices.to_numpy(zero_copy_only=False)
+            out[1:] |= codes[1:] != codes[:-1]
+        return out
+
+    new_key = changes(natural_key)
+    start = np.where(new_key | changes(content), np.arange(rows.num_rows), 0)
+    start = np.maximum.accumulate(start)
+    last = np.flatnonzero(np.append(new_key[1:], True)[: rows.num_rows])
+    since = rows["known_at"].take(pa.array(start[last], pa.int64()))
+    return rows.select(list(natural_key)).take(pa.array(last)).append_column("known_at", since)
+
+
+def _action_values(
+    actions: pa.Table, closes: pa.Table
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The rows of ``actions`` the total-return recipe applies, as ``kind`` and ``value`` (see
+    ``price_history``), and those it does not, with its flag as ``reason``."""
+    currency_on: dict[str, list[tuple[date, str]]] = {}
+    for r in closes.select(["instrument_id", "session_date", "close", "currency"]).to_pylist():
+        if _positive(r["close"]):
+            currency_on.setdefault(r["instrument_id"], []).append(
+                (r["session_date"], r["currency"])
+            )
+    for sessions_ in currency_on.values():
+        sessions_.sort()
+    rows = actions.to_pylist()
+    ratio: dict[tuple[str, date], float] = {}  # new shares per old one, over the ex-date's splits
+    ratio_known: dict[tuple[str, date], datetime] = {}  # since when that ratio is known
+    for r in rows:
+        if r["action_type"] in _SPLIT_TYPES and _positive(r["ratio_old"], r["ratio_new"]):
+            key = r["instrument_id"], r["ex_date"]
+            ratio[key] = ratio.get(key, 1.0) * r["ratio_new"] / r["ratio_old"]
+            ratio_known[key] = max(ratio_known.get(key, r["known_at"]), r["known_at"])
+    applied, left_out = [], []
+    for r in rows:
+        kind, value, reason = "dividend", r["amount"], None
+        split = ratio.get((r["instrument_id"], r["ex_date"]))
+        priced = currency_on.get(r["instrument_id"], [])
+        at = bisect.bisect_left(priced, (r["ex_date"], ""))
+        if r["action_type"] in _SPLIT_TYPES:
+            kind = "split"
+            if _positive(r["ratio_old"], r["ratio_new"]):
+                value = r["ratio_new"] / r["ratio_old"]
+            else:
+                reason = "action_invalid"
+        elif r["action_type"] == "rights":
+            reason = "rights_unvalued"
+        elif r["action_type"] == "spin_off" and value is None:
+            reason = "spin_off_unvalued"
+        elif not _positive(value):
+            reason = "action_invalid"
+        elif at < len(priced) and priced[at][1] != r["currency"]:
+            reason = "currency_mismatch"
+        elif split is not None and r["per_share_basis"] is None:
+            reason = "action_invalid"  # per old or per new share: never guessed
+        elif split is not None and r["per_share_basis"] == "old_share":
+            value /= split  # stated per new share: known once the ratio is
+            r["known_at"] = max(r["known_at"], ratio_known[r["instrument_id"], r["ex_date"]])
+        if reason is not None:
+            left_out.append({**r, "reason": reason})
+        else:
+            currency = None if kind == "split" else r["currency"]
+            applied.append({**r, "kind": kind, "value": value, "currency": currency})
+    return applied, left_out
+
+
+def _positive(*values: float | None) -> bool:
+    return all(v is not None and math.isfinite(v) and v > 0 for v in values)

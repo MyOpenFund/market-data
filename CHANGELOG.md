@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **`api.price_history(instruments, start, end, ...)`**: raw closes with the instant each became
+  known, and the splits and dividends to apply to them, from a store or a live source, read as
+  `api.prices` reads them. For a backtest that rebuilds its own returns: they equal
+  `prices(adjust="total_return")`. Actions it does not apply are listed in `left_out`, with the
+  reason, and inputs without a row in `prices` in `missing`. `api.prices` is unchanged. What each
+  value means: `docs/PUBLIC_API.md`.
 - **Find an ETF in ordinary words**: `etf_catalog.search_catalog("long US Treasuries")` gives TLT and
   VGLT. Every word must match; what a fund leaves out ("ex US") never counts as what it holds; no
   match is an empty list. `load_exposure_groups()` says each of the 96 exposure groups in plain

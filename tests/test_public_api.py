@@ -53,6 +53,11 @@ PUBLIC: list[tuple[str, str, list | None]] = [
             call(3, "source", "adjust", "profile", "adapter"),
         ],
     ),  # fmt: skip
+    (
+        "market_data.api",
+        "price_history",
+        [call(3, *(k for k in PRICES_KEYWORDS if k != "adjust"))],
+    ),  # fmt: skip
     ("market_data.api", "effective_precedence", [call(3)]),
     ("market_data.api", "price_spans", [call(1, "store"), call(1, "store", "as_of")]),
     ("market_data.api", "PRICE_SPANS_SCHEMA", None),
@@ -77,6 +82,10 @@ PUBLIC: list[tuple[str, str, list | None]] = [
     ("market_data.api", "RAW_SERVER_SCHEMA", None),
     ("market_data.api", "TOTAL_RETURN_LIVE_SCHEMA", None),
     ("market_data.api", "TOTAL_RETURN_SERVER_SCHEMA", None),
+    ("market_data.api", "PriceHistory", None),
+    ("market_data.api", "HISTORY_PRICES_SCHEMA", None),
+    ("market_data.api", "HISTORY_ACTIONS_SCHEMA", None),
+    ("market_data.api", "HISTORY_LEFT_OUT_SCHEMA", None),
     (
         "market_data.adapters.massive",
         "MassiveAdapter",
@@ -277,6 +286,29 @@ def test_output_columns_the_mcp_reads():
         assert {"instrument_id", "session_date", "tr_index"} <= set(schema.names)
     for schema in (api.RAW_LIVE_SCHEMA, api.TOTAL_RETURN_LIVE_SCHEMA):
         assert "input" in schema.names
+
+
+def test_price_history_fields_and_columns():
+    from dataclasses import fields
+
+    from market_data import api
+
+    assert [f.name for f in fields(api.PriceHistory)] == [
+        "prices",
+        "actions",
+        "left_out",
+        "missing",
+    ]
+    key = ["instrument_id", "input"]
+    assert api.HISTORY_PRICES_SCHEMA.names == [
+        *key, "session_date", "close", "currency", "source_code", "known_at",
+    ]  # fmt: skip
+    assert api.HISTORY_ACTIONS_SCHEMA.names == [
+        *key, "ex_date", "kind", "value", "currency", "source_code", "known_at", "amount_basis",
+    ]  # fmt: skip
+    assert api.HISTORY_LEFT_OUT_SCHEMA.names == [
+        *key, "ex_date", "action_type", "source_code", "reason",
+    ]  # fmt: skip
 
 
 def _live(code: str, status: int, headers: dict | None = None):
