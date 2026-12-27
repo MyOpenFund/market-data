@@ -509,6 +509,35 @@ def test_only_what_a_reader_credits_counts_that_day():
     assert spin_run(typed(7.0), rows, [spin(3.0, currency="EUR")]).refused == {0: "other_currency"}
 
 
+def test_two_ex_dates_between_the_same_closes_are_taken_in_order():
+    """DAY is a Monday: a split on the Saturday, the spin-off on the Sunday, per new share."""
+    saturday, sunday = (DAYS[AT] - timedelta(days=n) for n in (2, 1))
+    split = action(saturday, "split", ratio_old=1.0, ratio_new=2.0)
+    parting = {**spin(per_share_basis="old_share"), "valid_date": sunday}
+    rows = [price(d, c if i < AT else round(c / 2 - 3.5, 2))
+            for i, (d, c) in enumerate(zip(DAYS, TRUE, strict=True))]  # fmt: skip
+    out = spin_run(typed(3.5, day=sunday.isoformat()), rows, [split, parting])
+    assert out.refused == {} and abs(out.evidence[0]["move_after"]) < 0.02
+    # a line of another date in the gap counts too: here the split comes with the file
+    add = order(
+        kind="split", day=saturday.isoformat(), reviewed_days=[saturday.isoformat()], factor=2.0
+    )
+    both = spin_run([typed(3.5, day=sunday.isoformat()), add], rows, [parting])
+    assert both.refused == {} and both.evidence[0]["move_after"] == out.evidence[0]["move_after"]
+
+
+def test_a_typed_amount_goes_by_the_basis_of_its_row():
+    split = action(DAYS[AT], "split", ratio_old=1.0, ratio_new=2.0)
+    rows = [price(d, c if i < AT else round(c / 2 - 3.5, 2))
+            for i, (d, c) in enumerate(zip(DAYS, TRUE, strict=True))]  # fmt: skip
+    out = spin_run(typed(3.5), rows, [split, spin(per_share_basis="new_share")])
+    assert out.refused == {} and abs(out.evidence[0]["move_after"]) < 0.02
+    # beside a split, a reader leaves out what has no basis: 30.0 credits nothing
+    lost = action(DAYS[AT], "cash_dividend_special", amount=30.0, currency="USD")
+    more = spin_run(typed(3.5), rows, [split, spin(per_share_basis="new_share"), lost])
+    assert more.refused == {} and more.evidence[0]["move_after"] == out.evidence[0]["move_after"]
+
+
 def test_closes_that_are_no_price_are_passed_over():
     rows = parted(7.0)
     bad = [{**r, "close": float("nan")} if r["source_symbol"] == "N1" and

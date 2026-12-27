@@ -341,15 +341,20 @@ def _move(
 ) -> float:
     """Log total return from ``before`` (close of ``first``) to ``after`` (close of ``last``), with
     the store's own actions in between."""
-    ratio, cash = 1.0, 0.0
-    held = [a for a in actions if first < a["valid_date"] <= last]
-    for a in held:
-        if a["action_type"] in NEW_SHARES and a["ratio_old"] and a["ratio_new"]:
-            ratio *= a["ratio_new"] / a["ratio_old"]
-    for a in held:
-        if a["amount"]:
-            cash += a["amount"] * (ratio if a["per_share_basis"] == "new_share" else 1.0)
-    return math.log((after * ratio + cash) / before)
+    held: dict[date, list[Mapping[str, Any]]] = defaultdict(list)
+    for a in actions:
+        if first < a["valid_date"] <= last:
+            held[a["valid_date"]].append(a)
+    owned, cash = 1.0, 0.0  # one share at first; its ex-dates in order, new shares before cash
+    for day in sorted(held):
+        old = owned
+        for a in held[day]:
+            if a["action_type"] in NEW_SHARES and a["ratio_old"] and a["ratio_new"]:
+                owned *= a["ratio_new"] / a["ratio_old"]
+        for a in held[day]:
+            if a["amount"]:
+                cash += a["amount"] * (owned if a["per_share_basis"] == "new_share" else old)
+    return math.log((after * owned + cash) / before)
 
 
 def _right_inside(
