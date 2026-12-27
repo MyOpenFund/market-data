@@ -2063,14 +2063,14 @@ def test_compositions_compared_with_a_file_source(env, run, wiki, monkeypatch, c
     assert run("compositions", "--compare") == EXIT_DEGRADED
     assert "reasons=wikipedia_unavailable,nothing_compared" in capsys.readouterr().out
     assert run("compositions", "--write") == EXIT_OK
-    filed(env, "SPX", {ago(400): "aaa", ago(20): "aaa", ago(7): "aaa bbb", ago(3): "aaa left"})
+    filed(env, "SPX", {ago(400): "aaa", ago(20): "aaa", ago(9): "aaa bbb", ago(6): "aaa left"})
     assert publish_pending(env["cfg"]).exit_code == 0
     capsys.readouterr()
     before, requests = tree(env["root"]), len(wiki.requests)
     assert run("compositions", "--compare", "--index", "SPX") == EXIT_OK
     out = capsys.readouterr().out
     assert "compared=4 not_compared=0 identical=3 median=0 most=2 SPX=good" in out
-    assert f"SPX {ago(3).year}: " in out and "differing members: median " in out
+    assert f"SPX {ago(6).year}: " in out and "differing members: median " in out
     assert "LEFT" not in out and "bbb" not in out
     assert tree(env["root"]) == before and len(wiki.requests) == requests
     # kept with --write: the counts on the record, the names in the private file; nothing landed
@@ -2081,12 +2081,13 @@ def test_compositions_compared_with_a_file_source(env, run, wiki, monkeypatch, c
     assert (record["kind"], set(record["by_year"])) == ("compare", {"SPX", "NDX"})
     names = json.loads((newest.parent / pipeline.COMPARISON_FILE).read_text())["indices"]["SPX"]
     assert [(d["date"], d["only_file"], d["only_wikipedia"]) for d in names["differences"]] == [
-        (str(ago(3)), [["left"]], ["BBB"])
+        (str(ago(6)), [["left"]], ["BBB"])
     ]
     assert not list((env["store"] / "landing").glob("*_v1/*"))
     # the piece of the last real run is still the one the report reads
     assert {p["kind"] for p in pipeline._pieces(env["reports"])} == {None, "compare"}
-    assert run("compositions", "--compare", "--since", str(ago(2))) == EXIT_DEGRADED
+    # after the last composition filed, and before the last session whatever weekend or holiday
+    assert run("compositions", "--compare", "--since", str(ago(5))) == EXIT_DEGRADED
     assert "reasons=nothing_compared" in capsys.readouterr().out
     # refused
     assert run("compositions", "--compare", "--rebuild") == EXIT_ERROR
