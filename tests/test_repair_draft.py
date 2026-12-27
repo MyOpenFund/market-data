@@ -3,6 +3,7 @@ from datetime import UTC, date, datetime, timedelta
 import pytest
 from repair_rows import (
     AS_OF,
+    CODE,
     ONE,
     TWO,
     action,
@@ -340,6 +341,288 @@ def test_an_amount_a_spin_off_and_a_basis():
     assert [(x.action_type, x.new_value) for x in spin.lines] == [("spin_off", 1.5)]
     o = order(kind="basis", day=DAY, factor=None, action_type="spin_off")
     assert [x.new_value for x in run(o, acts=acts).lines] == ["old_share"]
+
+
+SPUN = {"source_code": CODE, "source_symbol": "N1", "instrument_id": TWO}
+SPIN_IDS = [mapped(), mapped(TWO, "N1")]
+AT = 20  # the day of DAY
+
+
+def spin(amount=None, seq=0, **over):
+    return action(DAYS[AT], "spin_off", action_seq=seq, amount=amount,
+                  **{"currency": "USD", "per_share_basis": "old_share", **over})  # fmt: skip
+
+
+def parted(lost, extra=(), first=0):
+    """The share loses ``lost`` on DAY; N1, spun off, closes at 14.0 then 15.0 from ``first``."""
+    own = [price(d, c if i < AT else round(c - lost, 2))
+           for i, (d, c) in enumerate(zip(DAYS, TRUE, strict=True))]  # fmt: skip
+    new = [price(d, 14.0 + i, "N1") for i, d in enumerate(DAYS[AT + first : AT + first + 2])]
+    return [*own, *new, *extra]
+
+
+def value(seq=0, **over):
+    base = {"day": DAY, "factor": None, "action_seq": seq, "spun_off": SPUN, "shares_per_old": 0.5}
+    return order(kind="spin_value", **{**base, **over})
+
+
+def typed(amount, seq=0, **over):
+    o = value(seq, spun_off=None, shares_per_old=None, evidence="the 10-K, page 3", **over)
+    return {**o, "amount": amount}
+
+
+def spin_run(orders, rows, acts, ids=None):
+    return run(orders, rows, acts, ids or SPIN_IDS)
+
+
+def cells(out):
+    assert out.refused == {}, out.evidence
+    return [(x.action_seq, x.field, x.old_value, x.new_value) for x in out.lines]
+
+
+def test_a_spin_off_value_from_the_store():
+    out = spin_run(value(), parted(7.0), [spin(currency=None)])
+    assert cells(out) == [(0, "amount", None, 7.0), (0, "currency", None, "USD")]
+    (note,) = out.evidence
+    assert abs(note["move_after"]) < 0.02 < 0.15 < abs(note["move_before"])
+    assert note["without_value"] == []
+    assert cells(spin_run(value(), parted(7.0), [spin(3.0)])) == [(0, "amount", 3.0, 7.0)]
+
+
+def test_the_first_close_of_the_share_spun_off():
+    late = weekdays(DAYS[AT], 10)
+    for n, want in ((3, None), (5, None), (6, "no_first_close")):
+        assert (late[n] - DAYS[AT]).days == {3: 3, 5: 7, 6: 8}[n]
+        out = spin_run(value(), parted(7.0, first=n), [spin()])
+        assert out.refused.get(0) == want
+    before = [price(DAYS[AT - 1], 99.0, "N1")]  # when issued: not a first close
+    assert cells(spin_run(value(), parted(7.0, before), [spin()]))[0][3] == 7.0
+    elsewhere = [mapped(), mapped("mof:" + "3" * 32, "N1")]
+    assert spin_run(value(), parted(7.0), [spin()], elsewhere).refused == {0: "instrument_mismatch"}
+    rows = [{**r, "currency": "EUR"} if r["source_symbol"] == "N1" else r for r in parted(7.0)]
+    assert spin_run(value(), rows, [spin()]).refused == {0: "other_currency"}
+    rows = [{**r, "known_at": AS_OF + timedelta(days=1)} if r["source_symbol"] == "N1" else r
+            for r in parted(7.0)]  # fmt: skip
+    assert spin_run(value(), rows, [spin()]).refused == {0: "changed_since_scan"}
+
+
+def test_a_spin_off_value_from_a_source_or_unknown():
+    out = spin_run(typed(7.0), parted(7.0), [spin()])
+    assert cells(out) == [(0, "amount", None, 7.0)]
+    assert out.lines[0].reason.endswith("| the 10-K, page 3")
+    # a value that belongs to nobody: the day is right without it
+    out = spin_run(typed(None), parted(0.0), [spin(7.0)])
+    assert cells(out) == [(0, "amount", 7.0, None)]
+    assert out.evidence[0]["without_value"] == [0]
+    assert spin_run(typed(None), parted(0.0), [spin()]).refused == {0: "already_right"}
+
+
+def test_a_value_moved_between_two_rows_is_judged_as_one_day():
+    """Seq 0 holds what belongs to seq 1, too small; its own is one dollar."""
+    acts, rows = [spin(5.0), spin(seq=1)], parted(8.0)
+    move = [typed(1.0), value(seq=1)]
+    assert spin_run(move[0], rows, acts).refused == {0: "value_not_shown"}
+    out = spin_run(move, rows, acts)
+    assert cells(out) == [(0, "amount", 5.0, 1.0), (1, "amount", None, 7.0)]
+    assert out.evidence[0]["move_after"] == out.evidence[1]["move_after"]
+    left = spin_run([typed(None), value(seq=1)], rows, acts)
+    assert cells(left) == [(0, "amount", 5.0, None), (1, "amount", None, 7.0)]
+    assert left.evidence[1]["without_value"] == [0]
+
+
+def test_a_spin_off_value_must_show_in_the_closes():
+    acts = [spin(6.0)]
+    assert spin_run(typed(70.0), parted(7.0), acts).refused == {0: "value_not_shown"}
+    assert spin_run(typed(2.0), parted(7.0), acts).refused == {0: "value_not_shown"}
+    seen = typed(2.0, reviewed_days=[DAY])
+    assert cells(spin_run(seen, parted(7.0), acts)) == [(0, "amount", 6.0, 2.0)]
+    alone = [r for r in parted(7.0) if r["source_symbol"] == "N1" or r["valid_date"] >= DAYS[AT]]
+    assert spin_run(typed(7.0), alone, acts).refused == {0: "value_not_shown"}  # nothing before
+
+
+def test_a_basis_is_needed_beside_a_split():
+    split = action(DAYS[AT], "split", ratio_old=1.0, ratio_new=2.0)
+    rows = [price(d, c if i < AT else round((c - 7.0) / 2, 2))
+            for i, (d, c) in enumerate(zip(DAYS, TRUE, strict=True))]  # fmt: skip
+    bare = spin(per_share_basis=None)
+    assert spin_run(typed(7.0), rows, [split, bare]).refused == {0: "basis_missing"}
+    assert spin_run(typed(7.0), rows, [split, spin()]).refused == {}
+    assert spin_run(typed(7.0), parted(7.0), [bare]).refused == {}
+
+
+@pytest.mark.parametrize("kind", ["split", "stock_dividend"])
+def test_new_shares_the_same_day_are_counted_as_a_reader_does(kind):
+    more = action(DAYS[AT], kind, ratio_old=1.0, ratio_new=2.0)
+    rows = [price(d, c if i < AT else round((c - 7.0) / 2, 2))
+            for i, (d, c) in enumerate(zip(DAYS, TRUE, strict=True))]  # fmt: skip
+    out = spin_run(typed(7.0), rows, [more, spin()])
+    assert out.refused == {} and abs(out.evidence[0]["move_after"]) < 0.02
+    assert spin_run(typed(70.0), rows, [more, spin()]).refused == {0: "value_not_shown"}
+    bare = spin(3.0, per_share_basis=None)
+    assert spin_run(typed(7.0), rows, [more, bare]).refused == {0: "basis_missing"}
+    # nothing is credited: no basis is needed
+    assert spin_run(typed(None, reviewed_days=[DAY]), rows, [more, bare]).refused == {}
+
+
+def test_a_value_from_the_store_is_per_old_share():
+    split = action(DAYS[AT], "split", ratio_old=2.0, ratio_new=1.0)
+    rows = [price(d, c if i < AT else round((c - 7.0) * 2, 2))
+            for i, (d, c) in enumerate(zip(DAYS, TRUE, strict=True))]  # fmt: skip
+    rows += [price(DAYS[AT], 14.0, "N1")]
+    acts = [split, spin(3.0, per_share_basis="new_share")]
+    assert spin_run(value(), rows, acts).refused == {0: "basis_not_old_share"}
+    basis = order(kind="basis", day=DAY, factor=None, action_type="spin_off", action_seq=0)
+    out = spin_run([value(), basis], rows, acts)
+    assert out.refused == {} and abs(out.evidence[0]["move_after"]) < 0.02
+    alone = [spin(per_share_basis="new_share")]  # without a split, one share is one share
+    assert spin_run(value(), parted(7.0), alone).refused == {}
+
+
+def test_two_spin_offs_and_a_reverse_split_the_same_day():
+    """One row holds the other's value, and the empty one does not say per which share."""
+    split = action(DAYS[AT], "split", ratio_old=1.0, ratio_new=0.5)
+    rows = [price(d, c if i < AT else round((c - 8.0) * 2, 2))
+            for i, (d, c) in enumerate(zip(DAYS, TRUE, strict=True))]  # fmt: skip
+    rows += [price(DAYS[AT], 14.0, "N1")]
+    acts = [split, spin(4.5), spin(seq=1, per_share_basis=None)]
+    out = spin_run([typed(1.0), value(seq=1)], rows, acts)
+    assert cells(out) == [
+        (0, "amount", 4.5, 1.0),
+        (1, "amount", None, 7.0),
+        (1, "per_share_basis", None, "old_share"),
+    ]
+    assert abs(out.evidence[0]["move_after"]) < 0.02
+    unknown = spin_run([typed(None), value(seq=1)], rows, acts)
+    assert unknown.refused == {} and unknown.evidence[0]["without_value"] == [0]
+
+
+def test_only_what_a_reader_credits_counts_that_day():
+    rows = parted(7.0)
+    only_currency = spin_run(typed(7.0), rows, [spin(7.0, currency=None)])
+    assert cells(only_currency) == [(0, "currency", None, "USD")]
+    for other in (
+        action(DAYS[AT], "cash_dividend_special", amount=30.0, currency="EUR"),
+        action(DAYS[AT], "cash_dividend_special", amount=30.0),
+        action(DAYS[AT], "rights", amount=30.0, currency="USD"),
+    ):
+        assert spin_run(typed(7.0), rows, [spin(), other]).refused == {}
+    assert spin_run(typed(7.0), rows, [spin(3.0, currency="EUR")]).refused == {0: "other_currency"}
+
+
+def test_two_ex_dates_between_the_same_closes_are_taken_in_order():
+    """DAY is a Monday: a split on the Saturday, the spin-off on the Sunday, per new share."""
+    saturday, sunday = (DAYS[AT] - timedelta(days=n) for n in (2, 1))
+    split = action(saturday, "split", ratio_old=1.0, ratio_new=2.0)
+    parting = {**spin(per_share_basis="old_share"), "valid_date": sunday}
+    rows = [price(d, c if i < AT else round(c / 2 - 3.5, 2))
+            for i, (d, c) in enumerate(zip(DAYS, TRUE, strict=True))]  # fmt: skip
+    out = spin_run(typed(3.5, day=sunday.isoformat()), rows, [split, parting])
+    assert out.refused == {} and abs(out.evidence[0]["move_after"]) < 0.02
+    # a line of another date in the gap counts too: here the split comes with the file
+    add = order(
+        kind="split", day=saturday.isoformat(), reviewed_days=[saturday.isoformat()], factor=2.0
+    )
+    both = spin_run([typed(3.5, day=sunday.isoformat()), add], rows, [parting])
+    assert both.refused == {} and both.evidence[0]["move_after"] == out.evidence[0]["move_after"]
+
+
+def test_a_typed_amount_goes_by_the_basis_of_its_row():
+    split = action(DAYS[AT], "split", ratio_old=1.0, ratio_new=2.0)
+    rows = [price(d, c if i < AT else round(c / 2 - 3.5, 2))
+            for i, (d, c) in enumerate(zip(DAYS, TRUE, strict=True))]  # fmt: skip
+    out = spin_run(typed(3.5), rows, [split, spin(per_share_basis="new_share")])
+    assert out.refused == {} and abs(out.evidence[0]["move_after"]) < 0.02
+    # beside a split, a reader leaves out what has no basis: 30.0 credits nothing
+    lost = action(DAYS[AT], "cash_dividend_special", amount=30.0, currency="USD")
+    more = spin_run(typed(3.5), rows, [split, spin(per_share_basis="new_share"), lost])
+    assert more.refused == {} and more.evidence[0]["move_after"] == out.evidence[0]["move_after"]
+
+
+def test_closes_that_are_no_price_are_passed_over():
+    rows = parted(7.0)
+    bad = [{**r, "close": float("nan")} if r["source_symbol"] == "N1" and
+           r["valid_date"] == DAYS[AT] else r for r in rows]  # fmt: skip
+    assert cells(spin_run(value(reviewed_days=[DAY]), bad, [spin()]))[0][3] == 7.5
+    bad = [{**r, "close": 0.0} if r["source_symbol"] == "S1" and
+           r["valid_date"] in (DAYS[AT - 1], DAYS[AT]) else r for r in rows]  # fmt: skip
+    assert spin_run(typed(7.0), bad, [spin()]).refused == {}
+
+
+def test_a_stored_value_is_rounded_to_what_a_person_would_write():
+    rows = [r for r in parted(0.3) if r["source_symbol"] == "S1"] + [price(DAYS[AT], 3.0, "N1")]
+    assert cells(spin_run(value(shares_per_old=0.1), rows, [spin()]))[0][3] == 0.3
+
+
+def test_spin_off_values_that_are_refused():
+    rows = parted(7.0)
+    given = [spin(ratio_old=2.0, ratio_new=1.0)]
+    assert spin_run(value(), rows, given).refused == {}
+    assert spin_run(value(shares_per_old=0.25), rows, given).refused == {0: "ratio_differs"}
+    assert spin_run(value(seq=1), rows, given).refused == {0: "row_missing"}
+    assert spin_run([value(), value()], rows, given).refused == {1: "overlapping_orders"}
+    again = {"known_at": datetime(2026, 10, 1, tzinfo=UTC), "known_at_basis": "load_time"}
+    assert spin_run(value(), rows, [spin(**again)]).refused == {0: "row_already_repaired"}
+    assert spin_run(value(again=True), rows, [spin(**again)]).refused == {}
+
+
+@pytest.mark.parametrize(
+    "o",
+    [
+        value(action_seq=None),
+        value(day=None),
+        value(factor=2.0),
+        value(shares_per_old=None),
+        value(shares_per_old=0),
+        value(shares_per_old=True),
+        value(spun_off={**SPUN, "instrument_id": ""}),
+        value(spun_off={**SPUN, "source_symbol": "S1"}),
+        value(spun_off="N1"),
+        value(spun_off={**SPUN, "instrument_id": ONE}),
+        value(action_type="cash_dividend_regular"),
+        value(shares_per_old=10**400),
+        typed(10**400),
+        {**typed(7.0), "evidence": "  "},
+        {**typed(7.0), "evidence": 3},
+        value(amount=7.0, evidence="read"),
+        typed(-1.0),
+        typed("7"),
+        typed(float("nan")),
+        {**typed(7.0), "evidence": None},
+        {k: v for k, v in typed(7.0).items() if k != "amount"},
+        {**order(kind="cash", day=DAY, action_type="cash_dividend_regular"), "amount": 7.0},
+        {**order(kind="spin", day=DAY), "shares_per_old": 0.5},
+    ],
+)
+def test_spin_off_orders_that_say_too_little_or_too_much(o):
+    assert spin_run(o, parted(7.0), [spin()]).refused == {0: "malformed_order"}
+
+
+def ohlc(extremes, closes=1.0, opens=True):
+    """A wrong stretch where only a share of the true highs, lows (and closes) is in cents."""
+    rows = []
+    for i, (d, c) in enumerate(zip(DAYS, TRUE, strict=True)):
+        off = 0.005 if i % 10 >= extremes * 10 else 0.0
+        row = {"open": c, "high": c + 1 + off, "low": c - 1 - off,
+               "close": c + (0.005 if i % 10 >= closes * 10 else 0.0)}  # fmt: skip
+        if not opens:
+            row["open"] = None
+        if LO <= i < HI:
+            row = {k: v if v is None else round(v / F, 7) for k, v in row.items()}
+        rows.append(price(d, row.pop("close"), **row))
+    return rows
+
+
+def test_highs_and_lows_may_hold_trades_below_the_cent():
+    out = run(span(), ohlc(0.6))
+    assert out.refused == {}
+    assert out.evidence[0]["shares"]["high"]["after"] == 0.6
+    assert out.evidence[0]["not_rounded"] == 40
+    assert code(span(), ohlc(0.4)) == "scale_not_shown"
+    assert code(span(), ohlc(0.6, closes=0.8)) == "scale_not_shown"
+    assert code(span(), ohlc(0.6, opens=False)) == "scale_not_shown"
+    assert code(span(fields=["high", "low", "close"]), ohlc(0.6)) == "scale_not_shown"
+    few = [{**r, "open": None} if LO + 20 <= i < HI else r for i, r in enumerate(ohlc(0.6))]
+    assert code(span(evidence="read"), few) == "scale_not_shown"  # 20 opens say too little
 
 
 def test_an_amount_is_rounded_to_what_a_person_would_write():

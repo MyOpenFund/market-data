@@ -244,7 +244,15 @@ def _draft(args: argparse.Namespace, run_id: str, reports: Path | None) -> tuple
             symbols = {o["source_symbol"] for o in named}
             for o in named:
                 symbols.update(series_of([o["instrument_id"]], o["source_code"], identifiers))
-            wanted = _series_filter([o["source_code"] for o in named], list(symbols))
+            codes = [o["source_code"] for o in named]
+            spun = [o["spun_off"] for o in named if isinstance(o.get("spun_off"), dict)]
+            for x in spun:  # a malformed one is refused by ``draft``
+                if isinstance(x.get("source_code"), str) and isinstance(
+                    x.get("source_symbol"), str
+                ):
+                    codes.append(x["source_code"])
+                    symbols.add(x["source_symbol"])
+            wanted = _series_filter(codes, list(symbols))
             prices = _read(store, PRICES, wanted)
             actions = _read(store, CORPORATE_ACTIONS, wanted)
     result = draft(orders, prices, actions, identifiers)

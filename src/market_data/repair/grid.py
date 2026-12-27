@@ -22,10 +22,12 @@ class GridRules:
     currency: str = "USD"
     max_on_before: float = 0.5
     min_on_after: float = 0.9
+    min_on_after_extremes: float = 0.5  # highs and lows, when opens and closes are on the grid
     min_informative: int = 30
     whole_tolerance: float = 1e-4
     min_edge_log: float = 0.05
     max_edge_left: float = 0.25  # log move a repaired edge may keep
+    max_first_close_days: int = 7  # from the ex-date to the first close of a share spun off
     decimals: int = 10  # of what the grid does not round
 
     def step(self, day: date) -> float | None:

@@ -359,13 +359,26 @@ market-data repair verify --file my-repair.csv --sha256 HASH
   `day`; `cash` also names its `action_type`), `basis` (an amount per old share, `action_type` named
   too), `split` (add a missing one, `factor` new shares for one old). One table per file. A row
   cannot be removed. `draft` needs `MOF_MARKET_REPORTS`, where it leaves its evidence.
+- **`spin_value`**: one spin-off row gets its own value, never the day's total on one row. The order
+  names the `day` and the `action_seq`, and either the share spun off (`"spun_off": {"source_code",
+  "source_symbol", "instrument_id"}` with `"shares_per_old"`, 0.05 for one share for twenty: its
+  first stored close within 7 days × that), or an `"amount"` with the `evidence` it comes from;
+  `"amount": null` says the value is unknown, and readers get the flag `spin_off_unvalued`. A missing
+  currency is filled, and so is a missing basis for a value from the store. To move a value, put both rows' orders in one file. Together they must make the
+  share move less that day (`value_not_shown`), unless the day is in `reviewed_days`: a weak test,
+  so read `move_before` and `move_after` in `draft.json`, and check that each value is on its own row.
+  Also refused: no close of the new share in time (`no_first_close`), a stored ratio that differs
+  (`ratio_differs`), two currencies (`other_currency`), and on the day of a split or a stock dividend
+  a row without a basis (`basis_missing`) or, for a value from the store, not per old share
+  (`basis_not_old_share`: add a `basis` order to the file).
 - **An order names its series and its instrument**, never a ticker alone: two companies can share
   one. `as_of` is when you read the store: rows known since then refuse the order, and so does a row
   a repair already wrote (`row_already_repaired`), unless the order says `"again": true`.
 - **A scale must show.** US closes are in 64ths, then in cents: they are off that grid before the
-  repair and on it after, or the order is refused (`scale_not_shown`). The move across each end of the
-  range must shrink, to about 25 % at most (`edge_not_closed`), and no day inside may look already
-  right (`jump_inside`); a split must show in the closes of its day (`split_not_shown`). A day you
+  repair and on it after, or the order is refused (`scale_not_shown`); highs and lows, which trades
+  below the cent can make, may be half off it when the opens and closes are on it. The move across
+  each end of the range must shrink, to about 25 % at most (`edge_not_closed`), and no day inside may
+  look already right (`jump_inside`); a split must show in the closes of its day (`split_not_shown`). A day you
   have checked yourself goes in `reviewed_days`. The grid says nothing of a whole factor
   (2, 8, 1/15), of another currency or of fewer than 30 closes (`grid_cannot_tell`), and a range over
   the whole series has no end to judge (`no_edge`): `evidence`, a sentence kept as the reason of
