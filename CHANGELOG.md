@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Find an ETF in ordinary words**: `etf_catalog.search_catalog("long US Treasuries")` gives TLT and
+  VGLT. Every word must match; what a fund leaves out ("ex US") never counts as what it holds; no
+  match is an empty list. `load_exposure_groups()` says each of the 96 exposure groups in plain
+  words (new package data `exposure_groups.csv`), `catalog_info()` gives the day the list was chosen
+  and its selection bias.
+- **`api.price_spans(instruments, store=...)`**: which sources of a store hold prices of an
+  instrument, and their first and last session.
+
 ## 0.3.0 (2026-12-27)
 
 Upgrading a store and a job from 0.2.0: README, "From 0.2.0 to 0.3.0".

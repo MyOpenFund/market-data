@@ -716,6 +716,18 @@ class, region, legal form, issuer, index tracked, futures-based), never a price.
   holds ETFs that exist and grew large. Each ETF enters the universe at its first price, never
   earlier, but a backtest over the catalogue still carries this selection; state it with the
   results.
+- **Find one in ordinary words**, no store and no key needed:
+
+  ```python
+  from market_data.etf_catalog import search_catalog
+
+  [e.ticker for e in search_catalog("long US Treasuries")]  # ['TLT', 'VGLT']
+  ```
+
+  Every word of the query must be a word of the ETF's description, ticker, issuer, index or class;
+  what it leaves out ("ex US") does not count. The descriptions are in
+  `data/etf_catalog/exposure_groups.csv`. `market_data.api.price_spans(["TLT"], store=store)` says
+  which sources of a store hold its prices, and from when.
 - **`benchmark_name` is the index the ETF tracks today**; past index changes are not recorded
   (blank when not verified).
 - `market-data profiles [--write]` checks each entry against public sources and lands
