@@ -18,6 +18,7 @@ import csv
 import dataclasses
 import json
 import math
+import time as _time
 from collections.abc import Callable, Iterable
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -32,7 +33,7 @@ from open_data_store.market.asof import sessions
 from open_data_store.publisher import approve_contract, publish_pending
 from open_data_store.reader import Store
 
-from market_data import cli
+from market_data import cli, pipeline
 from market_data.adapters._quota import STATE_DIR_ENV
 from market_data.adapters.massive import MassiveAdapter
 from market_data.adapters.tiingo import TiingoAdapter
@@ -54,6 +55,8 @@ FIGI = {
     "DDD": "BBG000SYND04",
 }
 BASE = {"AAA": 50.0, "BBB": 8.0, "CCC": 120.0, "DDD": 33.0}
+# The world's own delay, for its calendar and its job alike: a session due for one and not for the
+# other fails every test run between the two (close + 2 h to close + 6 h, each weekday).
 PUBLICATION_DELAY = timedelta(hours=2)
 
 
@@ -353,7 +356,8 @@ class DailyWorld:
         base = DailyConfig.from_env(
             {"MOF_DAILY_VERDICT_INDICES": INDEX, "MOF_DAILY_VERDICT_UNIVERSE": "indices"}
         )
-        return dataclasses.replace(base, ntfy_url=NTFY_URL, **overrides)
+        given = {"publication_delay": PUBLICATION_DELAY} | overrides
+        return dataclasses.replace(base, ntfy_url=NTFY_URL, **given)
 
     def deps(self, **overrides):
         from market_data.daily.publish import _run_subprocess
@@ -459,11 +463,31 @@ def publish(cfg: StoreConfig) -> int:
     return sum(p["rows"] for p in result.published)
 
 
+def _ticking_from(start: datetime) -> type[datetime]:
+    """``datetime`` whose ``now`` starts at ``start`` and goes on at the real pace."""
+    began = _time.monotonic()
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            moment = start + timedelta(seconds=_time.monotonic() - began)
+            return moment.astimezone(tz)
+
+    return Clock
+
+
 @pytest.fixture
 def daily_world(request, tmp_path, monkeypatch) -> DailyWorld:
     """The daily world; parametrized indirectly with an aware datetime, its calendar's "now"
-    (default: the real time)."""
-    cal = Calendar(getattr(request, "param", None))
+    (default: the real time). Pinned, the commands read the clock of that day too, from twelve hours
+    before: with the real one the store is as old as the pin, and the mapping judges its spans
+    stale a few weeks later."""
+    pinned = getattr(request, "param", None)
+    cal = Calendar(pinned)
+    if pinned is not None:
+        clock = _ticking_from(pinned - timedelta(hours=12))
+        monkeypatch.setattr(cli, "datetime", clock)
+        monkeypatch.setattr(pipeline, "datetime", clock)
     paths = {k: tmp_path / k for k in ("archive", "reports", "store", "export")}
     cfg = StoreConfig(data_root=paths["store"], catalog=str(tmp_path / "meta.ducklake"))
     for c in (*MARKET_CONTRACTS, SOURCES):
@@ -477,6 +501,7 @@ def daily_world(request, tmp_path, monkeypatch) -> DailyWorld:
         ("MOF_MARKET_ADAPTERS", "massive,tiingo"),
         (STATE_DIR_ENV, "off"),
         ("MOF_DAILY_VERDICT_UNIVERSE", "indices"),  # no catalogue in this store
+        ("MOF_DAILY_PUBLICATION_DELAY_MIN", int(PUBLICATION_DELAY.total_seconds() // 60)),
     ):
         monkeypatch.setenv(name, str(value))
     for var in (

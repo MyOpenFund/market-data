@@ -639,7 +639,7 @@ def test_symbols_due_when_one_list_is_old(daily_world):
 
     w = daily_world
     w.catch_up(w.cal.due[-2])
-    old = (datetime.now(UTC) - timedelta(days=10)).isoformat()
+    old = (datetime.now(UTC) - timedelta(days=14)).isoformat()
     for sidecar in w.paths["archive"].rglob("symbols/*.json"):
         if b'"active": "false"' in sidecar.with_suffix(".bin").read_bytes():
             meta = _json.loads(sidecar.read_text())
@@ -841,10 +841,11 @@ def test_late_mapping_rebuilds_archived_sessions(daily_world):
 
 
 def _aged_symbols(world):
-    """The archived symbols lists made ten days old (a refresh due); the world's deps."""
+    """The archived symbols lists made two weeks old; the world's deps. A refresh is due after
+    seven days even for a night judged at the last session, up to five days ago after a closure."""
     import json as _json
 
-    old = (datetime.now(UTC) - timedelta(days=10)).isoformat()
+    old = (datetime.now(UTC) - timedelta(days=14)).isoformat()
     for sidecar in world.paths["archive"].rglob("symbols/*.json"):
         meta = _json.loads(sidecar.read_text())
         sidecar.write_text(_json.dumps({**meta, "fetched_at": old}))
