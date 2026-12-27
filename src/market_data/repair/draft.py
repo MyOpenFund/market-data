@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import Any
@@ -21,6 +21,7 @@ from open_data_store.contracts.standard.market import CORPORATE_ACTIONS, INSTRUM
 from open_data_store.contracts.standard.market import PRICES as PRICES_CONTRACT
 from open_data_store.market.asof import latest
 
+from market_data.quality import CASH_ACTIONS
 from market_data.repair.apply import REPAIR_BASIS, instruments_on
 from market_data.repair.file import (
     ADD,
@@ -42,6 +43,7 @@ from market_data.repair.grid import (
 
 SCALES = ("scale", "level")
 SPIN_VALUE = "spin_value"
+NEW_SHARES = (SPLIT, "stock_dividend")  # what changes the number of shares held
 ACTIONS = ("cash", "spin", "basis", "split", SPIN_VALUE)
 REMOVALS = ("drop", "nosplit", "once")
 NOT_REPAIRS = ("fx", "day", "hole", "rows")
@@ -134,7 +136,7 @@ def _spin_value(raw: Mapping[str, Any]) -> dict[str, Any]:
     if "amount" in raw:
         if raw.get("spun_off") is not None or raw.get("shares_per_old") is not None:
             raise ValueError("an amount and a share")
-        if not raw.get("evidence"):
+        if not isinstance(raw.get("evidence"), str) or not raw["evidence"].strip():
             raise ValueError("an amount needs its evidence")
         return {"amount": None if raw["amount"] is None else _positive(raw["amount"], "amount")}
     given = raw.get("spun_off")
@@ -148,6 +150,8 @@ def _spin_value(raw: Mapping[str, Any]) -> dict[str, Any]:
     share = SpunOff(**given)
     if share.token == f"{raw['source_code']}:{raw['source_symbol']}":
         raise ValueError("spun_off is the share itself")
+    if share.instrument_id == raw["instrument_id"]:
+        raise ValueError("spun_off is the same company")
     return {
         "spun_off": share,
         "shares_per_old": _positive(raw.get("shares_per_old"), "shares_per_old"),
@@ -218,7 +222,7 @@ def parse_order(raw: Any, now: datetime) -> Order:
             raise ValueError("day")
         if kind in SCALES and order.start is None and order.end is None:
             raise ValueError("a range needs an end")
-    except (TypeError, ValueError, AttributeError) as exc:
+    except (TypeError, ValueError, AttributeError, OverflowError) as exc:
         raise OrderRefused("malformed_order", str(exc)) from None
     return order
 
@@ -340,7 +344,7 @@ def _move(
     ratio, cash = 1.0, 0.0
     held = [a for a in actions if first < a["valid_date"] <= last]
     for a in held:
-        if a["action_type"] == SPLIT and a["ratio_old"] and a["ratio_new"]:
+        if a["action_type"] in NEW_SHARES and a["ratio_old"] and a["ratio_new"]:
             ratio *= a["ratio_new"] / a["ratio_old"]
     for a in held:
         if a["amount"]:
@@ -550,10 +554,16 @@ def _action_lines(
     return [_line(order, SET, table, order.day, name, old, new, key)]
 
 
+def _valid(rows: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """The rows whose close is a price; a reader passes over the others."""
+    return [r for r in rows if r["close"] and math.isfinite(r["close"]) and r["close"] > 0]
+
+
 def _first_from(
     rows: Sequence[Mapping[str, Any]], day: date, rules: GridRules
 ) -> Mapping[str, Any]:
     """The first stored close on ``day`` or soon after."""
+    rows = _valid(rows)
     at = bisect_left([r["valid_date"] for r in rows], day)
     if at == len(rows) or (rows[at]["valid_date"] - day).days > rules.max_first_close_days:
         raise OrderRefused("no_first_close")
@@ -613,20 +623,35 @@ def _spin_value_lines(
     return lines
 
 
+def _credited(actions: Iterable[Mapping[str, Any]], currency: str) -> list[dict[str, Any]]:
+    """The actions as a reader applies them (``total_return``): no amount in another currency or
+    in none, nor of a kind that pays nothing, nor without a basis beside new shares."""
+    actions = list(actions)
+    diluted = {a["valid_date"] for a in actions if a["action_type"] in NEW_SHARES}
+    return [
+        a
+        if a["action_type"] in CASH_ACTIONS
+        and a["currency"] == currency
+        and (a["per_share_basis"] is not None or a["valid_date"] not in diluted)
+        else {**a, "amount": None}
+        for a in actions
+    ]
+
+
 def _check_days(
     orders: Mapping[int, Order], by_series: Series, acts: Series, out: DraftResult
 ) -> None:
     """The day of a spin-off value must move less with the file than without it, all its lines
     together: a value on the wrong row, or a wrong one, is seen in the closes."""
-    lines: dict[tuple[str, date], list[RepairLine]] = defaultdict(list)
+    lines: dict[str, list[RepairLine]] = defaultdict(list)
     for x in out.lines:
-        lines[(x.token, x.valid_date)].append(x)
+        lines[x.token].append(x)
     for n, order in orders.items():
         if order.kind != SPIN_VALUE or n in out.refused:
             continue
         stored = acts.get(order.token, [])
         repaired = {(r["valid_date"], r["action_type"], r["action_seq"]): dict(r) for r in stored}
-        for x in lines[(order.token, order.day)]:
+        for x in lines[order.token]:
             key = (x.valid_date, x.action_type, x.action_seq)
             empty = dict.fromkeys(CORPORATE_ACTIONS.schema.names)
             row = repaired.setdefault(
@@ -639,21 +664,23 @@ def _check_days(
             r["action_seq"] for r in today if r["action_type"] == SPIN_OFF and r["amount"] is None
         )
         mine = repaired[(order.day, SPIN_OFF, order.action_seq)]
-        if (
-            mine["amount"] is not None
-            and mine["per_share_basis"] is None
-            and any(r["action_type"] in (SPLIT, "stock_dividend") for r in today)
-        ):
-            _refused(out, n, OrderRefused("basis_missing"))
-            continue
-        rows = by_series[order.token]
+        if mine["amount"] is not None and any(r["action_type"] in NEW_SHARES for r in today):
+            basis = mine["per_share_basis"]
+            if basis is None:
+                _refused(out, n, OrderRefused("basis_missing"))
+                continue
+            if order.spun_off is not None and basis != "old_share":  # what the order computes
+                _refused(out, n, OrderRefused("basis_not_old_share"))
+                continue
+        rows = _valid(by_series[order.token])
         at = bisect_left([r["valid_date"] for r in rows], order.day)
         shown = False
         if 0 < at < len(rows):
             ends = [(r["close"], r["valid_date"]) for r in rows[at - 1 : at + 1]]
             (a, first), (b, last) = ends
-            before = _move(a, b, stored, first, last)
-            after = _move(a, b, list(repaired.values()), first, last)
+            currency = rows[at]["currency"]
+            before = _move(a, b, _credited(stored, currency), first, last)
+            after = _move(a, b, _credited(repaired.values(), currency), first, last)
             note.update(move_before=round(before, 4), move_after=round(after, 4))
             shown = abs(after) < abs(before)
         if not shown and order.day not in order.reviewed_days:

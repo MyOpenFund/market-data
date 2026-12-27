@@ -29,7 +29,7 @@ SPLIT_FIELDS = ("ratio_old", "ratio_new")
 TABLES: dict[str, Contract] = {c.name: c for c in (PRICES, CORPORATE_ACTIONS)}
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}\.csv")
 SHA256 = re.compile(r"[0-9a-f]{64}")
-CURRENCY = re.compile(r"[A-Za-z]{3}")
+CURRENCY = re.compile(r"[A-Z]{3}|GBp")
 
 Value = float | str | None
 

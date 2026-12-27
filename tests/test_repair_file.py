@@ -102,6 +102,7 @@ BAD = {
                                 new_value=None)],
     "a currency changed": [replace(CURRENCY, old_value="EUR")],
     "a currency from nothing to nothing": [replace(CURRENCY, new_value=None)],
+    "a currency no reader knows": [replace(CURRENCY, new_value="usd")],
     "not a currency": [replace(CURRENCY, new_value="dollars")],
     "a dividend's currency": [replace(CURRENCY, **DIVIDEND)],
     "a price's currency": [replace(LINE, field="currency", old_value=None, new_value="USD")],

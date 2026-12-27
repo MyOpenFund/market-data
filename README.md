@@ -365,7 +365,12 @@ market-data repair verify --file my-repair.csv --sha256 HASH
   first stored close within 7 days × that), or an `"amount"` with the `evidence` it comes from;
   `"amount": null` says the value is unknown, and readers get the flag `spin_off_unvalued`. A missing
   currency is filled. To move a value, put both rows' orders in one file. Together they must make the
-  share move less that day (`value_not_shown`), unless the day is in `reviewed_days`.
+  share move less that day (`value_not_shown`), unless the day is in `reviewed_days`: a weak test,
+  so read `move_before` and `move_after` in `draft.json`, and check that each value is on its own row.
+  Also refused: no close of the new share in time (`no_first_close`), a stored ratio that differs
+  (`ratio_differs`), two currencies (`other_currency`), and on the day of a split or a stock dividend
+  a row without a basis (`basis_missing`) or, for a value from the store, not per old share
+  (`basis_not_old_share`: add a `basis` order to the file).
 - **An order names its series and its instrument**, never a ticker alone: two companies can share
   one. `as_of` is when you read the store: rows known since then refuse the order, and so does a row
   a repair already wrote (`row_already_repaired`), unless the order says `"again": true`.
