@@ -29,7 +29,7 @@ From PyPI (Python 3.11 or later):
 pip install myopenfund-market-data
 ```
 
-This pulls `myopenfund-open-data-store[writer,recipes,publisher]` 0.5.x (0.5.0 or later).
+This pulls `myopenfund-open-data-store[writer,recipes,publisher]` 0.6.x (0.6.0 or later).
 
 ## Try it: prices in a notebook (`none` profile)
 
@@ -950,6 +950,33 @@ Sources this package registers:
   Precedence).
 - `map`, `report --index` and `pipeline.store_coverage` refuse a store holding rows of a source
   code nobody declares (`UndeclaredSourceError`); readers (`prices`) still read such rows.
+
+### From 0.2.0 to 0.3.0
+
+0.3.0 needs open-data-store 0.6.0, whose `prices` contract is 1.2.0. A publisher quarantines a
+batch written under another version, so this package (or its image) and the store move in one step.
+
+1. Stop the daily job. Publish `landing/` with the store's old version until it is empty, then dump
+   the catalogue.
+2. Move the store to 0.6.0 and this package to 0.3.0 (image `ghcr.io/myopenfund/market-data:v0.3.0`) together, following open-data-store's
+   `docs/MIGRATION.md`, "0.6.0" (it covers a store still at 0.4.x: approve `instrument_profiles:1` and
+   `catalog_members:1`).
+3. Settings that changed:
+   - `MOF_DAILY_VERDICT_UNIVERSE` now defaults to `indices,catalog`. Until `market-data profiles --write`
+     has been published, set it to `indices`, or every night is `degraded` (`catalog_empty`,
+     `catalog_incomplete`). The daily job does not publish the profiles: `open-data-store publish` does.
+   - `DAILY_CRON` defaults to `30 4 * * 2-6` and `MOF_DAILY_PUBLICATION_DELAY_MIN` to `360`. A `.env` that
+     sets them is unchanged; one that still runs the job at 03:30, the earlier default, runs before the
+     new delay is over and takes each session a night late: move it to 04:30 or later.
+   - Keep `MOF_MARKET_VOLUME_ROUNDING` as it was: another rule conflicts with published rows.
+4. Exit codes are 0 `ok`, 3 `degraded`, 1 `error` (they were 0, 1 and 2): update what reads them.
+5. `market-data daily --check`, then `market-data daily` (a dry run), then start the job.
+6. The first run that publishes a new session adds `volume_basis` and `volume_exact` to the published
+   table; sessions already stored keep them null. Upgrade the readers that ask for these columns
+   after it.
+
+To go back, stop the job, publish `landing/` until it is empty, and put the two old versions back
+together (image `v0.2.0`, which refuses `catalog` in `MOF_DAILY_VERDICT_UNIVERSE`). Restore the dump only to undo what was published since.
 
 ### Upgrading an existing store
 

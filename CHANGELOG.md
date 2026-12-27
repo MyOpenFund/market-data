@@ -1,7 +1,13 @@
 # Changelog
 
-## 0.3.0 (unreleased)
+## 0.3.0 (2026-12-27)
 
+Upgrading a store and a job from 0.2.0: README, "From 0.2.0 to 0.3.0".
+
+- **Requires `myopenfund-open-data-store>=0.6.0,<0.7`** (`prices` 1.2.0 with `volume_exact`); the
+  image builds against 0.6.0 (`OPEN_DATA_STORE_VERSION`). Move the NAS store stack to 0.6.0 with it:
+  drain `landing/` first, then the first 1.2.0 `prices` batch that writes a row before the readers
+  move (open-data-store `docs/MIGRATION.md`, "0.6.0").
 - **`market-data repair`**: change wrong stored prices or actions, once. `repair draft` turns orders
   (a price series, a range, a factor) into a private CSV of changed values and refuses a scale that
   does not show on the price grid, a range a day off, a ticker without its instrument and series;
@@ -51,7 +57,6 @@
   junction with the daily source is checked (was the first only).
 - `acceptance.compare_distributions`: two sources' distributions and splits per ex-date
   (0.5 % default tolerance).
-- Requires `myopenfund-open-data-store>=0.5.0,<0.6`; the image builds against 0.5.0 (`OPEN_DATA_STORE_VERSION`), so the NAS store stack moves to 0.5.0 with it.
 - **Fix: `map --write` is refused (exit 1) while an `instrument_identifiers` batch waits in the
   landing.** The second of two writing maps did not see the first's new ids and minted others for
   the same companies; once published, every later map was refused. Publish between the two.
@@ -117,7 +122,7 @@
 - **README quick start**: from an empty store to the members of an index on any day since 2015,
   without an export. A test runs its commands as they are.
 
-## Earlier unreleased changes
+### Also in 0.3.0: exit codes, schedule, Massive's 23/5 trade dates
 
 - **Breaking CLI contract: exit codes.** Every command now exits 0 `ok`, 3 `degraded` and 1
   `error` (was 0, 1 and 2), the codes open-data-store's publisher uses. A usage error refused
@@ -149,8 +154,8 @@
   session's values (findable only by comparing with a fresh fetch). A fresh per-symbol fetch
   alone does not fix them: the store is append-only, and the build emits nothing for a fresh bar
   that matches a value already stored for its session, so a wrong restated row stays the newest
-  one for its date. Fixing them needs a correction of those rows (there is no correction path
-  for restated closes yet).
+  one for its date. `market-data repair` (above) can set such a close right; it cannot remove
+  the bar that sits on a day without a session.
 - **Massive per-symbol bars outside the requested range are kept out** under a new reason
   `outside_requested_range` (reported with the other kept-out reasons): a bar whose trade date
   falls outside the fetch's `requested_from..requested_to` no longer lands in the store, so a
