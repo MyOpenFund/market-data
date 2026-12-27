@@ -1,6 +1,6 @@
 exposure_group,label,keywords
-us_large_cap_blend,US large companies,america american
-us_broad_value,US value stocks across company sizes,cheap factor america american
+us_large_cap_blend,US large companies,cap largecap
+us_broad_value,US value stocks across company sizes,cheap factor
 us_sector_health_care,US health care stocks,sector healthcare pharma medical
 us_sector_energy,US energy stocks,sector oil gas
 em_equity,Emerging markets stocks,em developing
@@ -11,8 +11,8 @@ usd_index_long,"US dollar against a basket of major currencies, gains when the d
 gold,Gold,precious metal bullion
 broad_commodities,Broad basket of commodities,raw material energy metal agriculture
 ust_bills_short,"US Treasury bills, under one year",short term government cash money market rate
-us_large_cap_growth_nasdaq,Nasdaq-100 large growth companies,technology tech america american
-us_small_cap,US small companies,america american
+us_large_cap_growth_nasdaq,Nasdaq-100 large growth companies,technology tech cap largecap nasdaq us
+us_small_cap,US small companies,cap smallcap
 developed_ex_us_equity,Developed markets stocks outside the US,international foreign world eafe
 europe_equity,Developed Europe stocks,european international
 japan_equity,Japan stocks,japanese country asia international
@@ -21,7 +21,7 @@ us_aggregate_bonds,US investment-grade bond market as a whole,aggregate broad co
 us_ig_corporate,US investment-grade corporate bonds,credit company ig
 us_high_yield,US high-yield corporate bonds,junk credit hy company
 em_usd_sovereign,Emerging markets government bonds in dollars,em sovereign developing hard currency usd
-intl_bonds_usd_hedged,"Bonds outside the US, currency risk hedged to the dollar",international foreign global aggregate
+intl_bonds_usd_hedged,"Bonds outside the US, hedged to the dollar",international foreign global aggregate
 silver,Silver,precious metal bullion
 us_reits,US listed real estate (REITs),property
 eur_vs_usd,Euro against the US dollar,eur forex fx
@@ -35,17 +35,17 @@ us_sector_industrials,US industrial stocks,sector industry
 us_sector_materials,US materials stocks,sector chemical mining
 global_equity,"World stocks, all countries",global world acwi
 developed_equity,"Developed markets stocks, all regions",world global
-us_total_market,US stocks of all sizes,total whole broad market america american
-us_large_cap_equal_weight,"US large companies, equal weights",equally weighted
-us_large_cap_dow,"US large companies, the 30 of the Dow Jones",djia
-us_mid_cap,US medium-size companies,midcap middle
-us_large_cap_value,US large value companies,cheap factor
-us_large_cap_growth,US large growth companies,factor
+us_total_market,"US stocks of all sizes, total market",total whole broad market
+us_large_cap_equal_weight,"US large companies, equal weights",equally weighted cap largecap
+us_large_cap_dow,"US large companies, the 30 of the Dow Jones",djia cap largecap
+us_mid_cap,US medium-size companies,midcap middle cap mid
+us_large_cap_value,US large value companies,cheap factor cap largecap
+us_large_cap_growth,US large growth companies,factor cap largecap
 us_factor_momentum,US stocks with strong momentum,factor
 us_factor_min_volatility,US stocks chosen for low volatility,factor minimum min vol defensive
 us_factor_quality,US stocks of high quality,factor profitable
 us_factor_value,US value stocks (factor),cheap
-us_dividend_growth,US companies with growing dividends,income
+us_dividend_growth,US companies with growing dividends,income growth
 us_dividend_yield,US companies with high dividends,income yield
 us_dividend_quality,US companies with solid dividends,income quality
 us_sector_real_estate,US real estate stocks,sector reit property
@@ -63,7 +63,7 @@ hong_kong_equity,Hong Kong stocks,asia country
 brazil_equity,Brazil stocks,emerging market em country brazilian latin america
 india_equity,India stocks,emerging market em country indian asia
 taiwan_equity,Taiwan stocks,emerging market em country taiwanese asia
-korea_equity,"South Korea stocks (emerging for MSCI, developed for FTSE)",em country korean asia
+korea_equity,South Korea stocks,em country korean asia emerging market
 mexico_equity,Mexico stocks,emerging market em country mexican latin america
 ust_1_3y,"US Treasury bonds, 1 to 3 years",short term government duration rate
 ust_3_7y,"US Treasury bonds, 3 to 7 years",intermediate medium government duration rate
@@ -74,10 +74,10 @@ us_ig_corporate_intermediate,"US investment-grade corporate bonds, 5 to 10 years
 us_ig_corporate_short,"US investment-grade corporate bonds, 1 to 5 years",credit company ig short term
 us_mbs,US mortgage-backed bonds,mbs agency securitised securitized
 us_municipal,"US municipal bonds, tax-exempt",muni state city government
-us_senior_loans,US senior loans to companies (floating rate),leveraged loan bank credit
-intl_treasuries_unhedged,"Government bonds of developed countries outside the US, unhedged",international foreign sovereign treasury currency
+us_senior_loans,US senior loans to companies (floating rate),leveraged loans bank credit
+intl_treasuries_unhedged,"Government bonds of developed countries outside the US, unhedged",international foreign sovereign treasury
 em_local_currency_sovereign,Emerging markets government bonds in local currencies,em sovereign developing
-agriculture,Agricultural commodities,farm crop grain food
+agriculture,Agriculture commodities,farm crop grain food
 crude_oil_wti,US crude oil (WTI),energy petroleum
 intl_reits,Listed real estate outside the US (REITs),international foreign global property
 global_infrastructure,Listed infrastructure companies worldwide,global world utility transport
@@ -85,10 +85,10 @@ chf_vs_usd,Swiss franc against the US dollar,chf switzerland forex fx
 gbp_vs_usd,British pound against the US dollar,gbp sterling uk forex fx
 cad_vs_usd,Canadian dollar against the US dollar,cad canada forex fx
 aud_vs_usd,Australian dollar against the US dollar,aud australia forex fx
-allocation_60_40,"Mixed portfolio, about 60% stocks and 40% bonds",balanced allocation multi asset
-allocation_30_70,"Mixed portfolio, about 30% stocks and 70% bonds",conservative allocation multi asset
-allocation_40_60,"Mixed portfolio, about 40% stocks and 60% bonds",moderate allocation multi asset
-allocation_80_20,"Mixed portfolio, about 80% stocks and 20% bonds",aggressive allocation multi asset
+allocation_60_40,"Mixed portfolio, about 60% stocks and 40% bonds",balanced allocation multi asset 60/40
+allocation_30_70,"Mixed portfolio, about 30% stocks and 70% bonds",conservative allocation multi asset 30/70
+allocation_40_60,"Mixed portfolio, about 40% stocks and 60% bonds",moderate allocation multi asset 40/60
+allocation_80_20,"Mixed portfolio, about 80% stocks and 20% bonds",aggressive allocation multi asset 80/20
 global_ex_us_equity,World stocks outside the US,global international foreign all country
 france_equity,France stocks,french europe european country
 italy_equity,Italy stocks,italian europe european country

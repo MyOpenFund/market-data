@@ -181,12 +181,20 @@ _CLASS_WORDS = {
 }
 # words that say nothing about what an ETF holds, dropped from a query
 _FILLER = frozenset(
-    "a an and any are etf exposure for fund give in listed market me of on or some that the to "
-    "track what which with".split()
+    "a an and any are available do etf exposure for fund give have i in is listed market me of on "
+    "or show some that the there to track tracking want what which with you".split()
 )
-_ALIASES = (
-    (re.compile(r"\bu\.\s?s\.(\s?a\.)?|\busa\b|\bunited states( of america)?\b"), "us"),
+_ALIASES = (  # in this order, on lower-case text
+    (re.compile(r"\bu\.\s?s\b\.?(\s?a\b\.?)?|\busa\b|\bunited states( of america)?\b"), "us"),
+    (re.compile(r"(?<!latin )\bamerican?\b"), "us"),
+    (re.compile(r"\b(?:non|ex)[\s-]us\b"), "ex us,"),  # "ex-US bonds": only the US is left out
     (re.compile(r"&|(?<=\bj)\.(?=p\.)"), ""),  # S&P -> sp, J.P. -> jp
+    (re.compile(r"\bsp(?=\d)"), "sp "),  # S&P500
+    (re.compile(r"\b(\d\d)/(\d\d)\b"), r"mix\1\2"),  # 60/40 is not 40/60
+    # index names whose words would mislead: a bank, a leveraged product, a total market
+    (re.compile(r"\bdeutsche bank\b"), "deutsche"),
+    (re.compile(r"\bleveraged loans?\b"), "leveragedloan"),
+    (re.compile(r"\btotal return\b"), ""),
 )
 # what follows is what the ETF leaves out, up to the next comma or bracket
 _LEFT_OUT = re.compile(r"\b(?:ex|outside|without|excluding)\b([^,()]*)")
