@@ -393,6 +393,7 @@ market-data repair verify --file my-repair.csv --sha256 HASH
 - **Undo**: the same file with `old_value` and `new_value` swapped. An added split cannot be undone.
 - **Private**: what is printed holds counts and codes. The evidence, the refused lines and a copy of
   the file go to the run's directory under `MOF_MARKET_REPORTS`.
+- **Checked every night** by the daily job (below): a later row of the source can overwrite a repair.
 - `volume` is not repaired. A correction the source sent before the repair, but built after it, is
   older than the repair and stays hidden behind it.
 
@@ -469,6 +470,22 @@ refuses to start, before any request, when `MOF_WIKIPEDIA_USER_AGENT` is missing
 `MOF_DAILY_SNAPSHOT_PRECEDENCE` is set without `wikipedia`, or when `MOF_DAILY_VERDICT_INDICES` has
 neither index; `daily --check` says the same.
 
+**Price repairs are checked every night.** A source that sends a repaired day again puts its wrong
+value back over the repair (see "Repairing a stored price"). At the end of each run every repair the
+store's ledger holds is compared with the store, as `repair verify` does. There is nothing to set:
+the job reads the copy `repair apply --write` left in `MOF_MARKET_REPORTS` (`runs/<run id>/repair.csv`:
+apply repairs with the daily job's own reports directory, and keep these copies). The run ends
+`degraded`, each night until it is settled, with the reason
+- `repair_overwritten`: some repaired values are no longer in the store. Look at what the source sent;
+  to put the values back, draft and apply a new repair: it takes the place of the first;
+- `repair_unread`: the copy of an applied repair is absent or unreadable, so nothing is known of it;
+- `repair_check_failed`: the check itself failed.
+
+A repair is named by the first eight characters of its file's hash; symbols and values are never
+shown. A repair drafted, or landed and not published yet, is not looked at. A value that a later repair
+of the same field replaced is judged by the later one only. No repair in the store: nothing to check.
+The dry run checks them too.
+
 **First watched night.** A member lacking a price before the junction (the export's last session
 to the daily source's first) may make the first dry run show `session_not_published` cells and
 the first `--write` ask Massive for a few earlier sessions; this resolves itself.
@@ -534,12 +551,15 @@ results, plus `openfigi_jobs`, the OpenFIGI jobs sent; the map step line shows t
 count as `openfigi_jobs` and the jobs offered as `openfigi_offered`); the publish counts (with
 `dropped_enrichments` when there are any: re-emitted rows whose `volume_exact` the store kept
 NULL over a published row; in the JSON report only, not degrading), the compositions, the precedence, the fallback plan, the notes, the step lines, `run` (wall-clock
-`seconds` and the process's `peak_rss_mib`), and `composition_status` and `composition_changes`
-(per index, empty while `MOF_DAILY_COMPOSITIONS` is `off`).
+`seconds` and the process's `peak_rss_mib`), `composition_status` and `composition_changes`
+(per index, empty while `MOF_DAILY_COMPOSITIONS` is `off`), and `repairs` (how many price repairs were
+`checked`; `overwritten`, repair -> values no longer in the store; `unread`).
 
 **Notification.** With `--write`, a short message goes to `NTFY_URL` after each run with its status and counts,
 naming at most `MOF_DAILY_NTFY_MAX_NAMES` instruments: the tickers of `missing` and `unmapped`
-cells, and only those when there are any, else those of the other non-ok cells. A failure
+cells, and only those when there are any, else those of the other non-ok cells. Price repairs in
+trouble come on their own lines below, with "other problems tonight: none" or "yes": an alarm that
+comes back every night does not hide a new one. A failure
 outside the run's own report (the configuration, the job lock unavailable, the report not
 written) sends a best-effort urgent message naming the error type only.
 

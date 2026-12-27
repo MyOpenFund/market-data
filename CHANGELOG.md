@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **The daily job checks the price repairs every night**: a repaired value that a later row of its
+  source replaced ends the run `degraded` (`repair_overwritten`, exit code 3), and so does an applied
+  repair whose copy cannot be read (`repair_unread`). The report (`repairs`) and the notification name
+  the repair by its file's hash, with a count. No setting: it reads the store's ledger and the copies
+  `repair apply --write` leaves in `MOF_MARKET_REPORTS`. README, "Daily job".
+
 ## 0.4.1 (2026-12-27)
 
 Nothing to do when upgrading from 0.4.0: no setting, contract or default changes.
