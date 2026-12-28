@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.4.2 (2026-12-28)
+
+Upgrading from 0.4.1: no new setting. A daily job on a store that holds price repairs needs the copies
+`repair apply --write` left in `MOF_MARKET_REPORTS`: without them its runs end `degraded`
+(`repair_unread`) until the applied file is put back at `runs/<run id>/repair.csv`. Look at the
+`repairs:` line of a dry run first. `price_history` may give an earlier `known_at` to a repaired value.
+In `prices` and `price_history`, a ticker that was "unknown" may now be found, or refuse the call with
+`AmbiguousInstrumentError`.
 
 - **`price_history` dates a repaired value like the one it replaces**, no longer from the instant of
   the repair, so a backtest that honours `known_at` has no hole there. New column `repaired_at` in
