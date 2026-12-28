@@ -1101,9 +1101,11 @@ def test_history_live_rebuilds_the_total_return():
     base = {"instrument_id": "live:tiingo:AAA", "input": "AAA", "source_code": "tiingo"}
     assert history.actions.to_pylist() == [
         {**base, "ex_date": date(2025, 6, 4), "kind": "dividend", "value": 0.5, "currency": "USD",
-         "known_at": opens[0], "amount_basis": None},
+         "known_at": opens[0], "amount_basis": None,
+         "repaired_at": None},
         {**base, "ex_date": date(2025, 6, 5), "kind": "split", "value": 2.0, "currency": None,
-         "known_at": opens[1], "amount_basis": None},
+         "known_at": opens[1], "amount_basis": None,
+         "repaired_at": None},
     ]  # fmt: skip
     tr = api.prices(
         ["AAA", "BBB"], START, END, adjust="total_return", adapter=fake_tiingo(), as_of=NOW

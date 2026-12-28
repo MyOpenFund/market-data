@@ -31,11 +31,13 @@ Profile ``server``
     ``corporate_actions`` for a total return), as known at ``as_of``, through natural-key
     filters: a call never reads the whole store. Inputs are tickers, CIKs (digits, zero-padded
     to 10), FIGIs (``figi``, ``composite_figi``, ``share_class_figi``) or instrument ids
-    (``mof:...``), resolved through the latest mapping (spec §9.3: the identifier rows open
-    today; a label closed since names nothing, whatever ``as_of``). ``source`` reads that one
-    source only. Otherwise the first source with a row wins per instrument and session, in
-    ``effective_precedence`` order: the codes of ``precedence`` first, then the file sources
-    (``origin == "file"`` in the store's ``sources`` declarations: the long history), then the
+    (``mof:...``), resolved through the latest mapping (spec §9.3), whatever ``as_of``: the
+    identifier rows open at ``end``, else at ``start``, else today, else those open on any day
+    between ``start`` and ``end`` (one instrument, or an ``AmbiguousInstrumentError``).
+    ``source`` reads that one source only. Otherwise the first source with a row wins per
+    instrument and session, in ``effective_precedence`` order: the codes of ``precedence``
+    first, then the file sources (``origin == "file"`` in the store's ``sources`` declarations:
+    the long history), then the
     adapters in ``MOF_MARKET_ADAPTERS`` order (the daily provider continuing it), then the rest
     alphabetically (sources a ``precedence`` leaves out rank last, never ignored; codes with
     rows but no declaration, from before declarations, are read too). Two file sources left
@@ -95,6 +97,7 @@ from open_data_store.market.asof import latest, sessions
 from open_data_store.market.returns import resolve_actions, resolve_prices, total_return
 from open_data_store.sources import SourceInfo, describe_sources
 
+from market_data._calendars import NEXT_SESSION_MARGIN, action_known_at, actions_calendar
 from market_data.adapters.base import (
     Adapter,
     Secret,
@@ -165,6 +168,7 @@ RAW_SERVER_SCHEMA = pa.schema([_ID, *_RAW])
 TOTAL_RETURN_LIVE_SCHEMA = pa.schema([_ID, _INPUT, *_TR])
 TOTAL_RETURN_SERVER_SCHEMA = pa.schema([_ID, *_TR])
 _KNOWN_AT = pa.field("known_at", PRICES.schema.field("known_at").type)
+_REPAIRED_AT = pa.field("repaired_at", _KNOWN_AT.type)  # null: the value is the source's
 HISTORY_PRICES_SCHEMA = pa.schema(
     [
         _ID,
@@ -174,6 +178,7 @@ HISTORY_PRICES_SCHEMA = pa.schema(
         pa.field("currency", pa.string()),
         pa.field("source_code", pa.string()),
         _KNOWN_AT,
+        _REPAIRED_AT,
     ]
 )
 HISTORY_ACTIONS_SCHEMA = pa.schema(
@@ -187,6 +192,7 @@ HISTORY_ACTIONS_SCHEMA = pa.schema(
         pa.field("source_code", pa.string()),
         _KNOWN_AT,
         pa.field("amount_basis", pa.string()),
+        _REPAIRED_AT,
     ]
 )
 HISTORY_LEFT_OUT_SCHEMA = pa.schema(
@@ -420,12 +426,18 @@ class PriceHistory:
     and session. ``actions`` (``HISTORY_ACTIONS_SCHEMA``): the splits and dividends to apply to
     them. ``left_out`` (``HISTORY_LEFT_OUT_SCHEMA``): the actions of the range that are not in
     ``actions``, and why; empty when nothing was left out. ``missing``: the inputs, as the caller
-    wrote them, without a row in ``prices``."""
+    wrote them, without a row in ``prices``. ``repaired``: how many rows of ``prices`` and of
+    ``actions`` hold a value ``market-data repair`` wrote (their ``repaired_at`` is not null)."""
 
     prices: pa.Table
     actions: pa.Table
     left_out: pa.Table
     missing: tuple[str, ...] = ()
+
+    @property
+    def repaired(self) -> dict[str, int]:
+        tables = {"prices": self.prices, "actions": self.actions}
+        return {k: t.num_rows - t["repaired_at"].null_count for k, t in tables.items()}
 
 
 def price_history(
@@ -471,6 +483,17 @@ def price_history(
         and past corrections do not show. When two series of one source hold the same value, the
         earliest date.
 
+    ``repaired_at`` (UTC, null when the source's own value is returned)
+        When ``market-data repair`` wrote the value returned. A repair moves no ``known_at``: the
+        row keeps the date it had just before (its session's close, or the source's last
+        correction). An action a repair added has the date of one first seen late, the ex-date's
+        open on the calendar of ``mic``: the store does not say the exchange, so pass the right one
+        for shares listed elsewhere; when that calendar does not reach the ex-date, the instant of
+        the repair. So a backtest that honours ``known_at`` uses the repaired value from that day
+        on: say so, with ``PriceHistory.repaired``. An ``as_of`` before ``repaired_at`` gives the
+        old value. After a repair, a value the source had not sent just before is its correction,
+        dated when collected; its old value sent again corrects nothing, and has its first date.
+
     ``actions``, one row per action (one ex-date may have several)
         ``split`` (splits, stock dividends): ``value`` is new shares per old share, 2.0 for a 2:1
         split and 0.1 for a 1:10 reverse split; ``currency`` is null. ``dividend`` (regular and
@@ -505,7 +528,7 @@ def price_history(
         found = _server(
             labels, start, end, source, True, at, mic, store, order, actions_from, vintages=True
         )
-    return _history(found, start, end, at)
+    return _history(found, start, end, at, mic)
 
 
 def _request(
@@ -686,11 +709,15 @@ def _normalised(value: str) -> list[tuple[str, str]]:
 
 
 def _resolve_inputs(
-    labels: list[str], identifiers: pa.Table, on: date | Sequence[date]
+    labels: list[str],
+    identifiers: pa.Table,
+    on: date | Sequence[date],
+    within: tuple[date, date] | None = None,
 ) -> dict[str, str]:
     """input -> instrument_id, through the identifier rows open on the dates ``on``, tried in
     order: an input is decided at the first date where a row names it (one instrument: resolved;
-    several: ``AmbiguousInstrumentError`` with its candidates). None at any date: unknown."""
+    several: ``AmbiguousInstrumentError`` with its candidates). None at any date: the rows open on
+    some day of ``within`` (first and last day, both included), by the same rule; else unknown."""
     dates = [on] if isinstance(on, date) else list(on)
     rows: list[dict[str, Any]] = []
     instruments: set[str] = set()
@@ -703,16 +730,19 @@ def _resolve_inputs(
         instruments = {r["instrument_id"] for r in rows}
     labelled = [r for r in rows if r["id_scheme"] in LABEL_SCHEMES]
 
-    def known_on(day: date) -> dict[tuple[str, str], set[str]]:
+    def known_on(first: date, last: date) -> dict[tuple[str, str], set[str]]:
         known: dict[tuple[str, str], set[str]] = {}
         for r in labelled:
-            if r["valid_date"] > day or (r["valid_to"] is not None and r["valid_to"] <= day):
+            opened, closed = r["valid_date"], r["valid_to"]  # closed: the first day it is not valid
+            if opened > last or (closed is not None and closed <= max(first, opened)):
                 continue
             value = r["id_value"].upper() if r["id_scheme"] != "cik" else r["id_value"]
             known.setdefault((r["id_scheme"], value), set()).add(r["instrument_id"])
         return known
 
-    by_date = [known_on(d) for d in dict.fromkeys(dates)]
+    by_date = [known_on(d, d) for d in dict.fromkeys(dates)]
+    if within is not None:
+        by_date.append(known_on(*within))
     out: dict[str, str] = {}
     unknown: list[str] = []
     ambiguous: dict[str, set[str]] = {}
@@ -739,6 +769,8 @@ def _resolve_inputs(
         )
     if unknown:
         when = ", ".join(d.isoformat() for d in dict.fromkeys(dates))
+        if within is not None:
+            when += f", nor on a day from {within[0].isoformat()} to {within[1].isoformat()}"
         raise UnknownInstrumentError(unknown, f"no identifier readable here names them on {when}")
     return out
 
@@ -787,7 +819,8 @@ def _read(
     vintages: bool = False,
 ) -> pa.Table:
     """``contract``'s rows as known at ``at`` (only those ``filters`` select), every source; with
-    ``vintages``, every version known by then of each row instead of the latest."""
+    ``vintages``, every version known by then of each row instead of the latest, and whether a
+    repair wrote it (``_REPAIRED``)."""
     from open_data_store.reader.api import UnknownDataset
 
     name = contract.table_name
@@ -811,7 +844,15 @@ def _read(
             table = table.append_column(
                 pa.field(col.name, col.type, nullable=True), pa.nulls(table.num_rows, col.type)
             )
-    return table.select(contract.schema.names).cast(contract.schema)
+    out = table.select(contract.schema.names).cast(contract.schema)
+    if not vintages:
+        return out
+    # read after the rows, whose batches are in the ledger since their own publication
+    repairs = store.con.cursor().execute(
+        "SELECT batch_id FROM lake.ref.batches WHERE producer = ?", [REPAIR_PRODUCER]
+    )
+    ids = pa.array([r[0] for r in repairs.fetchall()], pa.string())
+    return out.append_column(_REPAIRED, pc.is_in(table["batch_id"].cast(pa.string()), ids))
 
 
 def _server(
@@ -838,8 +879,9 @@ def _server(
         now = datetime.now(UTC)
         identifiers = _read(store, INSTRUMENT_IDENTIFIERS, now)
         # the requested range first (who held the label then: a reused ticker names its holder of
-        # that time), then today (a live listing whose labels start at its export date)
-        named = _resolve_inputs(labels, identifiers, (end, start, now.date()))
+        # that time), then today (a live listing whose labels start at its export date), then any
+        # day of the range (a company listed and delisted inside it)
+        named = _resolve_inputs(labels, identifiers, (end, start, now.date()), (start, end))
         series = _series_of(identifiers, set(named.values()))
         tokens = set().union(*series.values())
         # the declarations as stored now (call time), plus the codes these series carry
@@ -1149,6 +1191,12 @@ def _total_return(
 
 # --- price history -----------------------------------------------------------------------------
 
+# Who writes repairs, in the store's ledger of batches (``repair.command.PRODUCER``, not imported
+# here: that module needs a POSIX system). The sure mark of a repaired row: the ``load_time`` basis
+# it also carries is open to any producer of prices.
+REPAIR_PRODUCER = "market-data-repair"
+_REPAIRED = "repaired"  # the column ``_read`` adds to the versions of a store's rows
+
 _SPLIT_TYPES = ("split", "stock_dividend")
 # what a return is computed from: a version that differs only elsewhere (volume, pay date) keeps
 # the date its content was already known
@@ -1156,13 +1204,13 @@ _PRICE_CONTENT = ("close", "currency")
 _ACTION_CONTENT = ("amount", "currency", "ratio_old", "ratio_new", "per_share_basis")
 
 
-def _history(found: _Found, start: date, end: date, as_of: datetime) -> PriceHistory:
+def _history(found: _Found, start: date, end: date, as_of: datetime, mic: str) -> PriceHistory:
     """``PriceHistory`` over ``start``..``end`` from the tables a total return is computed on."""
     assert found.actions is not None and found.action_facts is not None
-    closes = _dated(found.prices, found.price_facts, found, as_of, PRICES, _PRICE_CONTENT)
+    closes = _dated(found.prices, found.price_facts, found, as_of, PRICES, _PRICE_CONTENT, mic)
     closes = _in_range(closes, "session_date", start, end)
     actions = _dated(
-        found.actions, found.action_facts, found, as_of, CORPORATE_ACTIONS, _ACTION_CONTENT
+        found.actions, found.action_facts, found, as_of, CORPORATE_ACTIONS, _ACTION_CONTENT, mic
     )
     applied, left_out = _action_values(_in_range(actions, "ex_date", start, end), closes)
     if found.others is not None:
@@ -1208,17 +1256,19 @@ def _dated(
     as_of: datetime,
     contract: Contract,
     content: Sequence[str],
+    mic: str,
 ) -> pa.Table:
     """``resolved`` (a recipe's output, which drops ``known_at``) with the instant since when each
-    of its rows, a version in ``facts``, had its ``content`` (``_known_since``).
+    of its rows, a version in ``facts``, had its ``content``, and the repair it comes from
+    (``_known_since``).
 
     The recipe is run once more with every (instrument, series) pair as an instrument of its own,
     so its own mapping rules say which series stands behind each row. Two series of one source on
     one date passed the recipe only because their rows are identical: the value was known from the
-    earlier ``known_at``."""
+    earlier ``known_at`` (the source's own row first, when one of the two was repaired)."""
     ids = found.identifiers
     ids = ids.filter(pc.equal(ids["id_scheme"], "source_symbol"))
-    known = _known_since(facts, contract.natural_key, content, as_of)
+    known = _known_since(facts, contract.natural_key, content, as_of, mic)
     token = pc.binary_join_element_wise(known["source_code"], known["source_symbol"], ":")
     ids = ids.filter(pc.is_in(ids["id_value"], value_set=pc.unique(token)))
     pair = pc.binary_join_element_wise(ids["instrument_id"], ids["id_value"], "\n")
@@ -1234,15 +1284,19 @@ def _dated(
     alone = alone.select(["instrument_id", day, *extra, "source_code"]).rename_columns(
         ["pair", day, *extra, "source_code"]
     )
-    known = known.select(["valid_date", *extra, "known_at"]).rename_columns(
-        [day, *extra, "known_at"]
+    known = known.select(["valid_date", *extra, "known_at", "repaired_at"]).rename_columns(
+        [day, *extra, "known_at", "repaired_at"]
     )
     alone = alone.join(pairs, "pair", join_type="inner").join(
         known.append_column("token", token), ["token", day, *extra], join_type="inner"
     )
     key = ["instrument", day, *extra, "source_code"]
-    first = alone.group_by(key).aggregate([("known_at", "min")])
-    first = first.rename_columns({"instrument": "instrument_id", "known_at_min": "known_at"})
+    alone = alone.append_column("fixed", pc.is_valid(alone["repaired_at"]))
+    alone = alone.sort_by([(c, "ascending") for c in ("known_at", "fixed", "repaired_at")])
+    alone = alone.append_column("at", pa.array(np.arange(alone.num_rows)))
+    first = alone.take(alone.group_by(key).aggregate([("at", "min")])["at_min"])
+    first = first.select([*key, "known_at", "repaired_at"])
+    first = first.rename_columns({"instrument": "instrument_id"})
     out = resolved.join(
         first, ["instrument_id", day, *extra, "source_code"], join_type="left outer"
     )
@@ -1252,32 +1306,96 @@ def _dated(
 
 
 def _known_since(
-    facts: pa.Table, natural_key: Sequence[str], content: Sequence[str], as_of: datetime
+    facts: pa.Table, natural_key: Sequence[str], content: Sequence[str], as_of: datetime, mic: str
 ) -> pa.Table:
-    """One row per ``natural_key`` of ``facts`` (every version), with ``known_at`` = the start of
-    the last unbroken run of versions known at ``as_of`` whose ``content`` is the same (nulls and
-    NaN are values): 100, 101, 100 is known from the last change."""
+    """One row per ``natural_key`` of ``facts`` (every version), with
+
+    - ``known_at``: that of the last version known at ``as_of`` that corrects the ``content``, or of
+      the first version: 100, 101, 100 is known from the last change (nulls and NaN are values). A
+      correction differs from the version before it and from the source's own version before it: a
+      repair is none, nor is the old value the source sends again after one. A repair that comes
+      first added its action, dated as one seen late (``_added_known_at``).
+    - ``repaired_at``: that of the repair that wrote the content, null when the source did. The
+      source's old value sent again after a repair is what it was before."""
     bound = pa.scalar(as_of.astimezone(UTC), facts.schema.field("known_at").type)
-    rows = facts.select([*natural_key, *content, "known_at"])
+    marked = _REPAIRED in facts.column_names  # a live read holds no repair
+    announced = ["announce_date"] if "announce_date" in facts.column_names else []
+    rows = facts.select(
+        [*natural_key, *content, *announced, "known_at", *([_REPAIRED] if marked else [])]
+    )
     rows = rows.filter(pc.less_equal(rows["known_at"], bound))
     rows = rows.sort_by([(c, "ascending") for c in (*natural_key, "known_at")])
+    n = rows.num_rows
+    repaired = rows[_REPAIRED].to_numpy() if marked else np.zeros(n, bool)
 
-    def changes(columns: Sequence[str]) -> np.ndarray:
-        """Whether each row differs from the one before it (True for the first)."""
-        out = np.zeros(rows.num_rows, bool)
-        out[:1] = True
+    at = np.arange(n)
+
+    def differs(columns: Sequence[str], other: np.ndarray) -> np.ndarray:
+        """Whether each row differs from the row ``other`` gives for it (True for -1, none)."""
+        out = other < 0
         for c in columns:
             encoded = pc.dictionary_encode(rows[c].combine_chunks(), null_encoding="encode")
             codes = encoded.indices.to_numpy(zero_copy_only=False)
-            out[1:] |= codes[1:] != codes[:-1]
+            out |= codes != codes[other]
         return out
 
-    new_key = changes(natural_key)
-    start = np.where(new_key | changes(content), np.arange(rows.num_rows), 0)
-    start = np.maximum.accumulate(start)
-    last = np.flatnonzero(np.append(new_key[1:], True)[: rows.num_rows])
-    since = rows["known_at"].take(pa.array(start[last], pa.int64()))
-    return rows.select(list(natural_key)).take(pa.array(last)).append_column("known_at", since)
+    new_key = differs(natural_key, at - 1)
+    changed = new_key | differs(content, at - 1)
+    # the source's own version before each row, -1 when the key has none
+    source = np.maximum.accumulate(np.where(repaired, -1, at))
+    source = np.append(-1, source[:-1])[:n]
+    source[source < np.maximum.accumulate(np.where(new_key, at, 0))] = -1
+    resent = changed & ~repaired & ~differs(content, source)
+    last = np.flatnonzero(np.append(new_key[1:], True)[:n])
+
+    def latest_of(mask: np.ndarray) -> np.ndarray:
+        """For the last version of each key, the row of the latest version where ``mask``."""
+        return np.maximum.accumulate(np.where(mask, at, 0))[last]
+
+    dated = latest_of(new_key | (changed & ~repaired & ~resent))
+    # who wrote the content; for a value sent again, who had written it the first time
+    writer = np.maximum.accumulate(np.where(changed, at, 0))
+    first_time: dict[int, int] = {}
+    for i in np.flatnonzero(resent).tolist():
+        before = int(writer[source[i]])
+        first_time[i] = first_time.get(before, before)
+    written = np.array([first_time.get(i, i) for i in writer[last].tolist()], np.int64)
+    since = rows["known_at"].take(pa.array(dated, pa.int64()))
+    added = np.flatnonzero(repaired[dated])  # only a first version can be a repair there
+    if added.size:
+        first = rows.take(pa.array(dated[added], pa.int64())).to_pylist()
+        instants = since.to_pylist()
+        for i, instant in zip(added, _added_known_at(first, mic), strict=True):
+            instants[i] = instant
+        since = pa.array(instants, since.type)
+    repairs = pc.if_else(
+        pa.array(repaired[written], pa.bool_()),
+        rows["known_at"].take(pa.array(written, pa.int64())),
+        pa.scalar(None, rows["known_at"].type),
+    )
+    out = rows.select(list(natural_key)).take(pa.array(last))
+    return out.append_column("known_at", since).append_column("repaired_at", repairs)
+
+
+def _added_known_at(rows: Sequence[Mapping[str, Any]], mic: str) -> list[datetime]:
+    """The ``known_at`` of rows a repair added, by the rule of an action first seen that day: at the
+    latest the open of its ex-date (the next session's when it is none) on ``mic``. An ex-date that
+    calendar cannot answer for: the repair's own instant, which that rule never goes beyond."""
+    from exchange_calendars.errors import CalendarError
+
+    def dated(rows: Sequence[Mapping[str, Any]]) -> list[datetime]:
+        cal = actions_calendar(mic, [r["valid_date"] for r in rows], NEXT_SESSION_MARGIN)
+        return [
+            action_known_at(cal, mic, r["valid_date"], r.get("announce_date"), r["known_at"])[0]
+            for r in rows
+        ]
+
+    try:
+        return dated(rows)
+    except (ValueError, CalendarError):  # out of its range, or no such calendar
+        if len(rows) == 1:
+            return [rows[0]["known_at"]]
+        return [instant for r in rows for instant in _added_known_at([r], mic)]
 
 
 def _action_values(
@@ -1296,11 +1414,13 @@ def _action_values(
     rows = actions.to_pylist()
     ratio: dict[tuple[str, date], float] = {}  # new shares per old one, over the ex-date's splits
     ratio_known: dict[tuple[str, date], datetime] = {}  # since when that ratio is known
+    ratio_repaired: dict[tuple[str, date], datetime | None] = {}  # its last repair, if any
     for r in rows:
         if r["action_type"] in _SPLIT_TYPES and _positive(r["ratio_old"], r["ratio_new"]):
             key = r["instrument_id"], r["ex_date"]
             ratio[key] = ratio.get(key, 1.0) * r["ratio_new"] / r["ratio_old"]
             ratio_known[key] = max(ratio_known.get(key, r["known_at"]), r["known_at"])
+            ratio_repaired[key] = _later(ratio_repaired.get(key), r["repaired_at"])
     applied, left_out = [], []
     for r in rows:
         kind, value, reason = "dividend", r["amount"], None
@@ -1325,13 +1445,19 @@ def _action_values(
             reason = "action_invalid"  # per old or per new share: never guessed
         elif split is not None and r["per_share_basis"] == "old_share":
             value /= split  # stated per new share: known once the ratio is
-            r["known_at"] = max(r["known_at"], ratio_known[r["instrument_id"], r["ex_date"]])
+            key = r["instrument_id"], r["ex_date"]
+            r["known_at"] = max(r["known_at"], ratio_known[key])
+            r["repaired_at"] = _later(r["repaired_at"], ratio_repaired[key])
         if reason is not None:
             left_out.append({**r, "reason": reason})
         else:
             currency = None if kind == "split" else r["currency"]
             applied.append({**r, "kind": kind, "value": value, "currency": currency})
     return applied, left_out
+
+
+def _later(a: datetime | None, b: datetime | None) -> datetime | None:
+    return max((x for x in (a, b) if x is not None), default=None)
 
 
 def _positive(*values: float | None) -> bool:

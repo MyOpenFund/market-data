@@ -55,9 +55,10 @@ first session of the range with a price) from raw closes and corporate actions, 
 
 On a store (`profile="server"`), inputs may be tickers (plain, or qualified by their exchange:
 `"SAP GY"`), ISINs, CIKs, FIGIs or instrument ids (`mof:...`), resolved through the latest mapping
-on the requested range's end, then its start, then today: a reused ticker names whoever held it
-then, a delisted company is found by its ticker over its life. A label naming several instruments
-raises `AmbiguousInstrumentError`, whose `candidates` (and message) list each one's qualified
+on the requested range's end, then its start, then today, then any day in between: a reused ticker
+names whoever held it then, and a delisted company is found by its ticker over any range that touches
+its life, even one it was listed and delisted in. A label naming several instruments on one of these
+dates, or in between when none of them names any, raises `AmbiguousInstrumentError`, whose `candidates` (and message) list each one's qualified
 tickers, name, ISIN, composite FIGI and life, so the caller can ask which one; never a silent
 pick. The answer is keyed by `instrument_id` only and
 read as known at `as_of` (only the requested instruments' series are read). Every source is
@@ -336,7 +337,9 @@ See `market-data <command> --help` and the docstrings of `market_data.cli` and
 
 A source can be wrong: a stretch of closes on another scale, a missing split, a dividend counted per
 the wrong share. `market-data repair` changes such values in the store, once, from a file you have
-read. The old values stay: a read as of a date before the repair still gives them.
+read. The old values stay: a read as of a date before the repair still gives them. For a backtest,
+`api.price_history` read since dates the new value like the one it replaces, and marks it
+(`repaired_at`).
 
 An order says what is wrong. `orders.json`, a list, kept private like the prices:
 
