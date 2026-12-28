@@ -12,6 +12,12 @@
   company listed after `start` and delisted before `end` was "unknown"). When the range's end, its
   start and today name nothing, the days in between decide: one instrument is taken, several raise
   `AmbiguousInstrumentError`.
+- **`load_catalog`, `load_exposure_groups` and `search_catalog` refuse an unknown catalogue `code`**
+  with a `ValueError`, as `catalog_info` does, before any file is opened. It was a
+  `FileNotFoundError`, or a path outside the catalogue folder for a code with `../`.
+- `price_history`, documentation: an action announced before its ex-date is not returned while
+  `as_of` is before that date; on a session where the price currency changes, a rebuilt total return
+  differs from `prices(adjust="total_return")`.
 
 ## 0.4.1 (2026-12-27)
 

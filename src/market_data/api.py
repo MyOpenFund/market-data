@@ -460,7 +460,9 @@ def price_history(
     same order and same errors as ``prices`` (which says nothing of a stored instrument without a
     row in the range: here it is in ``missing``); the total-return recipe on ``prices`` and
     ``actions`` gives ``prices(adjust="total_return")`` (unlike it, ``prices`` here keeps a close
-    that is not finite and positive, as ``adjust="raw"`` does).
+    that is not finite and positive, as ``adjust="raw"`` does). One exception: on a session where
+    the price currency changes, ``prices(adjust="total_return")`` counts a return of 0 and a return
+    rebuilt from these closes does not, so the two levels differ from that session on.
 
     Both profiles carry ``input``. Two inputs that name one instrument each have their rows: the key
     is (``input``, ``session_date``). Rows are sorted by instrument, input and date.
@@ -505,7 +507,8 @@ def price_history(
         ``actions_from="winning_source"``, one after the instrument's last known price is in no
         table: no source holds a price there.) A source
         that moves an ex-date leaves both the old action and the new one, as in the total return of
-        ``prices``.
+        ``prices``. An action announced before its ex-date is not returned while ``as_of`` is before
+        that date, even once its ``known_at`` has passed.
 
     Two sources need care. Tiingo's split is its price factor, which may include distributions: it
     is given as is. Massive's actions are whole-market lists: a live call pages through every
