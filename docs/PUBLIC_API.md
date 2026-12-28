@@ -109,6 +109,10 @@ The messages the MCP matches, both tested: a `MassiveKeyError` on HTTP 403 start
   `api.prices`.
 - An action on or before the first valid close of the range, or after its last one, is listed but
   enters no return.
+- An action announced before its ex-date is not returned while `as_of` is before that date, even once
+  its `known_at` has passed.
+- On a session where the price currency changes, `prices(adjust="total_return")` counts a return of 0;
+  a total return rebuilt from `price_history` does not, so the two levels differ from that session on.
 - `left_out`: the actions of the range that were not applied, with the reason (the flags of
   `prices(adjust="total_return")`). A split left out leaves a false jump in the closes.
 - `missing`: the inputs without a row in `prices` (from a store: no error, as for `api.prices`).
