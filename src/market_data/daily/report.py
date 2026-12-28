@@ -114,6 +114,17 @@ def _run(v: Any) -> bool:
     )
 
 
+def _repairs(v: Any) -> bool:
+    """Empty, or what the check of the price repairs found (names: starts of file hashes)."""
+    return v == {} or (
+        isinstance(v, dict)
+        and set(v) == {"checked", "overwritten", "unread"}
+        and _count(v["checked"])
+        and _int_map(v["overwritten"])
+        and _str_list(v["unread"])
+    )
+
+
 _CHECKS: dict[str, Any] = {
     "outcome": lambda v: v in _OUTCOMES,
     "reasons": _str_list,
@@ -145,8 +156,10 @@ _CHECKS: dict[str, Any] = {
         )
     ),
     "composition_changes": _index_changes,
+    "repairs": _repairs,  # empty when the run did not reach the check
 }
-_OPTIONAL = ("composition_status", "composition_changes")  # not in the older reports
+# not in the older reports
+_OPTIONAL = ("composition_status", "composition_changes", "repairs")
 
 
 def _has_token(v: Any) -> bool:
@@ -207,6 +220,13 @@ def _markdown(run_id: str, d: Mapping[str, Any]) -> str:
         changes = d.get("composition_changes", {})
         said = [" ".join([i, s, *changes.get(i, ())]) for i, s in d["composition_status"].items()]
         lines.append(f"- Compositions: {'; '.join(said)}")
+    repairs = d.get("repairs")
+    if repairs:
+        lost = [f"{name} ({n} value(s))" for name, n in repairs["overwritten"].items()]
+        said = [f"{repairs['checked']} checked", f"overwritten: {', '.join(lost) or 'none'}"]
+        if repairs["unread"]:
+            said.append(f"file not readable: {', '.join(repairs['unread'])}")
+        lines.append(f"- Price repairs: {'; '.join(said)}")
     if d["notes"]:
         lines.append(f"- Notes: {', '.join(d['notes'])}")
     if d["error"]:

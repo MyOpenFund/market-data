@@ -18,6 +18,11 @@
 - `price_history`, documentation: an action announced before its ex-date is not returned while
   `as_of` is before that date; on a session where the price currency changes, a rebuilt total return
   differs from `prices(adjust="total_return")`.
+- **The daily job checks the price repairs every night**: a repaired value that a later row of its
+  source replaced ends the run `degraded` (`repair_overwritten`, exit code 3), and so does an applied
+  repair whose copy cannot be read (`repair_unread`). The report (`repairs`) and the notification name
+  the repair by its file's hash, with a count. No setting: it reads the store's ledger and the copies
+  `repair apply --write` leaves in `MOF_MARKET_REPORTS`. README, "Daily job".
 
 ## 0.4.1 (2026-12-27)
 

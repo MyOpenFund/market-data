@@ -28,7 +28,8 @@ def ntfy_message(
     lines: Sequence[str] = (),
 ) -> tuple[str, str, str]:
     """``(title, body, priority)``: ok -> min heartbeat, degraded -> high, error -> urgent.
-    ``lines``: the index changes of the night, below the body whatever the outcome."""
+    ``lines``: the price repairs in trouble and the index changes of the night, below the body
+    whatever the outcome."""
     title, body, priority = _message(outcome, verdict, error_type, max_names)
     return title, "\n".join([body, *(line for line in lines if not contains_token(line))]), priority
 

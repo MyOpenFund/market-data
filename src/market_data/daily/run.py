@@ -29,6 +29,8 @@
    the instrument's); its mapping rows (answered requests only) landed and published; build
    it over the requested sessions; publish.
 8. Verdict, final pass (the fallback's absence proofs read again, the daily source's lists not);
+   the price repairs checked against the store (``daily.repairs``: one overwritten, not readable,
+   or a check that fails, ends the run ``degraded``);
    old dumps pruned (only after this run's dump); ntfy; the report.
 
 Store reads are windowed (``_steps.read_window``: prices and actions dated from
@@ -109,6 +111,7 @@ from market_data.daily.publish import (
     prune_dumps,
     publish_market,
 )
+from market_data.daily.repairs import RepairCheck, check_repairs, repair_line
 from market_data.daily.report import validate_daily_report, write_daily_report
 from market_data.daily.sessions import CatchupTooLargeError, last_priced_session, sessions_to_do
 from market_data.daily.tiingo_gaps import (
@@ -259,6 +262,7 @@ class _Record:
     not_published: set[date] = field(default_factory=set)  # sessions refused as not yet published
     members: compositions.CompositionStep | None = None  # the composition step (None: off)
     members_error: bool = False  # it failed somewhere: the run is degraded
+    repairs: RepairCheck | None = None  # None: the run did not reach the check
     started: float = field(default_factory=time.monotonic)
 
     def call(self, key: str, n: int) -> None:
@@ -302,6 +306,15 @@ class _Record:
             f"compositions: degraded source={WIKIPEDIA} error={type(exc).__name__} "
             f"reasons={COMPOSITION_ERROR}"
         )
+
+    def check_repairs(self, deps: DailyDeps) -> None:
+        """The price repairs against the store as it is now. A check that fails is said, with the
+        exception type only, and never passes for a good one."""
+        try:
+            self.repairs = check_repairs(deps.store_config, deps.reports)
+        except Exception as exc:  # noqa: BLE001 - the night's prices and verdict are kept
+            self.repairs = RepairCheck(failed=type(exc).__name__)
+        self.steps.append(self.repairs.step())
 
     def published(self, rep: PublishReport) -> None:
         self.publish["batches"] += len(rep.published)
@@ -843,16 +856,19 @@ def run_daily(config: DailyConfig, deps: DailyDeps, *, write: bool) -> DailyResu
         night = _Night(config, deps, now, run_id, rec, publisher)
         if not write:
             ev, plan_line = night.dry()
+            rec.check_repairs(deps)
+            ev = _with_run_reasons(ev, rec)
             outcome = ev.verdict.outcome
             reasons = ",".join(ev.verdict.reasons)
-            line = f"daily: {outcome} (dry run) {plan_line}" + (
+            line = f"daily: {outcome} (dry run) {plan_line} {rec.repairs.step()}" + (
                 f" reasons={reasons}" if reasons else ""
             )
             dry = DailyResult(outcome, EXIT[outcome], (), line)
         else:
             ev = night.write()
             night.compare_compositions()
-            ev = _with_provider_errors(ev, rec)
+            rec.check_repairs(deps)
+            ev = _with_run_reasons(ev, rec)
             if publisher.dump is not None:
                 prune_dumps(deps.backups, config.dump_retention_days, now)
     except Exception as exc:  # noqa: BLE001 - doctrine: every failure ends in an error report
@@ -873,11 +889,12 @@ def run_daily(config: DailyConfig, deps: DailyDeps, *, write: bool) -> DailyResu
     return _finish(config, deps, rec, run_id, ev, error)
 
 
-def _with_provider_errors(ev: _steps.Evaluation, rec: _Record) -> _steps.Evaluation:
+def _with_run_reasons(ev: _steps.Evaluation, rec: _Record) -> _steps.Evaluation:
     """The final evaluation degraded by ``provider_error`` when a provider call failed, by
     ``session_not_published`` when the daily source refused a session as not yet published, by
-    ``composition_conflict`` when an index has been in conflict for too long, and by
-    ``composition_error`` when the composition step failed."""
+    ``composition_conflict`` when an index has been in conflict for too long, by
+    ``composition_error`` when the composition step failed, and by the reasons of the repair check
+    (``repairs.REPAIR_REASONS``)."""
     added = {PROVIDER_ERROR} if rec.provider_errors else set()
     if rec.not_published:
         added.add(NOT_PUBLISHED)
@@ -885,6 +902,8 @@ def _with_provider_errors(ev: _steps.Evaluation, rec: _Record) -> _steps.Evaluat
         added.add(pipeline.COMPOSITION_CONFLICT)
     if rec.members_error:
         added.add(COMPOSITION_ERROR)
+    if rec.repairs is not None:
+        added |= rec.repairs.reasons()
     if not added:
         return ev
     reasons = tuple(sorted({*ev.verdict.reasons, *added}))
@@ -937,6 +956,7 @@ def _report_data(
         "composition_changes": (
             {} if members is None else {i: list(c) for i, c in members.changes.items()}
         ),
+        "repairs": {} if rec.repairs is None else rec.repairs.report(),
     }
 
 
@@ -985,6 +1005,9 @@ def _finish(
         data = _bare_report(rec, type(exc).__name__)
     error_type = None if error is None else type(error).__name__
     lines = [] if rec.members is None else rec.members.lines()
+    if rec.repairs is not None:
+        others = [*data["reasons"], *([error_type] if error_type else [])]
+        lines = [*repair_line(rec.repairs, others, config.ntfy_max_names), *lines]
     title, body, priority = ntfy_message(outcome, verdict, error_type, config.ntfy_max_names, lines)
     data["ntfy"] = send_ntfy(config.ntfy_url, title, body, priority, client=deps.http)
     code = EXIT[outcome]
