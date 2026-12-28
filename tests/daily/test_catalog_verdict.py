@@ -38,6 +38,11 @@ def test_universe_set_parsing():
             DailyConfig.from_env({"MOF_DAILY_VERDICT_UNIVERSE": bad})
 
 
+def test_catalog_sizes_leaves_out_a_catalogue_that_is_not_packaged():
+    config = DailyConfig.from_env({"MOF_DAILY_VERDICT_CATALOGS": "mine_v1 mof_etf_v1"})
+    assert _steps.catalog_sizes(config) == {"mof_etf_v1": 120}
+
+
 def _rows(schema, rows, **common):
     return pa.Table.from_pylist([{**common, **r} for r in rows], schema=schema)
 
