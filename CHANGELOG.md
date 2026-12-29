@@ -5,6 +5,9 @@
 - **`price_history`: an action left out because a repair emptied it says so.** New last column
   `repaired_at` in `left_out` (null: the source's own content), and a new key `left_out` in
   `PriceHistory.repaired`. The other columns and counts keep their meaning.
+- **The daily report says when the nightly check of the price repairs itself failed**: its `repairs`
+  gets the key `failed` (the error's type) and the Markdown line reads "not checked", instead of
+  "0 checked; overwritten: none". The run was already `degraded` (`repair_check_failed`).
 
 ## 0.4.2 (2026-12-28)
 
