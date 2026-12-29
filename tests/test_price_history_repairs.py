@@ -462,18 +462,68 @@ def test_two_holders_inside_the_range_are_ambiguous(tmp_path):
         assert _find(s, "TWO", START, DAYS[1]) == {I1}
 
 
-def test_a_ticker_one_of_the_three_dates_names_is_decided_there(tmp_path):
-    """Another holder inside the range changes nothing when the end, the start or today names."""
-    held = date(2025, 6, 7)
+LATER = date(2025, 6, 7)  # after the range, before today
+
+
+def test_a_ticker_the_end_or_the_start_of_the_range_names_is_decided_there(tmp_path):
+    """Another holder inside the range, or today, changes nothing then."""
     ids = [
         _life(I1, "LAST", DAYS[1], DAYS[2]), _life(I2, "LAST", DAYS[3], None),
         _life(I1, "FIRST", date(2000, 1, 1), DAYS[1]), _life(I2, "FIRST", DAYS[1], DAYS[2]),
-        _life(I1, "NOW", DAYS[1], DAYS[2]), _life(I2, "NOW", held, None),
+        _life(I1, "THEN", date(2000, 1, 1), DAYS[1]), _life(I2, "THEN", LATER, None),
+        _life(I1, "NOW", DAYS[1], DAYS[2]), _life(I2, "NOW", LATER, None),
     ]  # fmt: skip
+    today = datetime.now(UTC).date()
     with _lookup_store(tmp_path, ids) as s:
         assert _find(s, "LAST", START, END) == {I2}
         assert _find(s, "FIRST", START, END) == {I1}
-        assert _find(s, "NOW", START, END) == {I2}
+        assert _find(s, "THEN", START, END) == {I1}
+        assert _find(s, "NOW", START, today) == {I2}  # a range up to today: its end names
+        assert _find(s, "NOW", DAYS[1], END) == {I1}
+        # the start alone names, when the end is today and names nobody
+        assert _find(s, "FIRST", START, today) == {I1}
+
+
+def test_a_ticker_reused_since_the_range_names_both_holders(tmp_path):
+    """I1 held it inside the range, I2 holds it today and has prices there under its own series:
+    those were returned without a word. The range alone finds I1 again."""
+    ids = [
+        _life(I1, "XYZ", DAYS[1], DAYS[3]), _life(I1, "XYZ US", DAYS[1], DAYS[3]),
+        _ident(I1, "export_name", "First Co", "my_broker"),
+        _life(I2, "XYZ", LATER, None), _life(I2, "XYZ US", LATER, None),
+        _ident(I2, "export_name", "Second Co", "my_broker"),
+    ]  # fmt: skip
+    with _lookup_store(tmp_path, ids) as s:
+        kw = dict(profile="server", store=s, as_of=AS_OF)
+        for label in ("XYZ", "xyz us"):
+            for call in (api.prices, api.price_history):
+                with pytest.raises(api.AmbiguousInstrumentError) as info:
+                    call([label, I2], START, END, **kw)
+                assert info.value.inputs == (label,)
+                held = {c.instrument_id: c.name for c in info.value.candidates[label]}
+                assert held == {I1: "First Co", I2: "Second Co"}
+        assert "First Co" in str(info.value) and "Second Co" in str(info.value)
+        assert _find(s, "XYZ", START, DAYS[2]) == {I1}
+        assert _find(s, I2, START, END) == {I2}
+        # before anyone held it: today's holder, the only one
+        assert _find(s, "XYZ", START, START) == {I2}
+
+
+def test_today_s_holder_alone_is_taken(tmp_path):
+    """A live listing whose labels start at its export date, also when an older window of its own
+    lies inside the range: one company. Two inside and one of them today: still two."""
+    ids = [
+        _life(I2, "LIVE", LATER, None),
+        _life(I1, "BACK", DAYS[1], DAYS[2]), _life(I1, "BACK", LATER, None),
+        _life(I1, "BOTH", DAYS[1], DAYS[2]), _life(I2, "BOTH", DAYS[2], DAYS[3]),
+        _life(I2, "BOTH", LATER, None),
+    ]  # fmt: skip
+    with _lookup_store(tmp_path, ids) as s:
+        assert _find(s, "LIVE", START, END) == {I2}
+        assert _find(s, "BACK", START, END) == {I1}
+        with pytest.raises(api.AmbiguousInstrumentError) as info:
+            _find(s, "BOTH", START, END)
+        assert {c.instrument_id for c in info.value.candidates["BOTH"]} == {I1, I2}
 
 
 def test_a_closed_window_is_read_on_the_latest_mapping(tmp_path):

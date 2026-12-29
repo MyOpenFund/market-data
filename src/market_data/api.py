@@ -32,8 +32,9 @@ Profile ``server``
     filters: a call never reads the whole store. Inputs are tickers, CIKs (digits, zero-padded
     to 10), FIGIs (``figi``, ``composite_figi``, ``share_class_figi``) or instrument ids
     (``mof:...``), resolved through the latest mapping (spec §9.3), whatever ``as_of``: the
-    identifier rows open at ``end``, else at ``start``, else today, else those open on any day
-    between ``start`` and ``end`` (one instrument, or an ``AmbiguousInstrumentError``).
+    identifier rows open at ``end``, else at ``start``, else those open today or on any day between
+    ``start`` and ``end``, together. One instrument, or an ``AmbiguousInstrumentError``: a ticker
+    one company held inside the range and another holds today names both, never today's in silence.
     ``source`` reads that one source only. Otherwise the first source with a row wins per
     instrument and session, in ``effective_precedence`` order: the codes of ``precedence``
     first, then the file sources (``origin == "file"`` in the store's ``sources`` declarations:
@@ -718,8 +719,9 @@ def _resolve_inputs(
 ) -> dict[str, str]:
     """input -> instrument_id, through the identifier rows open on the dates ``on``, tried in
     order: an input is decided at the first date where a row names it (one instrument: resolved;
-    several: ``AmbiguousInstrumentError`` with its candidates). None at any date: the rows open on
-    some day of ``within`` (first and last day, both included), by the same rule; else unknown."""
+    several: ``AmbiguousInstrumentError`` with its candidates). With ``within`` (first and last day,
+    both included), the last date is read together with the rows open on some day of it: a label one
+    instrument held then and another holds on that date is ambiguous. No row at all: unknown."""
     dates = [on] if isinstance(on, date) else list(on)
     rows: list[dict[str, Any]] = []
     instruments: set[str] = set()
@@ -742,9 +744,10 @@ def _resolve_inputs(
             known.setdefault((r["id_scheme"], value), set()).add(r["instrument_id"])
         return known
 
-    by_date = [known_on(d, d) for d in dict.fromkeys(dates)]
+    by_date = {d: known_on(d, d) for d in dict.fromkeys(dates)}
+    steps = [[by_date[d]] for d in dates]
     if within is not None:
-        by_date.append(known_on(*within))
+        steps[-1].append(known_on(*within))
     out: dict[str, str] = {}
     unknown: list[str] = []
     ambiguous: dict[str, set[str]] = {}
@@ -755,8 +758,8 @@ def _resolve_inputs(
             else:
                 unknown.append(label)
             continue
-        for known in by_date:
-            found = set().union(*(known.get(k, set()) for k in _normalised(label)))
+        for step in steps:
+            found = set().union(*(k.get(v, set()) for k in step for v in _normalised(label)))
             if len(found) == 1:
                 out[label] = found.pop()
                 break
@@ -880,9 +883,10 @@ def _server(
         # the mapping first (read latest, spec 9.3), then only the requested series' facts
         now = datetime.now(UTC)
         identifiers = _read(store, INSTRUMENT_IDENTIFIERS, now)
-        # the requested range first (who held the label then: a reused ticker names its holder of
-        # that time), then today (a live listing whose labels start at its export date), then any
-        # day of the range (a company listed and delisted inside it)
+        # the requested range's ends first (who held the label then: a reused ticker names its
+        # holder of that time), then together today (a live listing whose labels start at its export
+        # date) and any day of the range (a company listed and delisted inside it): two companies
+        # are never told apart in silence
         named = _resolve_inputs(labels, identifiers, (end, start, now.date()), (start, end))
         series = _series_of(identifiers, set(named.values()))
         tokens = set().union(*series.values())

@@ -8,6 +8,12 @@
 - **The daily report says when the nightly check of the price repairs itself failed**: its `repairs`
   gets the key `failed` (the error's type) and the Markdown line reads "not checked", instead of
   "0 checked; overwritten: none". The run was already `degraded` (`repair_check_failed`).
+- **A ticker one company held inside the asked range and another holds today raises
+  `AmbiguousInstrumentError`** with both, in `prices` and `price_history`, when neither the range's end
+  nor its start names it. It gave today's holder and its prices without a word. Pass an ISIN, a FIGI
+  or an instrument id, or a range that ends or starts while the company held the ticker. Unchanged: a
+  ticker the range's end or start names, so any range up to today, and one that only today's holder
+  held. The rule is the same for the other labels (ISIN, CIK, FIGI).
 
 ## 0.4.2 (2026-12-28)
 
