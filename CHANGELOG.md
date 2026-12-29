@@ -13,7 +13,7 @@
   nor its start names it. It gave today's holder and its prices without a word. Pass an ISIN, a FIGI
   or an instrument id, or a range that ends or starts while the company held the ticker. Unchanged: a
   ticker the range's end or start names, so any range up to today, and one that only today's holder
-  held. The rule is the same for the other labels (ISIN, CIK, FIGI).
+  held.
 
 ## 0.4.2 (2026-12-28)
 

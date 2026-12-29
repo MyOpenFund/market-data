@@ -55,13 +55,14 @@ first session of the range with a price) from raw closes and corporate actions, 
 
 On a store (`profile="server"`), inputs may be tickers (plain, or qualified by their exchange:
 `"SAP GY"`), ISINs, CIKs, FIGIs or instrument ids (`mof:...`), resolved through the latest mapping
-on the requested range's end, then its start, then today and any day in between together: a reused
-ticker names whoever held it at the end, or else at the start, of the range, and a delisted company is
-found by its ticker over any range that touches its life, even one it was listed and delisted in. A label
-naming several instruments at one of these steps (a ticker one company held inside the range and another
-holds today, for instance) raises `AmbiguousInstrumentError`, whose `candidates` (and message) list each
-one's qualified tickers, name, ISIN, composite FIGI and life, so the caller can ask which one; never a
-silent pick. The answer is keyed by `instrument_id` only and
+on the requested range's end, then its start, then today, then any day in between: a reused ticker
+names whoever held it at the end, or else at the start, of the range, and a delisted company is found by
+its ticker over any range that touches its life, even one it was listed and delisted in. A label naming
+several instruments on one of these dates, or in between when none of them names any, raises
+`AmbiguousInstrumentError`, and so does a ticker that neither the end nor the start names, one company held
+inside the range and another holds today. Its `candidates` (and message) list each one's qualified
+tickers, name, ISIN, composite FIGI and life, so the caller can ask which one; never a silent
+pick. The answer is keyed by `instrument_id` only and
 read as known at `as_of` (only the requested instruments' series are read). Every source is
 read; where two sources hold one instrument, pass `precedence=["my_export", "massive"]` (the first
 source with a row wins per session; see "Your own data" for the default); `source=` keeps one

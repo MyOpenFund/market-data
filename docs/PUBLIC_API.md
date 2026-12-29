@@ -45,7 +45,7 @@ it to both this table and the test.
 | `market_data.api` | `AmbiguousSourceError` | exception | a source code that names several declarations (`codes`) |  |
 | `market_data.api` | `UnknownInstrumentError` | exception | inputs that name no instrument (`inputs`) |  |
 | `market_data.api` | `NoDataError` | exception | inputs without a row in the range (`inputs`) |  |
-| `market_data.api` | `AmbiguousInstrumentError` | exception | inputs that name several instruments (`inputs`, `candidates`: input -> `Candidate`s); also a ticker (or another label) one company held inside the asked range and another holds today, when neither the range's end nor its start names it |  |
+| `market_data.api` | `AmbiguousInstrumentError` | exception | inputs that name several instruments (`inputs`, `candidates`: input -> `Candidate`s); also a ticker one company held inside the asked range and another holds today, when neither the range's end nor its start names it |  |
 | `market_data.api` | `Candidate` | class | one instrument an ambiguous input names; the MCP prints `describe()`, its tests build one with seven positional fields |  |
 | `market_data.api` | `_resolve_inputs` | function | the MCP's `instrument_id` of each stored input (`_resolve_inputs(labels, identifiers, on)`) | private, used by the MCP |
 | `market_data.api` | `_read` | function | the mapping read that feeds it (`_read(store, contract, at)`) | private, used by the MCP |

@@ -509,6 +509,30 @@ def test_a_ticker_reused_since_the_range_names_both_holders(tmp_path):
         assert _find(s, "XYZ", START, START) == {I2}
 
 
+@pytest.mark.parametrize(
+    "scheme, value, other",
+    [
+        ("isin", "GB0000000001", "GB0000000002"),
+        ("cik", "0000000042", "0000000043"),
+        ("share_class_figi", "BBG001FAKS01", "BBG001FAKS02"),
+        ("composite_figi", "BBG000FAKC01", "BBG000FAKC02"),
+        ("figi", "BBG000FAKF01", "BBG000FAKF02"),
+    ],
+)
+def test_a_label_of_one_issuer_is_today_s_instrument(tmp_path, scheme, value, other):
+    """Only a ticker passes from one company to another. These name one issuer: its instrument
+    inside the range and today's are two listings or classes of it, and today's answers."""
+    ids = [
+        _ident(I1, scheme, value, "my_broker", valid=DAYS[1], valid_to=DAYS[3]),
+        _ident(I2, scheme, value, "my_broker", valid=LATER),
+        _ident(I1, scheme, other, "my_broker", valid=DAYS[1], valid_to=DAYS[3]),
+    ]
+    with _lookup_store(tmp_path, ids) as s:
+        assert _find(s, value, START, END) == {I2}
+        assert _find(s, value, START, DAYS[2]) == {I1}
+        assert _find(s, other, START, END) == {I1}  # nobody's today: found inside the range
+
+
 def test_today_s_holder_alone_is_taken(tmp_path):
     """A live listing whose labels start at its export date, also when an older window of its own
     lies inside the range: one company. Two inside and one of them today: still two."""
