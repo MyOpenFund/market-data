@@ -308,7 +308,7 @@ def test_price_history_fields_and_columns():
         "repaired_at",
     ]  # fmt: skip
     assert api.HISTORY_LEFT_OUT_SCHEMA.names == [
-        *key, "ex_date", "action_type", "source_code", "reason",
+        *key, "ex_date", "action_type", "source_code", "reason", "repaired_at",
     ]  # fmt: skip
 
 

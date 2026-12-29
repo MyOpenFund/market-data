@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **`price_history`: an action left out because a repair emptied it says so.** New last column
+  `repaired_at` in `left_out` (null: the source's own content), and a new key `left_out` in
+  `PriceHistory.repaired`. The other columns and counts keep their meaning.
+
 ## 0.4.2 (2026-12-28)
 
 Upgrading from 0.4.1: no new setting. A daily job on a store that holds price repairs needs the copies

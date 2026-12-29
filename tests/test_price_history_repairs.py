@@ -124,11 +124,11 @@ def test_a_repaired_close_counts_from_the_close_it_replaces(tmp_path):
         (100.0, c[3], None),
         (800.0, c[4], third),
     ]
-    assert now.repaired == {"prices": 3, "actions": 0}
+    assert now.repaired == {"prices": 3, "actions": 0, "left_out": 0}
     assert now.prices.schema.equals(api.HISTORY_PRICES_SCHEMA)
     assert raw["close"].to_pylist() == now.prices["close"].to_pylist()
     assert closes(before) == [(100.0, x, None) for x in c]  # as before the repair
-    assert before.repaired == {"prices": 0, "actions": 0}
+    assert before.repaired == {"prices": 0, "actions": 0, "left_out": 0}
 
 
 def test_a_source_after_a_repair(tmp_path):
@@ -213,10 +213,59 @@ def test_repaired_and_added_actions(tmp_path):
         ("split", 2.0, OPENS[DAYS[3]], add),
     ]
     assert now.actions.schema.equals(api.HISTORY_ACTIONS_SCHEMA)
-    assert now.repaired == {"prices": 0, "actions": 3}
+    assert now.repaired == {"prices": 0, "actions": 3, "left_out": 0}
     unsplit = ("dividend", 0.8, CLOSES[DAYS[1]], None)
     assert acts(between) == [("dividend", 0.5, OPENS[DAYS[1]], fix), unsplit]
     assert acts(before) == [("dividend", 2.0, OPENS[DAYS[1]], None), unsplit]
+
+
+def test_an_action_a_repair_emptied_is_left_out_with_its_mark(tmp_path):
+    """Two spin-offs of one day: the repair gives the second its value and empties the first. A
+    third, that the source never valued, is left out without a mark."""
+    prices = [_price("AAA", d, 100.0) for d in DAYS]
+
+    def spin_off(day, seq, amount):
+        kw = dict(action_seq=seq, amount=amount, known_at=OPENS[day])
+        return _action("AAA", day, action_type="spin_off", **kw)
+
+    first, second = spin_off(DAYS[1], 0, 3.0), spin_off(DAYS[1], 1, 1.0)
+    never = spin_off(DAYS[3], 0, None)
+    fixes = [repaired(first, at(1), amount=None), repaired(second, at(1), amount=2.0)]
+    with store_of(tmp_path, prices, [first, second, never], repaired_actions=fixes) as s:
+        now, before = read(s), read(s, at(1) - SECOND)
+    columns = ("ex_date", "action_type", "reason", "repaired_at")
+    unvalued = (DAYS[3], "spin_off", "spin_off_unvalued", None)
+    assert rows(now.left_out, *columns) == [
+        (DAYS[1], "spin_off", "spin_off_unvalued", at(1)),
+        unvalued,
+    ]
+    assert acts(now) == [("dividend", 2.0, OPENS[DAYS[1]], at(1))]
+    assert now.repaired == {"prices": 0, "actions": 1, "left_out": 1}
+    assert now.left_out.schema.equals(api.HISTORY_LEFT_OUT_SCHEMA)
+    assert rows(before.left_out, *columns) == [unvalued]
+    assert before.repaired == {"prices": 0, "actions": 0, "left_out": 0}
+
+
+def test_a_repaired_action_of_another_source_is_left_out_with_its_mark(tmp_path):
+    """my_broker's prices win every session, so massive's two actions are dropped: the one a repair
+    wrote says so."""
+    prices = [_price("t_x", d, 100.0, source="my_broker") for d in DAYS]
+    ids = [
+        _ident(I1, "source_symbol", "my_broker:t_x", "my_broker"),
+        _ident(I1, "source_symbol", "massive:AAA", "massive"),
+        _ident(I1, "ticker", "AAA", "openfigi"),
+    ]
+    split = dict(_split("AAA", DAYS[2], "massive"), known_at=OPENS[DAYS[2]])
+    actions = [split, _action("AAA", DAYS[3], "massive")]
+    fix = repaired(split, at(1), ratio_new=3.0)
+    with store_of(tmp_path, prices, actions, repaired_actions=[fix], ids=ids) as s:
+        now = read(s)
+    dropped = api.ACTION_OF_OTHER_SOURCE_DROPPED
+    assert rows(now.left_out, "ex_date", "source_code", "reason", "repaired_at") == [
+        (DAYS[2], "massive", dropped, at(1)),
+        (DAYS[3], "massive", dropped, None),
+    ]
+    assert now.repaired == {"prices": 0, "actions": 0, "left_out": 1}
 
 
 def test_an_action_added_on_a_day_off_is_known_at_the_next_open(tmp_path):

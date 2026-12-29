@@ -203,6 +203,7 @@ HISTORY_LEFT_OUT_SCHEMA = pa.schema(
         pa.field("action_type", pa.string()),
         pa.field("source_code", pa.string()),
         pa.field("reason", pa.string()),
+        _REPAIRED_AT,
     ]
 )
 
@@ -426,8 +427,8 @@ class PriceHistory:
     and session. ``actions`` (``HISTORY_ACTIONS_SCHEMA``): the splits and dividends to apply to
     them. ``left_out`` (``HISTORY_LEFT_OUT_SCHEMA``): the actions of the range that are not in
     ``actions``, and why; empty when nothing was left out. ``missing``: the inputs, as the caller
-    wrote them, without a row in ``prices``. ``repaired``: how many rows of ``prices`` and of
-    ``actions`` hold a value ``market-data repair`` wrote (their ``repaired_at`` is not null)."""
+    wrote them, without a row in ``prices``. ``repaired``: how many rows of each table hold a value
+    ``market-data repair`` wrote (their ``repaired_at`` is not null)."""
 
     prices: pa.Table
     actions: pa.Table
@@ -436,7 +437,7 @@ class PriceHistory:
 
     @property
     def repaired(self) -> dict[str, int]:
-        tables = {"prices": self.prices, "actions": self.actions}
+        tables = {"prices": self.prices, "actions": self.actions, "left_out": self.left_out}
         return {k: t.num_rows - t["repaired_at"].null_count for k, t in tables.items()}
 
 
@@ -520,7 +521,8 @@ def price_history(
         ratio or amount, or a dividend on the day of a split whose share basis the source does not
         say), ``currency_mismatch`` (with the price it falls on), ``spin_off_unvalued``,
         ``rights_unvalued``. A split among them leaves a false jump in the closes: read this table
-        before trusting a return."""
+        before trusting a return. ``repaired_at`` as above: not null when a repair wrote the
+        action's own content, for instance took away the amount of a spin-off."""
     labels, at, order = _request(instruments, start, end, profile, as_of, precedence, actions_from)
     if profile == "none":
         found = _live(labels, start, end, source, True, at, mic, api_key, adapter)
@@ -1209,14 +1211,18 @@ def _history(found: _Found, start: date, end: date, as_of: datetime, mic: str) -
     assert found.actions is not None and found.action_facts is not None
     closes = _dated(found.prices, found.price_facts, found, as_of, PRICES, _PRICE_CONTENT, mic)
     closes = _in_range(closes, "session_date", start, end)
-    actions = _dated(
-        found.actions, found.action_facts, found, as_of, CORPORATE_ACTIONS, _ACTION_CONTENT, mic
-    )
-    applied, left_out = _action_values(_in_range(actions, "ex_date", start, end), closes)
-    if found.others is not None:
+
+    def actions_of(table: pa.Table) -> pa.Table:
+        dated = _dated(
+            table, found.action_facts, found, as_of, CORPORATE_ACTIONS, _ACTION_CONTENT, mic
+        )
+        return _in_range(dated, "ex_date", start, end)
+
+    applied, left_out = _action_values(actions_of(found.actions), closes)
+    if found.others is not None and found.others.num_rows:
         left_out += [
             {**r, "reason": ACTION_OF_OTHER_SOURCE_DROPPED}
-            for r in _in_range(found.others, "ex_date", start, end).to_pylist()
+            for r in actions_of(found.others).to_pylist()
         ]
     names = pa.table(
         {"input": list(found.named), "instrument_id": list(found.named.values())},

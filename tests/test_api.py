@@ -1372,7 +1372,8 @@ def test_history_takes_each_source_on_its_sessions_and_names_the_rest(tmp_path):
     assert history.actions["value"].to_pylist() == [1.0, 2.0]
     assert history.left_out.to_pylist() == [
         {"instrument_id": I1, "input": "AAA", "ex_date": days[2], "action_type": "split",
-         "source_code": "massive", "reason": api.ACTION_OF_OTHER_SOURCE_DROPPED}
+         "source_code": "massive", "reason": api.ACTION_OF_OTHER_SOURCE_DROPPED,
+         "repaired_at": None}
     ]  # fmt: skip
     _close_to(_rebuilt(history, "AAA"), _levels(tr, I1))
     assert every.actions["value"].to_pylist() == [1.0, 2.0, 2.0] and every.left_out.num_rows == 0
