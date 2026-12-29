@@ -563,7 +563,8 @@ count as `openfigi_jobs` and the jobs offered as `openfigi_offered`); the publis
 NULL over a published row; in the JSON report only, not degrading), the compositions, the precedence, the fallback plan, the notes, the step lines, `run` (wall-clock
 `seconds` and the process's `peak_rss_mib`), `composition_status` and `composition_changes`
 (per index, empty while `MOF_DAILY_COMPOSITIONS` is `off`), and `repairs` (how many price repairs were
-`checked`; `overwritten`, repair -> values no longer in the store; `unread`).
+`checked`; `overwritten`, repair -> values no longer in the store; `unread`; and, only when the check
+itself failed, `failed`, the error's type: the counts say nothing then).
 
 **Notification.** With `--write`, a short message goes to `NTFY_URL` after each run with its status and counts,
 naming at most `MOF_DAILY_NTFY_MAX_NAMES` instruments: the tickers of `missing` and `unmapped`
