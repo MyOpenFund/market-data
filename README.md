@@ -491,8 +491,9 @@ of the same field replaced is judged by the later one only. No repair in the sto
 The dry run checks them too. Its line and the report's steps say how many repairs were checked:
 `repairs: ok checked=26 ...`, or `repairs: none checked=0 ...` when the ledger holds none.
 
-**When the source's later value is the right one**, there is no command yet to accept it: the run stays
-`degraded` every night until a new repair of that value is applied.
+**When the source's later value is the right one**, nothing settles it today: a new repair of that value
+is refused, since it changes nothing in the store, and the run stays `degraded` every night. A command
+to accept the value is planned.
 
 **First watched night.** A member lacking a price before the junction (the export's last session
 to the daily source's first) may make the first dry run show `session_not_published` cells and
