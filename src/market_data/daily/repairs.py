@@ -56,11 +56,13 @@ class RepairCheck:
         return {reason for reason, found in said if found}
 
     def report(self) -> dict:
-        return {
+        """The report's ``repairs``; its key ``failed`` is there only when the check failed."""
+        found = {
             "checked": self.checked,
             "overwritten": dict(self.overwritten),
             "unread": list(self.unread),
         }
+        return {**found, "failed": self.failed} if self.failed else found
 
     def step(self) -> str:
         """The step line of the report and of the dry run: ``none`` when no repair is applied."""

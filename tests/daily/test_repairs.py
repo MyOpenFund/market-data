@@ -279,4 +279,8 @@ def test_a_check_that_fails_degrades_and_keeps_the_night(daily_world, monkeypatc
     assert report["sessions_done"] == [w.cal.due[-1].isoformat()]
     assert "repairs: degraded error=OSError" in report["steps"]
     assert "price repairs not checked: OSError" in w.ntfy.sent[-1]["body"]
-    assert "/private/path" not in json.dumps(report) + w.ntfy.sent[-1]["body"]
+    assert report["repairs"]["failed"] == "OSError"
+    summary = max(w.paths["reports"].glob("daily-*-report.md")).read_text()
+    (line,) = [x for x in summary.splitlines() if x.startswith("- Price repairs: ")]
+    assert line == "- Price repairs: not checked, the check failed: OSError"
+    assert "/private/path" not in json.dumps(report) + summary + w.ntfy.sent[-1]["body"]

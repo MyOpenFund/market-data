@@ -33,7 +33,9 @@ Profile ``server``
     to 10), FIGIs (``figi``, ``composite_figi``, ``share_class_figi``) or instrument ids
     (``mof:...``), resolved through the latest mapping (spec §9.3), whatever ``as_of``: the
     identifier rows open at ``end``, else at ``start``, else today, else those open on any day
-    between ``start`` and ``end`` (one instrument, or an ``AmbiguousInstrumentError``).
+    between ``start`` and ``end`` (one instrument, or an ``AmbiguousInstrumentError``). A ticker
+    that neither ``end`` nor ``start`` names, that one company held inside the range and another
+    holds today, names both: that error too, never today's holder in silence.
     ``source`` reads that one source only. Otherwise the first source with a row wins per
     instrument and session, in ``effective_precedence`` order: the codes of ``precedence``
     first, then the file sources (``origin == "file"`` in the store's ``sources`` declarations:
@@ -203,6 +205,7 @@ HISTORY_LEFT_OUT_SCHEMA = pa.schema(
         pa.field("action_type", pa.string()),
         pa.field("source_code", pa.string()),
         pa.field("reason", pa.string()),
+        _REPAIRED_AT,
     ]
 )
 
@@ -426,8 +429,8 @@ class PriceHistory:
     and session. ``actions`` (``HISTORY_ACTIONS_SCHEMA``): the splits and dividends to apply to
     them. ``left_out`` (``HISTORY_LEFT_OUT_SCHEMA``): the actions of the range that are not in
     ``actions``, and why; empty when nothing was left out. ``missing``: the inputs, as the caller
-    wrote them, without a row in ``prices``. ``repaired``: how many rows of ``prices`` and of
-    ``actions`` hold a value ``market-data repair`` wrote (their ``repaired_at`` is not null)."""
+    wrote them, without a row in ``prices``. ``repaired``: how many rows of each table hold a value
+    ``market-data repair`` wrote (their ``repaired_at`` is not null)."""
 
     prices: pa.Table
     actions: pa.Table
@@ -436,7 +439,7 @@ class PriceHistory:
 
     @property
     def repaired(self) -> dict[str, int]:
-        tables = {"prices": self.prices, "actions": self.actions}
+        tables = {"prices": self.prices, "actions": self.actions, "left_out": self.left_out}
         return {k: t.num_rows - t["repaired_at"].null_count for k, t in tables.items()}
 
 
@@ -520,7 +523,8 @@ def price_history(
         ratio or amount, or a dividend on the day of a split whose share basis the source does not
         say), ``currency_mismatch`` (with the price it falls on), ``spin_off_unvalued``,
         ``rights_unvalued``. A split among them leaves a false jump in the closes: read this table
-        before trusting a return."""
+        before trusting a return. ``repaired_at`` as above: not null when a repair wrote the
+        action's own content, for instance took away the amount of a spin-off."""
     labels, at, order = _request(instruments, start, end, profile, as_of, precedence, actions_from)
     if profile == "none":
         found = _live(labels, start, end, source, True, at, mic, api_key, adapter)
@@ -717,7 +721,9 @@ def _resolve_inputs(
     """input -> instrument_id, through the identifier rows open on the dates ``on``, tried in
     order: an input is decided at the first date where a row names it (one instrument: resolved;
     several: ``AmbiguousInstrumentError`` with its candidates). None at any date: the rows open on
-    some day of ``within`` (first and last day, both included), by the same rule; else unknown."""
+    some day of ``within`` (first and last day, both included), by the same rule; else unknown.
+    A ticker passes from one company to another: its holders ``within`` are read with the last date,
+    so one instrument then and another on that date are two. The other labels name one issuer."""
     dates = [on] if isinstance(on, date) else list(on)
     rows: list[dict[str, Any]] = []
     instruments: set[str] = set()
@@ -740,9 +746,12 @@ def _resolve_inputs(
             known.setdefault((r["id_scheme"], value), set()).add(r["instrument_id"])
         return known
 
-    by_date = [known_on(d, d) for d in dict.fromkeys(dates)]
+    by_date = {d: known_on(d, d) for d in dict.fromkeys(dates)}
+    steps = [[by_date[d]] for d in dates]
     if within is not None:
-        by_date.append(known_on(*within))
+        inside = known_on(*within)
+        steps[-1].append({k: v for k, v in inside.items() if k[0] == "ticker"})
+        steps.append([inside])
     out: dict[str, str] = {}
     unknown: list[str] = []
     ambiguous: dict[str, set[str]] = {}
@@ -753,8 +762,8 @@ def _resolve_inputs(
             else:
                 unknown.append(label)
             continue
-        for known in by_date:
-            found = set().union(*(known.get(k, set()) for k in _normalised(label)))
+        for step in steps:
+            found = set().union(*(k.get(v, set()) for k in step for v in _normalised(label)))
             if len(found) == 1:
                 out[label] = found.pop()
                 break
@@ -880,7 +889,8 @@ def _server(
         identifiers = _read(store, INSTRUMENT_IDENTIFIERS, now)
         # the requested range first (who held the label then: a reused ticker names its holder of
         # that time), then today (a live listing whose labels start at its export date), then any
-        # day of the range (a company listed and delisted inside it)
+        # day of the range (a company listed and delisted inside it); a ticker's holders inside the
+        # range are read with today's: never one of two companies in silence
         named = _resolve_inputs(labels, identifiers, (end, start, now.date()), (start, end))
         series = _series_of(identifiers, set(named.values()))
         tokens = set().union(*series.values())
@@ -1209,14 +1219,18 @@ def _history(found: _Found, start: date, end: date, as_of: datetime, mic: str) -
     assert found.actions is not None and found.action_facts is not None
     closes = _dated(found.prices, found.price_facts, found, as_of, PRICES, _PRICE_CONTENT, mic)
     closes = _in_range(closes, "session_date", start, end)
-    actions = _dated(
-        found.actions, found.action_facts, found, as_of, CORPORATE_ACTIONS, _ACTION_CONTENT, mic
-    )
-    applied, left_out = _action_values(_in_range(actions, "ex_date", start, end), closes)
-    if found.others is not None:
+
+    def actions_of(table: pa.Table) -> pa.Table:
+        dated = _dated(
+            table, found.action_facts, found, as_of, CORPORATE_ACTIONS, _ACTION_CONTENT, mic
+        )
+        return _in_range(dated, "ex_date", start, end)
+
+    applied, left_out = _action_values(actions_of(found.actions), closes)
+    if found.others is not None and found.others.num_rows:
         left_out += [
             {**r, "reason": ACTION_OF_OTHER_SOURCE_DROPPED}
-            for r in _in_range(found.others, "ex_date", start, end).to_pylist()
+            for r in actions_of(found.others).to_pylist()
         ]
     names = pa.table(
         {"input": list(found.named), "instrument_id": list(found.named.values())},

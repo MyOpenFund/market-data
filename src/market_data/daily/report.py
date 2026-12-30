@@ -115,13 +115,17 @@ def _run(v: Any) -> bool:
 
 
 def _repairs(v: Any) -> bool:
-    """Empty, or what the check of the price repairs found (names: starts of file hashes)."""
-    return v == {} or (
-        isinstance(v, dict)
-        and set(v) == {"checked", "overwritten", "unread"}
-        and _count(v["checked"])
+    """Empty, or what the check of the price repairs found (names: starts of file hashes);
+    ``failed``, an exception's type, only when the check itself failed."""
+    if v == {}:
+        return True
+    if not isinstance(v, dict) or set(v) - {"failed"} != {"checked", "overwritten", "unread"}:
+        return False
+    return (
+        _count(v["checked"])
         and _int_map(v["overwritten"])
         and _str_list(v["unread"])
+        and ("failed" not in v or (isinstance(v["failed"], str) and v["failed"].isidentifier()))
     )
 
 
@@ -221,7 +225,9 @@ def _markdown(run_id: str, d: Mapping[str, Any]) -> str:
         said = [" ".join([i, s, *changes.get(i, ())]) for i, s in d["composition_status"].items()]
         lines.append(f"- Compositions: {'; '.join(said)}")
     repairs = d.get("repairs")
-    if repairs:
+    if repairs and "failed" in repairs:  # the counts say nothing then
+        lines.append(f"- Price repairs: not checked, the check failed: {repairs['failed']}")
+    elif repairs:
         lost = [f"{name} ({n} value(s))" for name, n in repairs["overwritten"].items()]
         said = [f"{repairs['checked']} checked", f"overwritten: {', '.join(lost) or 'none'}"]
         if repairs["unread"]:

@@ -45,7 +45,7 @@ it to both this table and the test.
 | `market_data.api` | `AmbiguousSourceError` | exception | a source code that names several declarations (`codes`) |  |
 | `market_data.api` | `UnknownInstrumentError` | exception | inputs that name no instrument (`inputs`) |  |
 | `market_data.api` | `NoDataError` | exception | inputs without a row in the range (`inputs`) |  |
-| `market_data.api` | `AmbiguousInstrumentError` | exception | inputs that name several instruments (`inputs`, `candidates`: input -> `Candidate`s) |  |
+| `market_data.api` | `AmbiguousInstrumentError` | exception | inputs that name several instruments (`inputs`, `candidates`: input -> `Candidate`s); also a ticker one company held inside the asked range and another holds today, when neither the range's end nor its start names it |  |
 | `market_data.api` | `Candidate` | class | one instrument an ambiguous input names; the MCP prints `describe()`, its tests build one with seven positional fields |  |
 | `market_data.api` | `_resolve_inputs` | function | the MCP's `instrument_id` of each stored input (`_resolve_inputs(labels, identifiers, on)`) | private, used by the MCP |
 | `market_data.api` | `_read` | function | the mapping read that feeds it (`_read(store, contract, at)`) | private, used by the MCP |
@@ -59,7 +59,7 @@ it to both this table and the test.
 | `market_data.api` | `RAW_SERVER_SCHEMA` | constant | the output schema of a raw store read |  |
 | `market_data.api` | `TOTAL_RETURN_LIVE_SCHEMA` | constant | the output schema of a total-return live read |  |
 | `market_data.api` | `TOTAL_RETURN_SERVER_SCHEMA` | constant | the output schema of a total-return store read |  |
-| `market_data.api` | `PriceHistory` | class | what `price_history` returns: the tables `prices`, `actions` and `left_out`, `missing`, and `repaired` (how many rows of `prices` and `actions` a repair wrote) |  |
+| `market_data.api` | `PriceHistory` | class | what `price_history` returns: the tables `prices`, `actions` and `left_out`, `missing`, and `repaired` (how many rows of each table a repair wrote) |  |
 | `market_data.api` | `HISTORY_PRICES_SCHEMA` | constant | the schema of `PriceHistory.prices` |  |
 | `market_data.api` | `HISTORY_ACTIONS_SCHEMA` | constant | the schema of `PriceHistory.actions` |  |
 | `market_data.api` | `HISTORY_LEFT_OUT_SCHEMA` | constant | the schema of `PriceHistory.left_out` |  |
@@ -120,7 +120,9 @@ The messages the MCP matches, both tested: a `MassiveKeyError` on HTTP 403 start
 - On a session where the price currency changes, `prices(adjust="total_return")` counts a return of 0;
   a total return rebuilt from `price_history` does not, so the two levels differ from that session on.
 - `left_out`: the actions of the range that were not applied, with the reason (the flags of
-  `prices(adjust="total_return")`). A split left out leaves a false jump in the closes.
+  `prices(adjust="total_return")`). A split left out leaves a false jump in the closes. `repaired_at`
+  is not null there when a repair wrote the action's own content (took away a spin-off's amount, for
+  instance); `PriceHistory.repaired` counts these rows under `left_out`.
 - `missing`: the inputs without a row in `prices` (from a store: no error, as for `api.prices`).
 - Live from Massive, the call pages through every dividend and split of the whole market over the
   range.

@@ -56,9 +56,11 @@ first session of the range with a price) from raw closes and corporate actions, 
 On a store (`profile="server"`), inputs may be tickers (plain, or qualified by their exchange:
 `"SAP GY"`), ISINs, CIKs, FIGIs or instrument ids (`mof:...`), resolved through the latest mapping
 on the requested range's end, then its start, then today, then any day in between: a reused ticker
-names whoever held it then, and a delisted company is found by its ticker over any range that touches
-its life, even one it was listed and delisted in. A label naming several instruments on one of these
-dates, or in between when none of them names any, raises `AmbiguousInstrumentError`, whose `candidates` (and message) list each one's qualified
+names whoever held it at the end, or else at the start, of the range, and a delisted company is found by
+its ticker over any range that touches its life, even one it was listed and delisted in. A label naming
+several instruments on one of these dates, or in between when none of them names any, raises
+`AmbiguousInstrumentError`, and so does a ticker that neither the end nor the start names, one company held
+inside the range and another holds today. Its `candidates` (and message) list each one's qualified
 tickers, name, ISIN, composite FIGI and life, so the caller can ask which one; never a silent
 pick. The answer is keyed by `instrument_id` only and
 read as known at `as_of` (only the requested instruments' series are read). Every source is
@@ -491,8 +493,9 @@ of the same field replaced is judged by the later one only. No repair in the sto
 The dry run checks them too. Its line and the report's steps say how many repairs were checked:
 `repairs: ok checked=26 ...`, or `repairs: none checked=0 ...` when the ledger holds none.
 
-**When the source's later value is the right one**, there is no command yet to accept it: the run stays
-`degraded` every night until a new repair of that value is applied.
+**When the source's later value is the right one**, nothing settles it today: a new repair of that value
+is refused, since it changes nothing in the store, and the run stays `degraded` every night. A command
+to accept the value is planned.
 
 **First watched night.** A member lacking a price before the junction (the export's last session
 to the daily source's first) may make the first dry run show `session_not_published` cells and
@@ -561,7 +564,8 @@ count as `openfigi_jobs` and the jobs offered as `openfigi_offered`); the publis
 NULL over a published row; in the JSON report only, not degrading), the compositions, the precedence, the fallback plan, the notes, the step lines, `run` (wall-clock
 `seconds` and the process's `peak_rss_mib`), `composition_status` and `composition_changes`
 (per index, empty while `MOF_DAILY_COMPOSITIONS` is `off`), and `repairs` (how many price repairs were
-`checked`; `overwritten`, repair -> values no longer in the store; `unread`).
+`checked`; `overwritten`, repair -> values no longer in the store; `unread`; and, only when the check
+itself failed, `failed`, the error's type: the counts say nothing then).
 
 **Notification.** With `--write`, a short message goes to `NTFY_URL` after each run with its status and counts,
 naming at most `MOF_DAILY_NTFY_MAX_NAMES` instruments: the tickers of `missing` and `unmapped`

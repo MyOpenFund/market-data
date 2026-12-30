@@ -199,6 +199,22 @@ def test_issue_ticker_token_refused(tmp_path: Path) -> None:
     assert TOKEN not in str(e.value)
 
 
+def test_the_repair_check(tmp_path: Path) -> None:
+    """``failed`` is there only when the check itself failed: the other reports are as before."""
+    found = {"checked": 2, "overwritten": {"aaaaaaaa": 1}, "unread": ["bbbbbbbb"]}
+    none = {"checked": 0, "overwritten": {}, "unread": []}
+    for name, repairs, said in (
+        ("a", found, "2 checked; overwritten: aaaaaaaa (1 value(s)); file not readable: bbbbbbbb"),
+        ("b", none, "0 checked; overwritten: none"),
+        ("c", none | {"failed": "OSError"}, "not checked, the check failed: OSError"),
+    ):
+        _, md = write_daily_report(tmp_path, name, _data() | {"repairs": repairs})
+        assert f"\n- Price repairs: {said}\n" in md.read_text()
+    for bad in (None, "", "/private/path", "two words", TOKEN, 1):
+        with pytest.raises(ValueError, match="repairs"):
+            write_daily_report(tmp_path, "d", _data() | {"repairs": none | {"failed": bad}})
+
+
 def test_composition_keys(tmp_path: Path) -> None:
     status = {"NDX": "good", "SPX": "list_late"}
     changes = {"SPX": ["+BRK.B", "+LNG 2026-12-18", "-ARE"]}
